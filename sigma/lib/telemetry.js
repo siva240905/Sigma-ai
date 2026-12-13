@@ -155,3 +155,16 @@ export async function getTelemetry(forceSlow = false) {
     timestamp: new Date().toISOString()
   };
 }
+
+export function formatTelemetrySummary(t) {
+  const h = Math.floor(Number(t.uptimeSeconds || 0) / 3600);
+  const m = Math.floor((Number(t.uptimeSeconds || 0) % 3600) / 60);
+  const diskText = (t.disks || [])
+    .filter((d) => d && d.DeviceID)
+    .map((d) => `${d.DeviceID} ${d.FreeGB}GB free / ${d.TotalGB}GB`)
+    .join(', ');
+  const batText = t.battery
+    ? ` | Battery: ${t.battery.percent}%${t.battery.charging ? ' (Charging)' : ''}`
+    : '';
+  return `CPU: ${t.cpu.usagePercent}% | RAM: ${t.memory.usedGB}/${t.memory.totalGB} GB (${t.memory.usagePercent}%) | Uptime: ${h}h ${m}m${batText}${diskText ? ` | Disks: ${diskText}` : ''}`;
+}

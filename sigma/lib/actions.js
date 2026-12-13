@@ -19,7 +19,7 @@ import {
 } from './storage.js';
 import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
 import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
-import { getTelemetry } from './telemetry.js';
+import { formatTelemetrySummary, getTelemetry } from './telemetry.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -265,17 +265,6 @@ function formatUptime(seconds) {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   return `${h}h ${m}m`;
-}
-
-function formatTelemetrySummary(t) {
-  const diskText = (t.disks || [])
-    .filter((d) => d && d.DeviceID)
-    .map((d) => `${d.DeviceID} ${d.FreeGB}GB free / ${d.TotalGB}GB`)
-    .join(', ');
-  const batText = t.battery
-    ? ` | Battery: ${t.battery.percent}%${t.battery.charging ? ' (Charging)' : ''}`
-    : '';
-  return `CPU: ${t.cpu.usagePercent}% | RAM: ${t.memory.usedGB}/${t.memory.totalGB} GB (${t.memory.usagePercent}%) | Uptime: ${formatUptime(t.uptimeSeconds)}${batText}${diskText ? ` | Disks: ${diskText}` : ''}`;
 }
 
 async function generateBriefingReply(settings) {
