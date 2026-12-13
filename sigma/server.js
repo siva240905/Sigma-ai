@@ -35,6 +35,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import {
   analyzeScreenFrame,
   clearConversationMemory,
+  findYouTubeVideo,
   openHudInDesktopBrowser,
   processAssistantInput,
   runShellCommand,
@@ -294,6 +295,13 @@ async function handleRequest(req, res) {
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
       return;
+    }
+
+    if (pathname === '/api/play' && req.method === 'GET') {
+      const q = String(url.searchParams.get('q') || '').trim();
+      if (!q) return sendJson(res, 400, { error: 'Query q required' });
+      const video = await findYouTubeVideo(q);
+      return sendJson(res, 200, video);
     }
 
     if (pathname === '/api/telemetry' && req.method === 'GET') {

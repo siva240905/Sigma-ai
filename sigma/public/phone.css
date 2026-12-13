@@ -252,5 +252,54 @@ input:focus {
   text-decoration: none;
 }
 
+.player-card {
+  background: var(--panel);
+  border: 1px solid rgba(56, 217, 255, 0.35);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.player-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.player-title {
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--mint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.player-actions a {
+  text-decoration: none;
+}
+
+.player-body iframe {
+  width: 100%;
+  height: 185px;
+  border: none;
+  border-radius: 8px;
+  background: #000;
+}
+
+.btn.danger {
+  color: var(--danger);
+  border-color: rgba(255, 77, 109, 0.45);
+  background: rgba(255, 77, 109, 0.1);
+}
+
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes spinRev { to { transform: rotate(-360deg); } }

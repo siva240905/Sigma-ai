@@ -575,6 +575,47 @@ async function sendMediaKey(charCode) {
 
 const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
 
+function normalizeSongQuery(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/\s+(?:on\s+(?:youtube|spotify)|for me|please|on\s+(?:my\s+)?(?:phone|mobile|pc|laptop))$/gi, '')
+    .trim();
+  if (!cleaned || /^(?:a\s+|any\s+|some\s+|the\s+)?(?:song|songs|music|track)$/i.test(cleaned)) {
+    return 'top trending hit song';
+  }
+  return /\b(?:song|music|audio|lyrics|track)\b/i.test(cleaned) ? cleaned : `${cleaned} song`;
+}
+
+export async function findYouTubeVideo(rawQuery) {
+  const query = normalizeSongQuery(rawQuery);
+  try {
+    const ytRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`, {
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9'
+      }
+    });
+    const html = await ytRes.text();
+    const match = html.match(
+      /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])+)"/
+    );
+    if (!match) return { query, videoId: null, title: query, watchUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}` };
+    let title = match[2];
+    try { title = JSON.parse(`"${title}"`); } catch {}
+    return {
+      query,
+      videoId: match[1],
+      title,
+      watchUrl: `https://www.youtube.com/watch?v=${match[1]}`
+    };
+  } catch {
+    return { query, videoId: null, title: query, watchUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}` };
+  }
+}
+
 async function postGemini(model, apiKey, body) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
@@ -644,7 +685,7 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
       .slice(0, 8)
       .map((c) => `${c.name}${c.email ? `<${c.email}>` : ''}${c.phone ? `[${c.phone}]` : ''}`)
       .join('; ') || 'none'}.`,
-    `Respond in JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    `Respond in JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep replies crisp (1-3 sentences) and suitable for voice synthesis.`
   ].join('\n');
 
@@ -961,6 +1002,20 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
     }
     await openSafeUrl(String(action.value || ''));
     return { tag: `opened_url:${action.value}` };
+  } else if (action.type === 'play_song' && action.value) {
+    const video = await findYouTubeVideo(String(action.value));
+    if (isMobile) {
+      return {
+        tag: `phone_play:${video.title}`,
+        overrideReply: `Playing "${video.title}".`,
+        phoneAction: video.videoId
+          ? { type: 'play_song', query: video.query, videoId: video.videoId, title: video.title, url: video.watchUrl, androidPackage: 'com.google.android.youtube' }
+          : { type: 'open_url', label: `YouTube: ${video.query}`, url: video.watchUrl, androidPackage: 'com.google.android.youtube' }
+      };
+    }
+    const playUrl = video.videoId ? `${video.watchUrl}&autoplay=1` : video.watchUrl;
+    await openSafeUrl(playUrl);
+    return { tag: `play_song:${video.title}`, overrideReply: `Playing "${video.title}" on YouTube, ${getSettings().userName}.` };
   } else if (action.type === 'web_search' && action.value) {
     const url = `https://www.google.com/search?q=${encodeURIComponent(String(action.value))}`;
     if (isMobile) {
@@ -1220,6 +1275,36 @@ export async function processAssistantInput(rawInput, context = {}) {
     return { reply: `Decreased volume, ${settings.userName}.`, action: 'volume_down' };
   }
 
+  if (/^(?:pause|resume)\s*(?:the\s+)?(?:song|music|video|track|playback)?$|^play\s*\/?\s*pause$/i.test(lower)) {
+    if (isMobile) {
+      return { reply: `Paused player, ${settings.userName}.`, action: 'phone_stop_song', phoneAction: { type: 'stop_song' } };
+    }
+    await sendMediaKey(179);
+    appendHistory({ input, action: 'media_play_pause', ok: true });
+    return { reply: `Toggled play/pause, ${settings.userName}.`, action: 'media_play_pause' };
+  }
+
+  if (/^(?:next|skip)\s+(?:the\s+)?(?:song|music|track)$/i.test(lower)) {
+    await sendMediaKey(176);
+    appendHistory({ input, action: 'media_next', ok: true });
+    return { reply: `Skipped to the next track, ${settings.userName}.`, action: 'media_next' };
+  }
+
+  if (/^(?:previous|prev|back)\s+(?:the\s+)?(?:song|music|track)$/i.test(lower)) {
+    await sendMediaKey(177);
+    appendHistory({ input, action: 'media_prev', ok: true });
+    return { reply: `Switched to the previous track, ${settings.userName}.`, action: 'media_prev' };
+  }
+
+  if (/^(?:stop|close)\s+(?:the\s+)?(?:song|music|track|player|playback)$/i.test(lower)) {
+    if (isMobile) {
+      return { reply: `Stopped music playback, ${settings.userName}.`, action: 'phone_stop_song', phoneAction: { type: 'stop_song' } };
+    }
+    await sendMediaKey(178);
+    appendHistory({ input, action: 'media_stop', ok: true });
+    return { reply: `Stopped playback, ${settings.userName}.`, action: 'media_stop' };
+  }
+
   const closeMatch = input.match(/^(?:please\s+|can you\s+)?(?:close|quit|exit|kill)\s+(.+)$/i);
   if (closeMatch) {
     const targetToClose = closeMatch[1].trim().replace(/[.!?]+$/, '').toLowerCase();
@@ -1467,21 +1552,60 @@ export async function processAssistantInput(rawInput, context = {}) {
     return { reply: `Searching Google for "${qText}".`, action: 'web_search' };
   }
 
-  const ytMatch = input.match(/^(?:please\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
-  if (ytMatch) {
-    const qText = ytMatch[1].trim().replace(/\s+(?:on\s+youtube|on\s+phone|in\s+mobile|on\s+mobile|on\s+pc)$/gi, '').trim();
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(qText)}`;
+  const spotifyPlayMatch = input.match(/^(?:please\s+|can you\s+)?play\s+(.+?)\s+on\s+spotify$/i);
+  if (spotifyPlayMatch) {
+    const qText = normalizeSongQuery(spotifyPlayMatch[1]);
+    const url = `https://open.spotify.com/search/${encodeURIComponent(qText)}`;
     if (isMobile) {
-      appendHistory({ input, action: 'phone_youtube', ok: true });
+      appendHistory({ input, action: 'phone_spotify', ok: true });
       return {
-        reply: `Searching YouTube on your phone for "${qText}".`,
-        action: 'phone_youtube',
-        phoneAction: { type: 'open_url', label: `YouTube: ${qText}`, url, androidPackage: 'com.google.android.youtube' }
+        reply: `Opening "${qText}" on Spotify, ${settings.userName}.`,
+        action: 'phone_spotify',
+        phoneAction: { type: 'open_url', label: `Spotify: ${qText}`, url, androidPackage: 'com.spotify.music' }
       };
     }
     await openSafeUrl(url);
-    appendHistory({ input, action: 'youtube_search', ok: true });
-    return { reply: `Searching YouTube for "${qText}".`, action: 'youtube_search' };
+    appendHistory({ input, action: 'spotify_play', ok: true });
+    return { reply: `Opening "${qText}" on Spotify, ${settings.userName}.`, action: 'spotify_play' };
+  }
+
+  const ytMatch = input.match(/^(?:please\s+|can you\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
+  if (ytMatch) {
+    const rawTarget = ytMatch[1].trim();
+    if (/^(?:search youtube for|youtube)/i.test(input)) {
+      const qText = rawTarget.replace(/\s+(?:on\s+youtube|on\s+phone|in\s+mobile|on\s+mobile|on\s+pc)$/gi, '').trim();
+      const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(qText)}`;
+      if (isMobile) {
+        appendHistory({ input, action: 'phone_youtube', ok: true });
+        return {
+          reply: `Searching YouTube on your phone for "${qText}".`,
+          action: 'phone_youtube',
+          phoneAction: { type: 'open_url', label: `YouTube: ${qText}`, url, androidPackage: 'com.google.android.youtube' }
+        };
+      }
+      await openSafeUrl(url);
+      appendHistory({ input, action: 'youtube_search', ok: true });
+      return { reply: `Searching YouTube for "${qText}".`, action: 'youtube_search' };
+    }
+
+    const video = await findYouTubeVideo(rawTarget);
+    if (isMobile) {
+      appendHistory({ input, action: 'phone_play', ok: true });
+      return {
+        reply: video.videoId ? `Playing "${video.title}".` : `Opening YouTube for "${video.query}".`,
+        action: 'phone_play',
+        phoneAction: video.videoId
+          ? { type: 'play_song', query: video.query, videoId: video.videoId, title: video.title, url: video.watchUrl, androidPackage: 'com.google.android.youtube' }
+          : { type: 'open_url', label: `YouTube: ${video.query}`, url: video.watchUrl, androidPackage: 'com.google.android.youtube' }
+      };
+    }
+    const playUrl = video.videoId ? `${video.watchUrl}&autoplay=1` : video.watchUrl;
+    await openSafeUrl(playUrl);
+    appendHistory({ input, action: 'play_song', ok: true });
+    return {
+      reply: video.videoId ? `Playing "${video.title}" on YouTube, ${settings.userName}.` : `Opening YouTube search for "${video.query}".`,
+      action: 'play_song'
+    };
   }
 
   const openMatch = input.match(/^(?:please\s+|can you\s+|could you\s+)?(?:open|launch|start)\s+(.+)$/i);

@@ -11,6 +11,11 @@ const replyBox = document.getElementById('replyBox');
 const actionBanner = document.getElementById('actionBanner');
 const actionLink = document.getElementById('actionLink');
 const dismissActionBtn = document.getElementById('dismissActionBtn');
+const playerCard = document.getElementById('playerCard');
+const playerTitle = document.getElementById('playerTitle');
+const playerYtLink = document.getElementById('playerYtLink');
+const closePlayerBtn = document.getElementById('closePlayerBtn');
+const playerBody = document.getElementById('playerBody');
 const timerPill = document.getElementById('timerPill');
 const cmdForm = document.getElementById('cmdForm');
 const cmdInput = document.getElementById('cmdInput');
@@ -130,9 +135,47 @@ function buildMobileHref(payload) {
   return payload.url;
 }
 
+function stopInAppPlayer() {
+  playerBody.innerHTML = '';
+  playerCard.classList.add('hidden');
+}
+
+function playSongInApp(payload) {
+  stopInAppPlayer();
+  playerTitle.textContent = payload.title || payload.query || 'Playing Song';
+  const ytHref = buildMobileHref({ url: payload.url, androidPackage: payload.androidPackage });
+  playerYtLink.href = ytHref;
+  if (ytHref.startsWith('intent:')) playerYtLink.removeAttribute('target');
+  else playerYtLink.target = '_blank';
+
+  if (payload.videoId) {
+    const iframe = document.createElement('iframe');
+    iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(payload.videoId)}?autoplay=1&playsinline=1&rel=0`;
+    iframe.allow = 'autoplay; encrypted-media; picture-in-picture';
+    iframe.allowFullscreen = true;
+    playerBody.appendChild(iframe);
+  } else if (payload.previewUrl) {
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.autoplay = true;
+    audio.src = payload.previewUrl;
+    playerBody.appendChild(audio);
+    audio.play().catch(() => {});
+  }
+  playerCard.classList.remove('hidden');
+}
+
 function executePhoneAction(payload) {
   if (!payload) return;
   if (navigator.vibrate) navigator.vibrate([160]);
+  if (payload.type === 'stop_song') {
+    stopInAppPlayer();
+    return;
+  }
+  if (payload.type === 'play_song') {
+    playSongInApp(payload);
+    return;
+  }
   if (payload.type === 'call' && payload.phone) {
     const href = `tel:${payload.phone}`;
     actionLink.href = href;
@@ -172,10 +215,12 @@ async function runCommand(text) {
   const res = await processMobileCommand(cmd);
   updateHeaderUi();
   replyBox.textContent = res.reply;
-  speak(res.reply);
+  if (res.phoneAction?.type !== 'play_song') {
+    speak(res.reply);
+  }
   if (res.timer) startTimer(res.timer);
   if (res.phoneAction) executePhoneAction(res.phoneAction);
-  if (!getMobileSettings().ttsEnabled) setOrb('idle', 'SIGMA');
+  if (!getMobileSettings().ttsEnabled || res.phoneAction?.type === 'play_song') setOrb('idle', 'SIGMA');
 }
 
 function stopAudioRecording() {
@@ -308,6 +353,7 @@ async function importViaAndroidPicker() {
 orbBtn.addEventListener('click', triggerMic);
 micBtn.addEventListener('click', triggerMic);
 dismissActionBtn.addEventListener('click', () => actionBanner.classList.add('hidden'));
+closePlayerBtn.addEventListener('click', stopInAppPlayer);
 
 cmdForm.addEventListener('submit', (e) => {
   e.preventDefault();

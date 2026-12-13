@@ -93,6 +93,62 @@ function addTask(title) {
   return item;
 }
 
+function normalizeSongQuery(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/\s+(?:on\s+(?:youtube|spotify)|for me|please)$/gi, '')
+    .trim();
+  if (!cleaned || /^(?:a\s+|any\s+|some\s+|the\s+)?(?:song|songs|music|track)$/i.test(cleaned)) {
+    return 'top trending hit song';
+  }
+  return /\b(?:song|music|audio|lyrics|track)\b/i.test(cleaned) ? cleaned : `${cleaned} song`;
+}
+
+async function resolveSongTrack(rawQuery) {
+  const query = normalizeSongQuery(rawQuery);
+  try {
+    const apiRes = await fetch(`./api/play?q=${encodeURIComponent(query)}`);
+    if (apiRes.ok) {
+      const data = await apiRes.json();
+      if (data?.videoId) {
+        return {
+          type: 'play_song',
+          query,
+          videoId: data.videoId,
+          title: data.title || query,
+          url: data.watchUrl || `https://www.youtube.com/watch?v=${data.videoId}`,
+          androidPackage: 'com.google.android.youtube'
+        };
+      }
+    }
+  } catch {}
+
+  try {
+    const itunes = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=1`
+    ).then((r) => (r.ok ? r.json() : null));
+    const track = itunes?.results?.[0];
+    if (track?.previewUrl) {
+      return {
+        type: 'play_song',
+        query,
+        title: `${track.trackName}${track.artistName ? ` - ${track.artistName}` : ''}`,
+        previewUrl: track.previewUrl,
+        url: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+        androidPackage: 'com.google.android.youtube'
+      };
+    }
+  } catch {}
+
+  return {
+    type: 'open_url',
+    label: `YouTube: ${query}`,
+    url: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+    androidPackage: 'com.google.android.youtube'
+  };
+}
+
 function resolveMobileTarget(rawTarget) {
   const cleaned = String(rawTarget || '')
     .trim()
@@ -407,17 +463,46 @@ export async function processMobileCommand(rawInput) {
     };
   }
 
-  const ytMatch = input.match(/^(?:please\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
-  if (ytMatch) {
-    const q = ytMatch[1].trim().replace(/\s+on\s+youtube$/i, '').trim();
+  const spotifyMatch = input.match(/^(?:please\s+)?play\s+(.+?)\s+on\s+spotify$/i);
+  if (spotifyMatch) {
+    const q = normalizeSongQuery(spotifyMatch[1]);
     return {
-      reply: `Searching YouTube for "${q}".`,
+      reply: `Opening "${q}" on Spotify, ${settings.userName}.`,
       phoneAction: {
         type: 'open_url',
-        label: `YouTube: ${q}`,
-        url: `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
-        androidPackage: 'com.google.android.youtube'
+        label: `Spotify: ${q}`,
+        url: `https://open.spotify.com/search/${encodeURIComponent(q)}`,
+        androidPackage: 'com.spotify.music'
       }
+    };
+  }
+
+  if (/^(?:stop|pause|close)\s+(?:the\s+)?(?:song|music|player|playback)$/i.test(lower)) {
+    return {
+      reply: `Stopped music playback, ${settings.userName}.`,
+      phoneAction: { type: 'stop_song' }
+    };
+  }
+
+  const ytMatch = input.match(/^(?:please\s+|can you\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
+  if (ytMatch) {
+    const rawTarget = ytMatch[1].trim();
+    if (/^(?:search youtube for|youtube)/i.test(input)) {
+      const q = rawTarget.replace(/\s+on\s+youtube$/i, '').trim();
+      return {
+        reply: `Searching YouTube for "${q}".`,
+        phoneAction: {
+          type: 'open_url',
+          label: `YouTube: ${q}`,
+          url: `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+          androidPackage: 'com.google.android.youtube'
+        }
+      };
+    }
+    const track = await resolveSongTrack(rawTarget);
+    return {
+      reply: track.videoId || track.previewUrl ? `Playing "${track.title}".` : `Opening YouTube for "${track.label}".`,
+      phoneAction: track
     };
   }
 
@@ -435,7 +520,7 @@ export async function processMobileCommand(rawInput) {
       const sys = [
         `You are ${settings.assistantName} Mobile, a concise, helpful J.A.R.V.I.S.-style AI assistant running directly on the user's phone.`,
         `User name: "${settings.userName}". Saved contacts sample: ${contactsHint || 'none'}.`,
-        `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer", "value": string}}.`,
+        `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"play_song"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer", "value": string}}.`,
         `Keep voice replies crisp (1-3 sentences).`
       ].join('\n');
       const data = await postGeminiDirect(settings, {
@@ -451,6 +536,7 @@ export async function processMobileCommand(rawInput) {
       let timerOut = null;
       const a = parsed.action;
       if (a?.type === 'open_app') phoneAction = resolveMobileTarget(a.value);
+      else if (a?.type === 'play_song' && a.value) phoneAction = await resolveSongTrack(a.value);
       else if (a?.type === 'open_url' && a.value) phoneAction = { type: 'open_url', label: a.value, url: a.value };
       else if (a?.type === 'web_search' && a.value) phoneAction = { type: 'open_url', label: a.value, url: `https://www.google.com/search?q=${encodeURIComponent(a.value)}` };
       else if (a?.type === 'maps_search' && a.value) phoneAction = { type: 'open_url', label: a.value, url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(a.value)}`, androidPackage: 'com.google.android.apps.maps' };

@@ -21,6 +21,11 @@ const linkState = document.getElementById('linkState');
 const actionBanner = document.getElementById('actionBanner');
 const actionLink = document.getElementById('actionLink');
 const dismissActionBtn = document.getElementById('dismissActionBtn');
+const playerCard = document.getElementById('playerCard');
+const playerTitle = document.getElementById('playerTitle');
+const playerYtLink = document.getElementById('playerYtLink');
+const closePlayerBtn = document.getElementById('closePlayerBtn');
+const playerBody = document.getElementById('playerBody');
 
 let phonePin = localStorage.getItem('sigma_phone_pin') || '';
 let ttsOn = localStorage.getItem('sigma_phone_tts') !== '0';
@@ -104,9 +109,9 @@ async function sendCommand(text) {
       localStorage.setItem('sigma_voice_name', voiceName);
     }
     replyBox.textContent = res.reply;
-    speak(res.reply);
+    if (res.phoneAction?.type !== 'play_song') speak(res.reply);
     if (res.phoneAction) handlePcAction(res.phoneAction, { fromSelf: true });
-    if (!ttsOn) setOrb('idle', 'SIGMA');
+    if (!ttsOn || res.phoneAction?.type === 'play_song') setOrb('idle', 'SIGMA');
   } catch (err) {
     replyBox.textContent = err.message;
     setOrb('idle', 'SIGMA');
@@ -437,6 +442,29 @@ function buildMobileOpenHref(payload) {
   return payload.url;
 }
 
+function stopInAppPlayer() {
+  playerBody.innerHTML = '';
+  playerCard.classList.add('hidden');
+}
+
+function playSongInApp(payload) {
+  stopInAppPlayer();
+  playerTitle.textContent = payload.title || payload.query || 'Playing Song';
+  const ytHref = buildMobileOpenHref({ url: payload.url, androidPackage: payload.androidPackage });
+  playerYtLink.href = ytHref;
+  if (ytHref.startsWith('intent:')) playerYtLink.removeAttribute('target');
+  else playerYtLink.target = '_blank';
+
+  if (payload.videoId) {
+    const iframe = document.createElement('iframe');
+    iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(payload.videoId)}?autoplay=1&playsinline=1&rel=0`;
+    iframe.allow = 'autoplay; encrypted-media; picture-in-picture';
+    iframe.allowFullscreen = true;
+    playerBody.appendChild(iframe);
+  }
+  playerCard.classList.remove('hidden');
+}
+
 function handlePcAction(payload, { fromSelf = false } = {}) {
   if (!payload || !payload.type) return;
   const prefix = fromSelf ? 'Sigma Mobile' : 'PC Sigma';
@@ -444,6 +472,14 @@ function handlePcAction(payload, { fromSelf = false } = {}) {
     navigator.vibrate(payload.type === 'ring' ? [400, 200, 400, 200, 400] : [180]);
   }
 
+  if (payload.type === 'stop_song') {
+    stopInAppPlayer();
+    return;
+  }
+  if (payload.type === 'play_song') {
+    playSongInApp(payload);
+    return;
+  }
   if (payload.type === 'call' && payload.phone) {
     const telHref = `tel:${payload.phone}`;
     actionLink.href = telHref;
@@ -551,6 +587,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 dismissActionBtn.addEventListener('click', () => actionBanner.classList.add('hidden'));
+closePlayerBtn.addEventListener('click', stopInAppPlayer);
 
 pinForm.addEventListener('submit', async (e) => {
   e.preventDefault();
