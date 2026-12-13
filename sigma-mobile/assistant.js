@@ -64,6 +64,8 @@ export function getMobileSettings() {
     city: '',
     pcUrl: '',
     pcPin: '',
+    gistId: '',
+    gistToken: '',
     mode: 'phone',
     profileText: ''
   };

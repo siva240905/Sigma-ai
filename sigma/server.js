@@ -44,6 +44,7 @@ import {
   setPhoneDispatcher,
   transcribeAudioWithGemini
 } from './lib/actions.js';
+import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
@@ -128,6 +129,7 @@ export function pushToPhone(payload) {
 setPhoneDispatcher(pushToPhone);
 
 export function triggerSigmaShutdown() {
+  stopCloudBrainLoop();
   for (const res of sseClients) {
     try {
       res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
@@ -346,8 +348,10 @@ async function handleRequest(req, res) {
         hasGeminiKey: Boolean(s.geminiApiKey),
         hasGoogleContacts: Boolean(s.googleRefreshToken),
         hasGoogleClientConfig: Boolean(s.googleClientId && s.googleClientSecret),
+        hasCloudBrain: Boolean(s.gistId && (s.gistToken || s.cloudBrainUrl)),
         geminiApiKey: s.geminiApiKey ? '••••••••' : '',
         smtpPassword: s.smtpPassword ? '••••••••' : '',
+        gistToken: s.gistToken ? '••••••••' : '',
         googleClientSecret: s.googleClientSecret ? '••••••••' : '',
         googleRefreshToken: s.googleRefreshToken ? '••••••••' : '',
         phonePin: isLocalRequest(req) ? s.phonePin : '••••'
@@ -399,14 +403,25 @@ async function handleRequest(req, res) {
       if (typeof body.googleClientSecret === 'string' && body.googleClientSecret !== '••••••••') {
         patch.googleClientSecret = body.googleClientSecret.trim();
       }
+      if (typeof body.cloudBrainUrl === 'string') {
+        patch.cloudBrainUrl = body.cloudBrainUrl.trim().replace(/\/+$/, '');
+      }
+      if (typeof body.gistId === 'string') {
+        patch.gistId = body.gistId.trim();
+      }
+      if (typeof body.gistToken === 'string' && body.gistToken !== '••••••••') {
+        patch.gistToken = body.gistToken.trim();
+      }
       const updated = updateSettings(patch);
       return sendJson(res, 200, {
         ...updated,
         hasGeminiKey: Boolean(updated.geminiApiKey),
         hasGoogleContacts: Boolean(updated.googleRefreshToken),
         hasGoogleClientConfig: Boolean(updated.googleClientId && updated.googleClientSecret),
+        hasCloudBrain: Boolean(updated.gistId && (updated.gistToken || updated.cloudBrainUrl)),
         geminiApiKey: updated.geminiApiKey ? '••••••••' : '',
         smtpPassword: updated.smtpPassword ? '••••••••' : '',
+        gistToken: updated.gistToken ? '••••••••' : '',
         googleClientSecret: updated.googleClientSecret ? '••••••••' : '',
         googleRefreshToken: updated.googleRefreshToken ? '••••••••' : ''
       });
@@ -654,6 +669,14 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
       activeHttpsPort = null;
     }
   }
+
+  startCloudBrainLoop({
+    onCommand: (input, ctx) => processAssistantInput(input, ctx),
+    onQueuedExecution: (input, result) => {
+      if (commandListener) commandListener(input, result, 'cloud');
+      if (result?.shutdownSigma) triggerSigmaShutdown();
+    }
+  });
 
   return { server, httpsServer, port: listenPort, httpsPort: activeHttpsPort };
 }

@@ -53,10 +53,19 @@
         <input id="pcUrlInput" type="text" placeholder="Leave blank for standalone phone-only" />
       </label>
       <label class="field">
-        Optional: PC Phone PIN
+        Optional: Phone / Brain PIN
         <input id="pcPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4-digit PIN" />
       </label>
+      <label class="field">
+        Optional: Shared Brain Gist ID (if not set in Vercel Env)
+        <input id="gistIdInput" type="text" placeholder="Private GitHub Gist ID" />
+      </label>
+      <label class="field">
+        Optional: GitHub Token (gist scope, if not set in Vercel)
+        <input id="gistTokenInput" type="password" placeholder="ghp_... or github_pat_..." />
+      </label>
       <div class="row-btns">
+        <button id="syncBrainBtn" type="button" class="btn accent">Sync Cloud Brain</button>
         <button id="testPcBtn" type="button" class="btn">Test PC Link</button>
         <button id="openPcPageBtn" type="button" class="btn">Open PC Bridge</button>
       </div>

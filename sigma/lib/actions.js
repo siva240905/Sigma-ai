@@ -18,6 +18,7 @@ import {
   updateSettings
 } from './storage.js';
 import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
+import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
 import { getTelemetry } from './telemetry.js';
 
 const execFileAsync = promisify(execFile);
@@ -389,8 +390,15 @@ export function setPhoneDispatcher(fn) {
 }
 
 function dispatchPhoneAction(payload) {
-  if (!phoneDispatcher) return { delivered: 0 };
-  return phoneDispatcher(payload);
+  const local = phoneDispatcher ? phoneDispatcher(payload) : { delivered: 0 };
+  if (local.delivered === 0) {
+    const s = getSettings();
+    if (s.gistId && s.gistToken) {
+      pushPhoneActionToCloud(payload).catch(() => {});
+      return { delivered: 0, queuedCloud: true };
+    }
+  }
+  return local;
 }
 
 function splitRecipientAndMessage(rest) {
@@ -457,15 +465,15 @@ function sendCallToPhone(targetQuery, { returnDirectly = false } = {}) {
       phoneAction: payload
     };
   }
-  const { delivered } = dispatchPhoneAction(payload);
-  if (delivered === 0) {
+  const { delivered, queuedCloud } = dispatchPhoneAction(payload);
+  if (delivered === 0 && !queuedCloud) {
     return {
       reply: `Your phone isn't connected right now, ${settings.userName}. Open the Phone URL (/phone) on your phone first so I can dial ${resolved.name} (${resolved.phone}).`,
       action: 'phone_offline'
     };
   }
   return {
-    reply: `Dialing ${resolved.name} (${resolved.phone}) on your phone, ${settings.userName}.`,
+    reply: `Dialing ${resolved.name} (${resolved.phone}) on your phone${queuedCloud ? ' (via Shared Brain)' : ''}, ${settings.userName}.`,
     action: 'phone_call'
   };
 }
@@ -492,15 +500,15 @@ function sendSmsToPhone(targetQuery, message = '', { returnDirectly = false } = 
       phoneAction: payload
     };
   }
-  const { delivered } = dispatchPhoneAction(payload);
-  if (delivered === 0) {
+  const { delivered, queuedCloud } = dispatchPhoneAction(payload);
+  if (delivered === 0 && !queuedCloud) {
     return {
       reply: `Your phone isn't connected right now. Open /phone on your phone first to message ${resolved.name}.`,
       action: 'phone_offline'
     };
   }
   return {
-    reply: `Opening SMS to ${resolved.name} on your phone, ${settings.userName}.`,
+    reply: `Opening SMS to ${resolved.name} on your phone${queuedCloud ? ' (via Shared Brain)' : ''}, ${settings.userName}.`,
     action: 'phone_sms'
   };
 }
@@ -1479,12 +1487,26 @@ export async function processAssistantInput(rawInput, context = {}) {
     return { reply, action: 'list_contacts' };
   }
 
-  if (/\b(ring|find)\s+(my\s+)?(phone|mobile)\b/.test(lower)) {
-    const { delivered } = dispatchPhoneAction({ type: 'ring', label: 'Find Phone' });
-    appendHistory({ input, action: delivered ? 'phone_ring' : 'phone_offline', ok: delivered > 0 });
+  if (/^(?:sync\s+(?:cloud\s+)?brain|sync\s+sigma)$/i.test(lower)) {
+    const syncRes = await syncCloudBrainOnce({
+      onCommand: (cmd, ctx) => processAssistantInput(cmd, ctx)
+    });
+    if (syncRes.configured === false) {
+      return { reply: 'Shared Cloud Brain is not configured yet. Run "brain setup" in Sigma Command Prompt.', action: 'brain_unconfigured' };
+    }
     return {
-      reply: delivered ? `Ringing your phone now, ${settings.userName}.` : `No phone is connected right now, ${settings.userName}.`,
-      action: delivered ? 'phone_ring' : 'phone_offline'
+      reply: syncRes.ok ? `Synced with Shared Cloud Brain, ${settings.userName}.` : `Brain sync error: ${syncRes.error}`,
+      action: syncRes.ok ? 'brain_synced' : 'error'
+    };
+  }
+
+  if (/\b(ring|find)\s+(my\s+)?(phone|mobile)\b/.test(lower)) {
+    const { delivered, queuedCloud } = dispatchPhoneAction({ type: 'ring', label: 'Find Phone' });
+    const ok = delivered > 0 || Boolean(queuedCloud);
+    appendHistory({ input, action: ok ? 'phone_ring' : 'phone_offline', ok });
+    return {
+      reply: ok ? `Ringing your phone now${queuedCloud ? ' (via Shared Brain)' : ''}, ${settings.userName}.` : `No phone is connected right now, ${settings.userName}.`,
+      action: ok ? 'phone_ring' : 'phone_offline'
     };
   }
 

@@ -1,6 +1,6 @@
 import { mountHoloOrb } from './orb-widget.js';
 import { initVoices, speakWithVoice } from './tts-voice.js';
-import { clearContacts, getContacts, importContactsBulk, importContactsFromText } from './contacts.js';
+import { clearContacts, getContacts, importContactsBulk, importContactsFromText, saveContacts } from './contacts.js';
 import { getMobileSettings, normalizePcUrl, processMobileCommand, saveMobileSettings, transcribeAudioDirect } from './assistant.js';
 
 const orb = mountHoloOrb(document.getElementById('orbCanvas'));
@@ -38,6 +38,9 @@ const cityInput = document.getElementById('cityInput');
 const profileInput = document.getElementById('profileInput');
 const pcUrlInput = document.getElementById('pcUrlInput');
 const pcPinInput = document.getElementById('pcPinInput');
+const gistIdInput = document.getElementById('gistIdInput');
+const gistTokenInput = document.getElementById('gistTokenInput');
+const syncBrainBtn = document.getElementById('syncBrainBtn');
 const testPcBtn = document.getElementById('testPcBtn');
 const openPcPageBtn = document.getElementById('openPcPageBtn');
 const contactsCountLabel = document.getElementById('contactsCountLabel');
@@ -57,6 +60,8 @@ let deferredInstallPrompt = null;
 let pcEvents = null;
 let pcLinked = false;
 let pcReconnectTimer = null;
+let cloudBrainReady = false;
+let brainPollTimer = null;
 
 function setOrb(state, label) {
   orb.setState(state);
@@ -71,7 +76,15 @@ function updateHeaderUi() {
   ttsBtn.textContent = `TTS: ${s.ttsEnabled ? 'ON' : 'OFF'}`;
   modeBtn.textContent = isPcMode ? 'PC' : 'PHONE';
   cmdInput.placeholder = isPcMode ? 'Send command to your PC...' : 'Ask Sigma Mobile...';
-  netBadge.textContent = pcLinked ? 'PC LINKED' : navigator.onLine ? 'STANDALONE' : 'OFFLINE';
+  netBadge.textContent = pcLinked
+    ? cloudBrainReady
+      ? 'CLOUD + PC'
+      : 'PC LINKED'
+    : cloudBrainReady
+      ? 'CLOUD BRAIN'
+      : navigator.onLine
+        ? 'STANDALONE'
+        : 'OFFLINE';
   contactsCountLabel.textContent = `Contacts saved on phone: ${getContacts().length}`;
   document.querySelectorAll('.q-btn').forEach((btn) => {
     if (!btn.dataset.mobileLabel) btn.dataset.mobileLabel = btn.textContent;
@@ -348,16 +361,125 @@ async function sendToPc(cmd, s) {
   }
 }
 
+function brainHeaders(s = getMobileSettings()) {
+  const h = { 'Content-Type': 'application/json' };
+  if (s.pcPin) h['x-sigma-pin'] = s.pcPin;
+  if (s.gistToken) h['x-sigma-gist-token'] = s.gistToken;
+  if (s.gistId) h['x-sigma-gist-id'] = s.gistId;
+  if (s.geminiApiKey) h['x-gemini-key'] = s.geminiApiKey;
+  return h;
+}
+
+async function initCloudBrain({ pullFull = true } = {}) {
+  if (!navigator.onLine) {
+    cloudBrainReady = false;
+    updateHeaderUi();
+    return false;
+  }
+  const s = getMobileSettings();
+  try {
+    const res = await fetch(`./api/brain${pullFull ? '?full=1' : ''}`, {
+      headers: brainHeaders(s),
+      signal: AbortSignal.timeout(6000)
+    });
+    if (res.status === 401) {
+      cloudBrainReady = false;
+      updateHeaderUi();
+      return false;
+    }
+    const data = await res.json();
+    cloudBrainReady = Boolean(data?.configured);
+    if (cloudBrainReady) {
+      if (data.profile?.summaryText) {
+        saveMobileSettings({
+          userName: data.profile.name || s.userName,
+          profileText: data.profile.summaryText
+        });
+      }
+      if (Array.isArray(data.contacts) && data.contacts.length) {
+        saveContacts(data.contacts);
+      }
+      startBrainPhonePoll();
+    }
+    updateHeaderUi();
+    return cloudBrainReady;
+  } catch {
+    cloudBrainReady = false;
+    updateHeaderUi();
+    return false;
+  }
+}
+
+async function pollCloudPhoneActions() {
+  if (!cloudBrainReady || !navigator.onLine || document.hidden) return;
+  try {
+    const res = await fetch('./api/brain', {
+      method: 'POST',
+      headers: brainHeaders(),
+      signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ action: 'poll_phone' })
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    for (const payload of data?.pendingPhoneActions || []) {
+      if (payload?.type === 'ring') {
+        playAlarmTone();
+        replyBox.textContent = 'PC Sigma is ringing your phone!';
+        speak('Here I am!');
+      } else if (payload?.type === 'notify' && payload.message) {
+        replyBox.textContent = `PC Sigma: ${payload.message}`;
+        speak(payload.message);
+      } else {
+        executePhoneAction(payload);
+      }
+    }
+  } catch {}
+}
+
+function startBrainPhonePoll() {
+  if (brainPollTimer) return;
+  brainPollTimer = setInterval(pollCloudPhoneActions, 10000);
+}
+
+async function sendToCloudBrain(cmd, s) {
+  const res = await fetch('./api/brain', {
+    method: 'POST',
+    headers: brainHeaders(s),
+    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify({ action: 'command', input: cmd, source: 'phone', mode: s.mode || 'phone' })
+  });
+  if (res.status === 401) {
+    return { reply: 'Shared Brain rejected PIN. Set your PIN in SETUP.' };
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
   const s = getMobileSettings();
   const explicitPc = /\b(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop)\b|\b(lock pc|top ram|system status|shutdown sigma)\b/i.test(cmd);
-  const usePc = s.mode === 'pc' || (explicitPc && Boolean(normalizePcUrl(s.pcUrl)));
+  const useLocalPc = (s.mode === 'pc' || explicitPc) && pcLinked && Boolean(normalizePcUrl(s.pcUrl));
 
   setOrb('thinking', 'THINKING');
-  replyBox.textContent = `> ${cmd}\n${usePc ? 'Sending to PC...' : 'Thinking...'}`;
-  const res = usePc ? await sendToPc(cmd, s) : await processMobileCommand(cmd);
+  replyBox.textContent = `> ${cmd}\n${useLocalPc ? 'Sending to PC...' : cloudBrainReady ? 'Thinking (Shared Brain)...' : 'Thinking...'}`;
+
+  let res;
+  if (useLocalPc) {
+    res = await sendToPc(cmd, s);
+  } else if (cloudBrainReady && navigator.onLine) {
+    try {
+      res = await sendToCloudBrain(cmd, s);
+    } catch {
+      res = await processMobileCommand(cmd);
+    }
+  } else if (s.mode === 'pc' && normalizePcUrl(s.pcUrl)) {
+    res = await sendToPc(cmd, s);
+  } else {
+    res = await processMobileCommand(cmd);
+  }
+
   updateHeaderUi();
   replyBox.textContent = res.reply;
   if (res.phoneAction?.type !== 'play_song') {
@@ -485,6 +607,13 @@ async function importViaAndroidPicker() {
       .filter((c) => c.name && (c.phone || c.email));
     if (!mapped.length) return true;
     const summary = importContactsBulk(mapped);
+    if (cloudBrainReady) {
+      await fetch('./api/brain', {
+        method: 'POST',
+        headers: brainHeaders(),
+        body: JSON.stringify({ action: 'import_contacts', contacts: mapped })
+      }).catch(() => {});
+    }
     updateHeaderUi();
     replyBox.textContent = `Imported ${summary.added} new and updated ${summary.updated} contacts directly on your phone (Total: ${summary.contactsCount}).`;
     speak(`Synced ${summary.total} contacts.`);
@@ -513,9 +642,9 @@ document.querySelectorAll('.q-btn').forEach((b) => {
 
 modeBtn.addEventListener('click', () => {
   const s = getMobileSettings();
-  if (s.mode !== 'pc' && !normalizePcUrl(s.pcUrl)) {
+  if (s.mode !== 'pc' && !cloudBrainReady && !normalizePcUrl(s.pcUrl)) {
     setupBtn.click();
-    replyBox.textContent = 'Enter your PC URL (e.g. https://10.166.139.26:4443) and PIN in SETUP to connect to your PC.';
+    replyBox.textContent = 'Connect Cloud Brain (GitHub Gist) or enter your local PC URL + PIN in SETUP first.';
     return;
   }
   const nextMode = s.mode === 'pc' ? 'phone' : 'pc';
@@ -555,6 +684,13 @@ contactsFileInput.addEventListener('change', async () => {
   if (!file) return;
   const raw = await file.text();
   const summary = importContactsFromText(raw, file.name);
+  if (cloudBrainReady) {
+    await fetch('./api/brain', {
+      method: 'POST',
+      headers: brainHeaders(),
+      body: JSON.stringify({ action: 'import_contacts', contacts: getContacts() })
+    }).catch(() => {});
+  }
   updateHeaderUi();
   replyBox.textContent = `Imported ${summary.added} new and updated ${summary.updated} contacts from ${file.name} (Total: ${summary.contactsCount}).`;
   speak(`Imported ${summary.total} contacts.`);
@@ -576,11 +712,28 @@ setupBtn.addEventListener('click', () => {
   profileInput.value = s.profileText || '';
   pcUrlInput.value = s.pcUrl || '';
   pcPinInput.value = s.pcPin || '';
+  gistIdInput.value = s.gistId || '';
+  gistTokenInput.value = s.gistToken || '';
   updateHeaderUi();
   setupModal.classList.remove('hidden');
 });
 
 closeSetupBtn.addEventListener('click', () => setupModal.classList.add('hidden'));
+
+syncBrainBtn.addEventListener('click', async () => {
+  saveMobileSettings({
+    pcPin: pcPinInput.value.trim(),
+    gistId: gistIdInput.value.trim(),
+    gistToken: gistTokenInput.value.trim(),
+    geminiApiKey: geminiKeyInput.value.trim()
+  });
+  replyBox.textContent = 'Connecting to Shared Cloud Brain...';
+  const ok = await initCloudBrain({ pullFull: true });
+  setupModal.classList.add('hidden');
+  replyBox.textContent = ok
+    ? `Shared Cloud Brain connected! Synced ${getContacts().length} contacts and profile.`
+    : 'Shared Brain not configured yet. Set SIGMA_GIST_TOKEN & SIGMA_GIST_ID on Vercel (or enter Gist ID & GitHub Token in SETUP).';
+});
 
 testPcBtn.addEventListener('click', async () => {
   const base = normalizePcUrl(pcUrlInput.value);
@@ -622,9 +775,12 @@ setupForm.addEventListener('submit', (e) => {
     city: cityInput.value.trim(),
     profileText: profileInput.value.trim(),
     pcUrl: nextPcUrl,
-    pcPin: pcPinInput.value.trim()
+    pcPin: pcPinInput.value.trim(),
+    gistId: gistIdInput.value.trim(),
+    gistToken: gistTokenInput.value.trim()
   });
   updateHeaderUi();
+  initCloudBrain({ pullFull: true });
   connectPcBridge();
   setupModal.classList.add('hidden');
   replyBox.textContent = nextPcUrl
@@ -648,15 +804,20 @@ installBtn.addEventListener('click', async () => {
 
 window.addEventListener('online', () => {
   updateHeaderUi();
+  initCloudBrain({ pullFull: false });
   connectPcBridge();
 });
 window.addEventListener('offline', () => {
   pcLinked = false;
+  cloudBrainReady = false;
   updateHeaderUi();
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && getMobileSettings().pcUrl && (!pcEvents || pcEvents.readyState === EventSource.CLOSED)) {
     connectPcBridge();
+  }
+  if (!document.hidden && cloudBrainReady) {
+    pollCloudPhoneActions();
   }
 });
 
@@ -667,4 +828,5 @@ if ('serviceWorker' in navigator) {
 initVoices();
 initVoice();
 updateHeaderUi();
+initCloudBrain({ pullFull: true });
 connectPcBridge();

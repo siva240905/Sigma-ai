@@ -6,6 +6,7 @@ import { getSettings, getState, ROOT_DIR, updateSettings } from './lib/storage.j
 import { openHudInDesktopBrowser, processAssistantInput } from './lib/actions.js';
 import { getPhoneClientCount, startServer, triggerSigmaShutdown } from './server.js';
 import { importContactsFromFile, syncGoogleContacts } from './lib/google-contacts.js';
+import { pushPcDataToCloudBrain, setupCloudBrain, syncCloudBrainOnce } from './lib/cloud-brain.js';
 
 const settings = getSettings();
 const port = Number(process.env.SIGMA_PORT || settings.port || 4242);
@@ -49,7 +50,7 @@ function printBanner() {
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
   console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : type any command, or: orb | phone | contacts setup | contacts sync | setup | exit${C.reset}\n`);
+  console.log(`  Commands : type any command, or: orb | phone | brain setup | brain sync | setup | exit${C.reset}\n`);
 }
 
 function redrawPrompt() {
@@ -198,6 +199,54 @@ async function handleLine(rawLine) {
     } catch (err) {
       console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
     }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'brain setup') {
+    const ask = (q) => new Promise((resolve) => rl.question(q, (ans) => resolve(ans.trim())));
+    const cur = getSettings();
+    console.log(`${C.cyan}--- Sigma Shared Cloud Brain Setup (Vercel + Private GitHub Gist) ---${C.reset}`);
+    console.log(`${C.dim}Create a GitHub Token with "gist" scope at https://github.com/settings/tokens${C.reset}`);
+    const token = (await ask(`GitHub Token [${cur.gistToken ? 'keep saved' : 'required'}]: `)) || cur.gistToken;
+    const cloudBrainUrl = (await ask(`Vercel Sigma Mobile URL [${cur.cloudBrainUrl || 'optional'}]: `)) || cur.cloudBrainUrl;
+    const gistId = (await ask(`Existing Gist ID (leave blank to auto-create private Gist) [${cur.gistId || 'auto'}]: `)) || cur.gistId;
+    if (!token) {
+      console.log(`${C.yellow}[SIGMA] GitHub Token is required.${C.reset}`);
+      redrawPrompt();
+      return;
+    }
+    try {
+      const res = await setupCloudBrain({ token, cloudBrainUrl, gistId });
+      console.log(`${C.green}[SIGMA] Shared Brain connected! Private Gist ID: ${res.gistId}${C.reset}`);
+      console.log(`${C.green}[SIGMA] Uploaded profile (${res.profileName || 'Sivakumar'}) & ${res.contactsCount} contacts.${C.reset}`);
+      console.log(`${C.cyan}[NEXT] Add these in Vercel Env Vars (or Sigma Mobile SETUP):${C.reset}`);
+      console.log(`  SIGMA_GIST_ID    = ${res.gistId}`);
+      console.log(`  SIGMA_GIST_TOKEN = <your-github-token>`);
+      console.log(`  SIGMA_PIN        = ${cur.phonePin || '3757'}`);
+      console.log(`  GEMINI_API_KEY   = <your-gemini-key>`);
+    } catch (err) {
+      console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'brain sync') {
+    try {
+      const pushed = await pushPcDataToCloudBrain();
+      await syncCloudBrainOnce({ onCommand: (cmd, ctx) => processAssistantInput(cmd, ctx) });
+      console.log(`${C.green}[SIGMA] Shared Brain synced (${pushed.contactsCount} contacts).${C.reset}`);
+    } catch (err) {
+      console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'brain status') {
+    const cur = getSettings();
+    console.log(`${C.cyan}[BRAIN] Gist ID: ${cur.gistId || 'not set'} | Token: ${cur.gistToken ? 'saved' : 'not set'} | Vercel URL: ${cur.cloudBrainUrl || 'not set'}${C.reset}`);
     redrawPrompt();
     return;
   }
