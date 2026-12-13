@@ -9,6 +9,7 @@ export const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const BRIEFINGS_FILE = path.join(DATA_DIR, 'briefings.json');
+const PROFILE_FILE = path.join(DATA_DIR, 'profile.json');
 
 const DEFAULT_SETTINGS = {
   assistantName: 'Sigma',
@@ -296,4 +297,15 @@ export function addBriefing({ title, summary, status = 'ok', source = 'manual' }
   briefings.unshift(item);
   writeJson(BRIEFINGS_FILE, briefings.slice(0, 15));
   return item;
+}
+
+export function getProfile() {
+  const data = readJson(PROFILE_FILE, {});
+  return data && typeof data === 'object' ? data : {};
+}
+
+export function updateProfile(patch = {}) {
+  const next = { ...getProfile(), ...patch, updatedAt: new Date().toISOString() };
+  writeJson(PROFILE_FILE, next);
+  return next;
 }

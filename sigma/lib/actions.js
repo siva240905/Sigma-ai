@@ -11,6 +11,7 @@ import {
   DATA_DIR,
   findContact,
   getBriefings,
+  getProfile,
   getSettings,
   getState,
   toggleTask,
@@ -665,12 +666,18 @@ async function postGeminiWithFallback(settings, body) {
 
 async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false } = {}) {
   if (!settings.geminiApiKey) return null;
+  const profile = getProfile();
+  const profileLine = profile?.summaryText ? `User personal profile & preferences: ${profile.summaryText}` : '';
 
   const systemPrompt = [
     isMobile
       ? `You are ${settings.assistantName} Mobile, a calm, concise J.A.R.V.I.S.-style AI assistant running directly on the user's phone (do NOT launch apps or browser windows on the PC unless the user explicitly says "on PC").`
       : `You are ${settings.assistantName}, a calm, concise, intelligent J.A.R.V.I.S.-style AI assistant running on the user's Windows PC.`,
     `Address the user as "${settings.userName}" occasionally without overdoing it.`,
+    profileLine,
+    profile?.learningPreferences?.studySequence
+      ? `When answering study, coding, or placement questions, follow "${profile.learningPreferences.studySequence}" in simple English (with an easy Thanglish meaning if helpful).`
+      : '',
     isMobile ? 'Active client: Mobile Phone.' : `Live PC telemetry: ${formatTelemetrySummary(telemetry)}.`,
     `Pending tasks (${state.tasks.filter((t) => !t.done).length}): ${state.tasks
       .filter((t) => !t.done)
@@ -1145,6 +1152,36 @@ export async function processAssistantInput(rawInput, context = {}) {
     const reply = `It is currently ${now}, ${settings.userName}.`;
     appendHistory({ input, action: 'time', ok: true });
     return { reply, action: 'time' };
+  }
+
+  if (/^(?:who am i|tell me about myself|my profile|about me)$/i.test(lower)) {
+    const p = getProfile();
+    if (p?.name) {
+      return {
+        reply: `You're ${p.name}, ${p.degree} at ${p.college} (CGPA ${p.cgpa}). From ${p.hometown}, aiming for placements first and ${p.longTermGoal} long term.`,
+        action: 'profile_summary'
+      };
+    }
+  }
+
+  if (/^(?:my projects?|what are my projects|list my projects?)$/i.test(lower)) {
+    const p = getProfile();
+    if (Array.isArray(p?.projects) && p.projects.length) {
+      return {
+        reply: `Your projects: ${p.projects.slice(0, 6).join('; ')}. (${p.resumeNote || ''})`.trim(),
+        action: 'profile_projects'
+      };
+    }
+  }
+
+  if (/^(?:my startup|tell me about tricore|tricore|my events?)$/i.test(lower)) {
+    const p = getProfile();
+    if (p?.startupAndEvents?.startup) {
+      return {
+        reply: `${p.startupAndEvents.startup}. Events: ${(p.startupAndEvents.events || []).join('; ')}.`,
+        action: 'profile_startup'
+      };
+    }
   }
 
   if (/\b(what('?s| is) (the |today'?s )?date|today'?s date)\b/.test(lower)) {

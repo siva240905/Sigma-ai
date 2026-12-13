@@ -64,7 +64,8 @@ export function getMobileSettings() {
     city: '',
     pcUrl: '',
     pcPin: '',
-    mode: 'phone'
+    mode: 'phone',
+    profileText: ''
   };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -526,15 +527,23 @@ export async function processMobileCommand(rawInput) {
     }
   }
 
+  if (/^(?:who am i|tell me about myself|my profile|about me)$/i.test(lower)) {
+    if (settings.profileText) {
+      return { reply: settings.profileText.slice(0, 320) };
+    }
+    return { reply: `You're ${settings.userName}. Open SETUP to paste your profile or connect your PC to auto-sync your profile.` };
+  }
+
   if (settings.geminiApiKey) {
     try {
       const contactsHint = getContacts().slice(0, 15).map((c) => `${c.name}${c.phone ? `[${c.phone}]` : ''}`).join('; ');
       const sys = [
         `You are ${settings.assistantName} Mobile, a concise, helpful J.A.R.V.I.S.-style AI assistant running directly on the user's phone.`,
         `User name: "${settings.userName}". Saved contacts sample: ${contactsHint || 'none'}.`,
+        settings.profileText ? `User personal profile & study preferences: ${settings.profileText}` : '',
         `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"play_song"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer", "value": string}}.`,
-        `Keep voice replies crisp (1-3 sentences).`
-      ].join('\n');
+        `Keep voice replies crisp (1-3 sentences, unless answering a study/concept question).`
+      ].filter(Boolean).join('\n');
       const data = await postGeminiDirect(settings, {
         systemInstruction: { parts: [{ text: sys }] },
         contents: [...memory, { role: 'user', parts: [{ text: input }] }],

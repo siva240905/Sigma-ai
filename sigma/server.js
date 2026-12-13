@@ -16,11 +16,13 @@ import {
   deleteNote,
   deleteTask,
   getBriefings,
+  getProfile,
   getSettings,
   getState,
   importContactsBulk,
   ROOT_DIR,
   toggleTask,
+  updateProfile,
   updateSettings
 } from './lib/storage.js';
 import {
@@ -326,6 +328,15 @@ async function handleRequest(req, res) {
         ...getState(),
         briefings: getBriefings()
       });
+    }
+
+    if (pathname === '/api/profile' && req.method === 'GET') {
+      return sendJson(res, 200, getProfile());
+    }
+
+    if (pathname === '/api/profile' && req.method === 'POST') {
+      const body = await readBody(req);
+      return sendJson(res, 200, updateProfile(body));
     }
 
     if (pathname === '/api/settings' && req.method === 'GET') {

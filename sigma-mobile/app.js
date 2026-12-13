@@ -35,6 +35,7 @@ const geminiKeyInput = document.getElementById('geminiKeyInput');
 const geminiModelInput = document.getElementById('geminiModelInput');
 const voiceNameInput = document.getElementById('voiceNameInput');
 const cityInput = document.getElementById('cityInput');
+const profileInput = document.getElementById('profileInput');
 const pcUrlInput = document.getElementById('pcUrlInput');
 const pcPinInput = document.getElementById('pcPinInput');
 const testPcBtn = document.getElementById('testPcBtn');
@@ -268,6 +269,7 @@ async function connectPcBridge() {
   pcEvents.addEventListener('ready', () => {
     pcLinked = true;
     updateHeaderUi();
+    syncProfileFromPc(base, s.pcPin);
   });
   pcEvents.addEventListener('action', (e) => {
     try {
@@ -291,6 +293,20 @@ async function connectPcBridge() {
     updateHeaderUi();
     schedulePcReconnect();
   };
+}
+
+async function syncProfileFromPc(base, pin) {
+  try {
+    const headers = pin ? { 'x-sigma-pin': pin } : {};
+    const p = await fetch(`${base}/api/profile`, { headers, signal: AbortSignal.timeout(4000) }).then((r) => (r.ok ? r.json() : null));
+    if (p?.summaryText) {
+      saveMobileSettings({
+        userName: p.name || getMobileSettings().userName,
+        profileText: p.summaryText
+      });
+      updateHeaderUi();
+    }
+  } catch {}
 }
 
 function showTrustPcCertBanner(baseUrl) {
@@ -557,6 +573,7 @@ setupBtn.addEventListener('click', () => {
   geminiModelInput.value = s.geminiModel || 'gemini-3.1-flash-lite';
   voiceNameInput.value = s.voiceName || '';
   cityInput.value = s.city || '';
+  profileInput.value = s.profileText || '';
   pcUrlInput.value = s.pcUrl || '';
   pcPinInput.value = s.pcPin || '';
   updateHeaderUi();
@@ -603,6 +620,7 @@ setupForm.addEventListener('submit', (e) => {
     geminiModel: geminiModelInput.value.trim() || 'gemini-3.1-flash-lite',
     voiceName: voiceNameInput.value.trim(),
     city: cityInput.value.trim(),
+    profileText: profileInput.value.trim(),
     pcUrl: nextPcUrl,
     pcPin: pcPinInput.value.trim()
   });
