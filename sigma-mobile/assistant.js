@@ -44,6 +44,15 @@ const MOBILE_APP_MAP = {
 
 let memory = [];
 
+export function normalizePcUrl(raw) {
+  let clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = /:4242$/.test(clean) ? `http://${clean}` : `https://${clean}`;
+  }
+  return clean;
+}
+
 export function getMobileSettings() {
   const defaults = {
     assistantName: 'Sigma',
@@ -52,7 +61,10 @@ export function getMobileSettings() {
     geminiModel: 'gemini-3.1-flash-lite',
     ttsEnabled: true,
     voiceName: '',
-    city: ''
+    city: '',
+    pcUrl: '',
+    pcPin: '',
+    mode: 'phone'
   };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);

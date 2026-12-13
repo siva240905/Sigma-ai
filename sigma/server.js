@@ -212,6 +212,17 @@ async function handleRequest(req, res) {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = url.pathname;
 
+  res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sigma-pin');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   try {
     if (pathname === '/api/health' && req.method === 'GET') {
       return sendJson(res, 200, {

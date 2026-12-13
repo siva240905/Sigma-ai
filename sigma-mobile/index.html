@@ -44,6 +44,18 @@
         <button id="fileImportBtn" type="button" class="btn">Import CSV / VCF</button>
         <button id="clearContactsBtn" type="button" class="btn danger">Clear</button>
       </div>
+      <label class="field">
+        Optional: Connect PC Sigma URL (e.g. https://10.166.139.26:4443)
+        <input id="pcUrlInput" type="text" placeholder="Leave blank for standalone phone-only" />
+      </label>
+      <label class="field">
+        Optional: PC Phone PIN
+        <input id="pcPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4-digit PIN" />
+      </label>
+      <div class="row-btns">
+        <button id="testPcBtn" type="button" class="btn">Test PC Link</button>
+        <button id="openPcPageBtn" type="button" class="btn">Open PC Bridge</button>
+      </div>
       <button type="submit" class="btn accent">SAVE ON PHONE</button>
     </form>
   </div>
@@ -53,6 +65,7 @@
       <span class="brand">SIGMA // <span id="netBadge" class="status-badge">STANDALONE</span></span>
       <div class="top-actions">
         <button id="installBtn" class="btn accent hidden">INSTALL</button>
+        <button id="modeBtn" class="btn" title="Switch Phone standalone vs Connected PC">PHONE</button>
         <button id="syncBtn" class="btn" title="Sync phone or Google CSV/VCF contacts">SYNC</button>
         <button id="ttsBtn" class="btn">TTS: ON</button>
         <button id="setupBtn" class="btn">SETUP</button>
@@ -90,14 +103,14 @@
     <section id="replyBox" class="reply-box">Sigma Mobile ready (standalone — no PC required). Tap the Orb or type below.</section>
 
     <section class="quick-grid">
-      <button class="q-btn" data-cmd="open instagram">Instagram</button>
-      <button class="q-btn" data-cmd="open youtube">YouTube</button>
-      <button class="q-btn" data-cmd="open whatsapp">WhatsApp</button>
-      <button class="q-btn" data-cmd="open maps">Maps</button>
-      <button class="q-btn" data-cmd="open spotify">Spotify</button>
-      <button class="q-btn" data-cmd="weather">Weather</button>
-      <button class="q-btn" data-cmd="briefing">Briefing</button>
-      <button class="q-btn" data-cmd="open dialer">Dialer</button>
+      <button class="q-btn" data-cmd="open instagram" data-pc-cmd="briefing">Instagram</button>
+      <button class="q-btn" data-cmd="open youtube" data-pc-cmd="system status">YouTube</button>
+      <button class="q-btn" data-cmd="open whatsapp" data-pc-cmd="top ram">WhatsApp</button>
+      <button class="q-btn" data-cmd="open maps" data-pc-cmd="weather">Maps</button>
+      <button class="q-btn" data-cmd="open spotify" data-pc-cmd="open chrome">Spotify</button>
+      <button class="q-btn" data-cmd="weather" data-pc-cmd="play a song">Weather</button>
+      <button class="q-btn" data-cmd="briefing" data-pc-cmd="mute">Briefing</button>
+      <button class="q-btn" data-cmd="open dialer" data-pc-cmd="lock pc">Dialer</button>
     </section>
 
     <form id="cmdForm" class="cmd-bar">

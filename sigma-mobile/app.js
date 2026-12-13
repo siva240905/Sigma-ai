@@ -1,7 +1,7 @@
 import { mountHoloOrb } from './orb-widget.js';
 import { initVoices, speakWithVoice } from './tts-voice.js';
 import { clearContacts, getContacts, importContactsBulk, importContactsFromText } from './contacts.js';
-import { getMobileSettings, processMobileCommand, saveMobileSettings, transcribeAudioDirect } from './assistant.js';
+import { getMobileSettings, normalizePcUrl, processMobileCommand, saveMobileSettings, transcribeAudioDirect } from './assistant.js';
 
 const orb = mountHoloOrb(document.getElementById('orbCanvas'));
 const orbBtn = document.getElementById('orbBtn');
@@ -21,6 +21,7 @@ const cmdForm = document.getElementById('cmdForm');
 const cmdInput = document.getElementById('cmdInput');
 const micBtn = document.getElementById('micBtn');
 const ttsBtn = document.getElementById('ttsBtn');
+const modeBtn = document.getElementById('modeBtn');
 const syncBtn = document.getElementById('syncBtn');
 const setupBtn = document.getElementById('setupBtn');
 const installBtn = document.getElementById('installBtn');
@@ -34,6 +35,10 @@ const geminiKeyInput = document.getElementById('geminiKeyInput');
 const geminiModelInput = document.getElementById('geminiModelInput');
 const voiceNameInput = document.getElementById('voiceNameInput');
 const cityInput = document.getElementById('cityInput');
+const pcUrlInput = document.getElementById('pcUrlInput');
+const pcPinInput = document.getElementById('pcPinInput');
+const testPcBtn = document.getElementById('testPcBtn');
+const openPcPageBtn = document.getElementById('openPcPageBtn');
 const contactsCountLabel = document.getElementById('contactsCountLabel');
 const pickerImportBtn = document.getElementById('pickerImportBtn');
 const fileImportBtn = document.getElementById('fileImportBtn');
@@ -48,6 +53,9 @@ let audioChunks = [];
 let recordStopTimer = null;
 let activeTimerId = null;
 let deferredInstallPrompt = null;
+let pcEvents = null;
+let pcLinked = false;
+let pcReconnectTimer = null;
 
 function setOrb(state, label) {
   orb.setState(state);
@@ -58,9 +66,24 @@ function setOrb(state, label) {
 
 function updateHeaderUi() {
   const s = getMobileSettings();
+  const isPcMode = s.mode === 'pc';
   ttsBtn.textContent = `TTS: ${s.ttsEnabled ? 'ON' : 'OFF'}`;
-  netBadge.textContent = navigator.onLine ? 'STANDALONE' : 'OFFLINE';
+  modeBtn.textContent = isPcMode ? 'PC' : 'PHONE';
+  cmdInput.placeholder = isPcMode ? 'Send command to your PC...' : 'Ask Sigma Mobile...';
+  netBadge.textContent = pcLinked ? 'PC LINKED' : navigator.onLine ? 'STANDALONE' : 'OFFLINE';
   contactsCountLabel.textContent = `Contacts saved on phone: ${getContacts().length}`;
+  document.querySelectorAll('.q-btn').forEach((btn) => {
+    if (!btn.dataset.mobileLabel) btn.dataset.mobileLabel = btn.textContent;
+    if (!btn.dataset.mobileCmd) btn.dataset.mobileCmd = btn.dataset.cmd || '';
+    if (!isPcMode) {
+      btn.textContent = btn.dataset.mobileLabel;
+      btn.dataset.activeCmd = btn.dataset.mobileCmd;
+    } else {
+      const pcCmd = btn.dataset.pcCmd || btn.dataset.mobileCmd;
+      btn.textContent = pcCmd === 'lock pc' ? 'Lock PC' : pcCmd === 'mute' ? 'Mute / Unmute' : pcCmd.replace(/\b\w/g, (c) => c.toUpperCase());
+      btn.dataset.activeCmd = pcCmd;
+    }
+  });
 }
 
 function speak(text) {
@@ -207,12 +230,118 @@ function executePhoneAction(payload) {
   }
 }
 
+function schedulePcReconnect() {
+  if (pcReconnectTimer) return;
+  pcReconnectTimer = setTimeout(() => {
+    pcReconnectTimer = null;
+    connectPcBridge();
+  }, 8000);
+}
+
+async function connectPcBridge() {
+  if (pcReconnectTimer) {
+    clearTimeout(pcReconnectTimer);
+    pcReconnectTimer = null;
+  }
+  if (pcEvents) {
+    pcEvents.close();
+    pcEvents = null;
+  }
+  const s = getMobileSettings();
+  const base = normalizePcUrl(s.pcUrl);
+  if (!base) {
+    pcLinked = false;
+    updateHeaderUi();
+    return;
+  }
+  try {
+    const h = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json());
+    if (!h?.ok) throw new Error('Offline');
+  } catch {
+    pcLinked = false;
+    updateHeaderUi();
+    schedulePcReconnect();
+    return;
+  }
+  const sseUrl = `${base}/api/phone/events${s.pcPin ? `?pin=${encodeURIComponent(s.pcPin)}` : ''}`;
+  pcEvents = new EventSource(sseUrl);
+  pcEvents.addEventListener('ready', () => {
+    pcLinked = true;
+    updateHeaderUi();
+  });
+  pcEvents.addEventListener('action', (e) => {
+    try {
+      const payload = JSON.parse(e.data);
+      if (payload?.type === 'ring') {
+        playAlarmTone();
+        replyBox.textContent = 'PC Sigma is ringing your phone!';
+        speak('Here I am!');
+        return;
+      }
+      if (payload?.type === 'notify' && payload.message) {
+        replyBox.textContent = `PC Sigma: ${payload.message}`;
+        speak(payload.message);
+        return;
+      }
+      executePhoneAction(payload);
+    } catch {}
+  });
+  pcEvents.onerror = () => {
+    pcLinked = false;
+    updateHeaderUi();
+    schedulePcReconnect();
+  };
+}
+
+function showTrustPcCertBanner(baseUrl) {
+  actionLink.href = `${baseUrl}/api/health`;
+  actionLink.target = '_blank';
+  actionLink.textContent = 'TAP TO TRUST PC HTTPS CERT (THEN RETURN)';
+  actionBanner.classList.remove('hidden');
+}
+
+async function sendToPc(cmd, s) {
+  const base = normalizePcUrl(s.pcUrl);
+  if (!base) {
+    return { reply: 'PC URL is not set. Tap SETUP to add your PC URL & PIN, or switch back to PHONE mode.' };
+  }
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (s.pcPin) headers['x-sigma-pin'] = s.pcPin;
+    const res = await fetch(`${base}/api/command`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({ input: cmd, source: 'phone', mode: 'pc' })
+    });
+    if (res.status === 401) {
+      return { reply: 'PC rejected the PIN. Open SETUP and check your 4-digit PC Phone PIN.' };
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    if (base.startsWith('https://')) {
+      showTrustPcCertBanner(base);
+      return {
+        reply: `Could not reach ${base}. Make sure PC & phone are connected, or tap the banner above to accept the PC HTTPS certificate once.`
+      };
+    }
+    return {
+      reply: `Could not reach PC (${err.message}). If using this HTTPS app, use your PC's https://...:4443 URL in SETUP (or switch to PHONE mode).`
+    };
+  }
+}
+
 async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
+  const s = getMobileSettings();
+  const explicitPc = /\b(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop)\b|\b(lock pc|top ram|system status|shutdown sigma)\b/i.test(cmd);
+  const usePc = s.mode === 'pc' || (explicitPc && Boolean(normalizePcUrl(s.pcUrl)));
+
   setOrb('thinking', 'THINKING');
-  replyBox.textContent = `> ${cmd}\nThinking...`;
-  const res = await processMobileCommand(cmd);
+  replyBox.textContent = `> ${cmd}\n${usePc ? 'Sending to PC...' : 'Thinking...'}`;
+  const res = usePc ? await sendToPc(cmd, s) : await processMobileCommand(cmd);
   updateHeaderUi();
   replyBox.textContent = res.reply;
   if (res.phoneAction?.type !== 'play_song') {
@@ -363,7 +492,23 @@ cmdForm.addEventListener('submit', (e) => {
 });
 
 document.querySelectorAll('.q-btn').forEach((b) => {
-  b.addEventListener('click', () => runCommand(b.dataset.cmd || ''));
+  b.addEventListener('click', () => runCommand(b.dataset.activeCmd || b.dataset.cmd || ''));
+});
+
+modeBtn.addEventListener('click', () => {
+  const s = getMobileSettings();
+  if (s.mode !== 'pc' && !normalizePcUrl(s.pcUrl)) {
+    setupBtn.click();
+    replyBox.textContent = 'Enter your PC URL (e.g. https://10.166.139.26:4443) and PIN in SETUP to connect to your PC.';
+    return;
+  }
+  const nextMode = s.mode === 'pc' ? 'phone' : 'pc';
+  saveMobileSettings({ mode: nextMode });
+  updateHeaderUi();
+  replyBox.textContent =
+    nextMode === 'pc'
+      ? 'Switched to PC Connected mode (commands run on your Windows PC).'
+      : 'Switched to Phone Standalone mode (runs directly on your phone).';
 });
 
 ttsBtn.addEventListener('click', () => {
@@ -412,24 +557,61 @@ setupBtn.addEventListener('click', () => {
   geminiModelInput.value = s.geminiModel || 'gemini-3.1-flash-lite';
   voiceNameInput.value = s.voiceName || '';
   cityInput.value = s.city || '';
+  pcUrlInput.value = s.pcUrl || '';
+  pcPinInput.value = s.pcPin || '';
   updateHeaderUi();
   setupModal.classList.remove('hidden');
 });
 
 closeSetupBtn.addEventListener('click', () => setupModal.classList.add('hidden'));
 
+testPcBtn.addEventListener('click', async () => {
+  const base = normalizePcUrl(pcUrlInput.value);
+  if (!base) {
+    replyBox.textContent = 'Enter your PC URL first (e.g. https://10.166.139.26:4443).';
+    return;
+  }
+  saveMobileSettings({ pcUrl: base, pcPin: pcPinInput.value.trim() });
+  try {
+    const h = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(4000) }).then((r) => r.json());
+    if (!h?.ok) throw new Error('Unexpected response');
+    connectPcBridge();
+    setupModal.classList.add('hidden');
+    replyBox.textContent = `Connected to PC Sigma at ${base}! Tap PHONE/PC at the top to switch anytime.`;
+  } catch (err) {
+    setupModal.classList.add('hidden');
+    if (base.startsWith('https://')) showTrustPcCertBanner(base);
+    replyBox.textContent = `PC link test failed (${err.message}). Check PC is running on same network, or tap the banner above to trust the PC HTTPS cert.`;
+  }
+});
+
+openPcPageBtn.addEventListener('click', () => {
+  const base = normalizePcUrl(pcUrlInput.value || getMobileSettings().pcUrl);
+  if (!base) {
+    replyBox.textContent = 'Enter your PC URL first (e.g. https://10.166.139.26:4443 or http://10.166.139.26:4242).';
+    return;
+  }
+  window.open(`${base}/phone`, '_blank');
+});
+
 setupForm.addEventListener('submit', (e) => {
   e.preventDefault();
+  const nextPcUrl = normalizePcUrl(pcUrlInput.value);
   saveMobileSettings({
     userName: userNameInput.value.trim() || 'Sigma',
     geminiApiKey: geminiKeyInput.value.trim(),
     geminiModel: geminiModelInput.value.trim() || 'gemini-3.1-flash-lite',
     voiceName: voiceNameInput.value.trim(),
-    city: cityInput.value.trim()
+    city: cityInput.value.trim(),
+    pcUrl: nextPcUrl,
+    pcPin: pcPinInput.value.trim()
   });
   updateHeaderUi();
+  connectPcBridge();
   setupModal.classList.add('hidden');
-  replyBox.textContent = 'Sigma Mobile settings saved directly on this phone.';
+  replyBox.textContent = nextPcUrl
+    ? 'Saved on phone! PC link enabled (auto-connects when PC is on the same network).'
+    : 'Sigma Mobile settings saved directly on this phone.';
 });
 
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -446,8 +628,19 @@ installBtn.addEventListener('click', async () => {
   installBtn.classList.add('hidden');
 });
 
-window.addEventListener('online', updateHeaderUi);
-window.addEventListener('offline', updateHeaderUi);
+window.addEventListener('online', () => {
+  updateHeaderUi();
+  connectPcBridge();
+});
+window.addEventListener('offline', () => {
+  pcLinked = false;
+  updateHeaderUi();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && getMobileSettings().pcUrl && (!pcEvents || pcEvents.readyState === EventSource.CLOSED)) {
+    connectPcBridge();
+  }
+});
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -456,3 +649,4 @@ if ('serviceWorker' in navigator) {
 initVoices();
 initVoice();
 updateHeaderUi();
+connectPcBridge();
