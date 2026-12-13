@@ -1,0 +1,1580 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  addBriefing,
+  addContact,
+  addNote,
+  addTask,
+  appendHistory,
+  DATA_DIR,
+  findContact,
+  getBriefings,
+  getSettings,
+  getState,
+  toggleTask,
+  updateSettings
+} from './storage.js';
+import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
+import { getTelemetry } from './telemetry.js';
+
+const execFileAsync = promisify(execFile);
+
+const APP_MAP = {
+  browser: { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
+  notepad: { label: 'Notepad', appId: 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App', target: 'notepad.exe', proc: 'Notepad' },
+  calculator: { label: 'Calculator', appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App', target: 'calc.exe', proc: 'CalculatorApp' },
+  calc: { label: 'Calculator', appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App', target: 'calc.exe', proc: 'CalculatorApp' },
+  explorer: { label: 'File Explorer', target: 'explorer.exe' },
+  'file explorer': { label: 'File Explorer', target: 'explorer.exe' },
+  'task manager': { label: 'Task Manager', target: 'taskmgr.exe', proc: 'Taskmgr' },
+  taskmgr: { label: 'Task Manager', target: 'taskmgr.exe', proc: 'Taskmgr' },
+  settings: { label: 'Windows Settings', target: 'ms-settings:', proc: 'SystemSettings' },
+  'windows settings': { label: 'Windows Settings', target: 'ms-settings:', proc: 'SystemSettings' },
+  cmd: { label: 'Command Prompt', target: 'cmd.exe', proc: 'cmd' },
+  'command prompt': { label: 'Command Prompt', target: 'cmd.exe', proc: 'cmd' },
+  powershell: { label: 'PowerShell', target: 'powershell.exe', proc: 'powershell' },
+  terminal: { label: 'Terminal', appId: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe!App', target: 'wt.exe', proc: 'WindowsTerminal' },
+  chrome: { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
+  'google chrome': { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
+  edge: { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
+  'microsoft edge': { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
+  vscode: { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
+  'vs code': { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
+  'visual studio code': { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
+  paint: { label: 'Paint', target: 'mspaint.exe', proc: 'mspaint' },
+  whatsapp: { label: 'WhatsApp', appId: '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App', proc: 'WhatsApp' },
+  spotify: { label: 'Spotify', proc: 'Spotify' }
+};
+
+const SITE_MAP = {
+  youtube: 'https://www.youtube.com',
+  github: 'https://github.com',
+  gmail: 'https://mail.google.com',
+  google: 'https://www.google.com',
+  calendar: 'https://calendar.google.com',
+  chatgpt: 'https://chatgpt.com',
+  whatsappweb: 'https://web.whatsapp.com',
+  'whatsapp web': 'https://web.whatsapp.com'
+};
+
+const MOBILE_APP_MAP = {
+  instagram: { label: 'Instagram', url: 'https://www.instagram.com/', androidPackage: 'com.instagram.android' },
+  insta: { label: 'Instagram', url: 'https://www.instagram.com/', androidPackage: 'com.instagram.android' },
+  youtube: { label: 'YouTube', url: 'https://www.youtube.com/', androidPackage: 'com.google.android.youtube' },
+  yt: { label: 'YouTube', url: 'https://www.youtube.com/', androidPackage: 'com.google.android.youtube' },
+  whatsapp: { label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' },
+  wa: { label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' },
+  spotify: { label: 'Spotify', url: 'https://open.spotify.com/', androidPackage: 'com.spotify.music' },
+  gmail: { label: 'Gmail', url: 'https://mail.google.com/', androidPackage: 'com.google.android.gm' },
+  mail: { label: 'Gmail', url: 'mailto:', directScheme: true },
+  maps: { label: 'Google Maps', url: 'https://maps.google.com/', androidPackage: 'com.google.android.apps.maps' },
+  'google maps': { label: 'Google Maps', url: 'https://maps.google.com/', androidPackage: 'com.google.android.apps.maps' },
+  facebook: { label: 'Facebook', url: 'https://www.facebook.com/', androidPackage: 'com.facebook.katana' },
+  fb: { label: 'Facebook', url: 'https://www.facebook.com/', androidPackage: 'com.facebook.katana' },
+  twitter: { label: 'X', url: 'https://x.com/', androidPackage: 'com.twitter.android' },
+  x: { label: 'X', url: 'https://x.com/', androidPackage: 'com.twitter.android' },
+  telegram: { label: 'Telegram', url: 'https://t.me/', androidPackage: 'org.telegram.messenger' },
+  snapchat: { label: 'Snapchat', url: 'https://www.snapchat.com/', androidPackage: 'com.snapchat.android' },
+  netflix: { label: 'Netflix', url: 'https://www.netflix.com/', androidPackage: 'com.netflix.mediaclient' },
+  amazon: { label: 'Amazon', url: 'https://www.amazon.in/', androidPackage: 'in.amazon.mShop.android.shopping' },
+  flipkart: { label: 'Flipkart', url: 'https://www.flipkart.com/', androidPackage: 'com.flipkart.android' },
+  linkedin: { label: 'LinkedIn', url: 'https://www.linkedin.com/', androidPackage: 'com.linkedin.android' },
+  reddit: { label: 'Reddit', url: 'https://www.reddit.com/', androidPackage: 'com.reddit.frontpage' },
+  github: { label: 'GitHub', url: 'https://github.com/', androidPackage: 'com.github.android' },
+  google: { label: 'Google', url: 'https://www.google.com/', androidPackage: 'com.google.android.googlequicksearchbox' },
+  chrome: { label: 'Chrome', url: 'https://www.google.com/', androidPackage: 'com.android.chrome' },
+  browser: { label: 'Browser', url: 'https://www.google.com/' },
+  chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/', androidPackage: 'com.openai.chatgpt' },
+  calendar: { label: 'Calendar', url: 'https://calendar.google.com/', androidPackage: 'com.google.android.calendar' },
+  'play store': { label: 'Play Store', url: 'https://play.google.com/store', androidPackage: 'com.android.vending' },
+  playstore: { label: 'Play Store', url: 'https://play.google.com/store', androidPackage: 'com.android.vending' },
+  phone: { label: 'Dialer', url: 'tel:', directScheme: true },
+  dialer: { label: 'Dialer', url: 'tel:', directScheme: true },
+  messages: { label: 'Messages', url: 'sms:', directScheme: true },
+  sms: { label: 'Messages', url: 'sms:', directScheme: true }
+};
+
+function resolveMobileTarget(rawTarget) {
+  const cleaned = String(rawTarget || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/\s+(?:on|in)\s+(?:my\s+|the\s+)?(?:phone|mobile|android|iphone)\b/gi, '')
+    .replace(/^(?:the|my)\s+/i, '')
+    .replace(/\s+(?:app|application)$/i, '')
+    .trim();
+
+  const lower = cleaned.toLowerCase();
+  if (!lower) return null;
+
+  if (MOBILE_APP_MAP[lower]) {
+    return { type: 'open_url', ...MOBILE_APP_MAP[lower] };
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    return { type: 'open_url', label: cleaned, url: cleaned };
+  }
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(cleaned)) {
+    return { type: 'open_url', label: cleaned, url: `https://${cleaned}` };
+  }
+  const url = SITE_MAP[lower] || `https://www.google.com/search?q=${encodeURIComponent(cleaned)}`;
+  return { type: 'open_url', label: cleaned, url };
+}
+
+let startAppsCache = { updatedAt: 0, apps: [] };
+
+export async function getInstalledStartApps(force = false) {
+  const now = Date.now();
+  if (!force && startAppsCache.apps.length > 0 && now - startAppsCache.updatedAt < 1800000) {
+    return startAppsCache.apps;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        'Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress'
+      ],
+      { timeout: 10000, windowsHide: true }
+    );
+    const parsed = JSON.parse(stdout.trim() || '[]');
+    const apps = (Array.isArray(parsed) ? parsed : [parsed]).filter((a) => a && a.Name && a.AppID);
+    startAppsCache = { updatedAt: now, apps };
+    return apps;
+  } catch {
+    return startAppsCache.apps;
+  }
+}
+
+const BROWSER_PATHS = [
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+];
+
+function findDesktopBrowser() {
+  return BROWSER_PATHS.find((p) => fs.existsSync(p)) || null;
+}
+
+async function shellExecute(target, argumentList = []) {
+  const escapedTarget = target.replace(/'/g, "''");
+  const psCmd =
+    argumentList.length > 0
+      ? `Start-Process -FilePath '${escapedTarget}' -WindowStyle Normal -ArgumentList ${argumentList
+          .map((a) => `'${String(a).replace(/'/g, "''")}'`)
+          .join(',')}`
+      : `Start-Process -FilePath '${escapedTarget}' -WindowStyle Normal`;
+
+  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+    timeout: 8000,
+    windowsHide: false
+  });
+}
+
+export async function launchTarget(target, appId = null, extraArgs = []) {
+  if (appId) {
+    await shellExecute(`shell:AppsFolder\\${appId}`);
+    return;
+  }
+  if (target === 'chrome.exe') {
+    const chrome = BROWSER_PATHS.find((p) => p.endsWith('chrome.exe') && fs.existsSync(p));
+    if (chrome) {
+      await shellExecute(chrome, extraArgs);
+      return;
+    }
+  }
+  if (target === 'msedge.exe') {
+    const edge = BROWSER_PATHS.find((p) => p.endsWith('msedge.exe') && fs.existsSync(p));
+    if (edge) {
+      await shellExecute(edge, extraArgs);
+      return;
+    }
+  }
+  await shellExecute(target, extraArgs);
+}
+
+export async function openSafeUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http and https URLs are allowed.');
+  }
+  const browser = findDesktopBrowser();
+  if (browser) {
+    await shellExecute(browser, [parsed.toString()]);
+    return;
+  }
+  await shellExecute(parsed.toString());
+}
+
+export async function openHudInDesktopBrowser(port = 4242, mode = 'orb') {
+  const url = `http://127.0.0.1:${port}/`;
+  if (mode !== 'tab') {
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }"
+      ],
+      { windowsHide: true }
+    ).catch(() => {});
+  }
+  const browser = findDesktopBrowser();
+  if (browser) {
+    const args =
+      mode === 'tab'
+        ? [url]
+        : [`--app=${url}`, '--window-size=260,260'];
+    await shellExecute(browser, args);
+    return browser;
+  }
+  await shellExecute(url);
+  return 'default-browser';
+}
+
+export async function runShellCommand(command) {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return { ok: false, stdout: '', stderr: 'Empty command.' };
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', trimmed],
+      { timeout: 15000, maxBuffer: 1024 * 512, windowsHide: true }
+    );
+    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: (err.stdout || '').toString().trim(),
+      stderr: (err.stderr || err.message || 'Command failed').toString().trim()
+    };
+  }
+}
+
+function formatUptime(seconds) {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+function formatTelemetrySummary(t) {
+  const diskText = (t.disks || [])
+    .filter((d) => d && d.DeviceID)
+    .map((d) => `${d.DeviceID} ${d.FreeGB}GB free / ${d.TotalGB}GB`)
+    .join(', ');
+  const batText = t.battery
+    ? ` | Battery: ${t.battery.percent}%${t.battery.charging ? ' (Charging)' : ''}`
+    : '';
+  return `CPU: ${t.cpu.usagePercent}% | RAM: ${t.memory.usedGB}/${t.memory.totalGB} GB (${t.memory.usagePercent}%) | Uptime: ${formatUptime(t.uptimeSeconds)}${batText}${diskText ? ` | Disks: ${diskText}` : ''}`;
+}
+
+async function generateBriefingReply(settings) {
+  const telemetry = await getTelemetry(true);
+  const state = getState();
+  const pendingTasks = state.tasks.filter((t) => !t.done);
+  const hour = new Date().getHours();
+  const greeting =
+    hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+
+  const alerts = [];
+  if (telemetry.cpu.usagePercent >= 85) alerts.push(`High CPU load (${telemetry.cpu.usagePercent}%)`);
+  if (telemetry.memory.usagePercent >= 85) {
+    alerts.push(`High memory usage (${telemetry.memory.usagePercent}%)`);
+  }
+  for (const d of telemetry.disks || []) {
+    if (d.TotalGB > 0 && d.FreeGB / d.TotalGB < 0.1) {
+      alerts.push(`Low disk space on ${d.DeviceID} (${d.FreeGB}GB left)`);
+    }
+  }
+
+  const lines = [
+    `${greeting}, ${settings.userName}. Sigma systems are online.`,
+    `System status: ${formatTelemetrySummary(telemetry)}.`,
+    alerts.length > 0 ? `Alerts: ${alerts.join('; ')}.` : 'All system vitals are nominal.',
+    `Pending tasks: ${pendingTasks.length}${pendingTasks.length ? ` (next: "${pendingTasks[0].title}")` : ''}.`,
+    `Saved notes: ${state.notes.length}.`
+  ];
+
+  const summary = lines.join(' ');
+  addBriefing({
+    title: `${greeting} Diagnostic Briefing`,
+    summary,
+    status: alerts.length > 0 ? 'warn' : 'ok',
+    source: 'on-demand'
+  });
+
+  return {
+    reply: summary,
+    action: 'briefing',
+    telemetry
+  };
+}
+
+async function resolveAndOpenApp(rawName) {
+  const cleaned = rawName
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/^(?:the|my)\s+/i, '')
+    .replace(/\s+(?:app|application|program)$/i, '')
+    .trim()
+    .toLowerCase();
+
+  if (!cleaned) return null;
+
+  if (SITE_MAP[cleaned]) {
+    await openSafeUrl(SITE_MAP[cleaned]);
+    return { label: cleaned, kind: 'url' };
+  }
+
+  const mapped = APP_MAP[cleaned];
+  if (mapped) {
+    await launchTarget(mapped.target || '', mapped.appId || null, mapped.args || []);
+    return { label: mapped.label, kind: 'app' };
+  }
+
+  const startApps = await getInstalledStartApps();
+
+  const exact = startApps.find((a) => a.Name.toLowerCase() === cleaned);
+  const starts = startApps.find((a) => a.Name.toLowerCase().startsWith(cleaned));
+  const contains = startApps.find((a) => a.Name.toLowerCase().includes(cleaned));
+  const match = exact || starts || contains;
+
+  if (match) {
+    await launchTarget('', match.AppID);
+    return { label: match.Name, kind: 'app' };
+  }
+
+  return null;
+}
+
+async function closeAppByName(rawName) {
+  const cleaned = rawName
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/^(?:the|my)\s+/i, '')
+    .replace(/\s+(?:app|application|program|window)$/i, '')
+    .trim()
+    .toLowerCase();
+
+  if (!cleaned || cleaned === 'explorer' || cleaned === 'file explorer') return null;
+
+  const mapped = APP_MAP[cleaned];
+  const procCandidate = mapped?.proc || cleaned.replace(/\s+/g, '');
+  const safeName = procCandidate.replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safeName) return null;
+
+  const psScript = `$p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ieq '${safeName}' -or $_.ProcessName -like '*${safeName}*' }; if ($p) { $p | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output ($p[0].ProcessName) }`;
+  const res = await runShellCommand(psScript);
+  if (res.ok && res.stdout) {
+    return mapped?.label || res.stdout.split(/\r?\n/)[0].trim();
+  }
+  return null;
+}
+
+let conversationMemory = [];
+let weatherCache = { key: '', updatedAt: 0, text: '' };
+let phoneDispatcher = null;
+
+export function setPhoneDispatcher(fn) {
+  phoneDispatcher = fn;
+}
+
+function dispatchPhoneAction(payload) {
+  if (!phoneDispatcher) return { delivered: 0 };
+  return phoneDispatcher(payload);
+}
+
+function splitRecipientAndMessage(rest) {
+  const clean = String(rest || '').trim();
+  const explicit = clean.match(/^(.+?)\s+(?:saying|that|:)\s*(.+)$/i);
+  if (explicit) {
+    return { toQuery: explicit[1].trim(), message: explicit[2].trim() };
+  }
+
+  const lower = clean.toLowerCase();
+  const contacts = [...getState().contacts].sort((a, b) => b.name.length - a.name.length);
+  for (const c of contacts) {
+    const cname = c.name.toLowerCase();
+    if (lower === cname) return { toQuery: c.name, message: '' };
+    if (lower.startsWith(`${cname} `)) {
+      return { toQuery: c.name, message: clean.slice(c.name.length).trim() };
+    }
+    const first = cname.split(/\s+/)[0];
+    if (first && lower.startsWith(`${first} `)) {
+      return { toQuery: first, message: clean.slice(first.length).trim() };
+    }
+  }
+
+  const parts = clean.split(/\s+/);
+  return {
+    toQuery: parts[0] || clean,
+    message: parts.slice(1).join(' ')
+  };
+}
+
+function resolvePhoneContactOrNumber(rawQuery) {
+  const clean = String(rawQuery || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague|buddy)\s+(?=\S)/i, '')
+    .trim();
+  const contact = findContact(clean);
+  const rawDigits = (contact?.phone || clean).replace(/[^\d+]/g, '');
+  return {
+    query: clean,
+    name: contact?.name || clean,
+    phone: rawDigits.replace(/[^\d]/g, '').length >= 7 ? rawDigits : ''
+  };
+}
+
+function sendCallToPhone(targetQuery, { returnDirectly = false } = {}) {
+  const settings = getSettings();
+  const resolved = resolvePhoneContactOrNumber(targetQuery);
+  if (!resolved.phone) {
+    return {
+      reply: `No phone number saved for "${resolved.query}", ${settings.userName}. Add one via: add contact ${resolved.query || 'name'} +91XXXXXXXXXX`,
+      action: 'phone_needs_number'
+    };
+  }
+  const payload = {
+    type: 'call',
+    name: resolved.name,
+    phone: resolved.phone
+  };
+  if (returnDirectly) {
+    return {
+      reply: `Dialing ${resolved.name} (${resolved.phone}), ${settings.userName}.`,
+      action: 'phone_call',
+      phoneAction: payload
+    };
+  }
+  const { delivered } = dispatchPhoneAction(payload);
+  if (delivered === 0) {
+    return {
+      reply: `Your phone isn't connected right now, ${settings.userName}. Open the Phone URL (/phone) on your phone first so I can dial ${resolved.name} (${resolved.phone}).`,
+      action: 'phone_offline'
+    };
+  }
+  return {
+    reply: `Dialing ${resolved.name} (${resolved.phone}) on your phone, ${settings.userName}.`,
+    action: 'phone_call'
+  };
+}
+
+function sendSmsToPhone(targetQuery, message = '', { returnDirectly = false } = {}) {
+  const settings = getSettings();
+  const resolved = resolvePhoneContactOrNumber(targetQuery);
+  if (!resolved.phone) {
+    return {
+      reply: `No phone number saved for "${resolved.query}". Add one via: add contact ${resolved.query || 'name'} +91XXXXXXXXXX`,
+      action: 'phone_needs_number'
+    };
+  }
+  const payload = {
+    type: 'sms',
+    name: resolved.name,
+    phone: resolved.phone,
+    message: String(message || '').trim()
+  };
+  if (returnDirectly) {
+    return {
+      reply: `Opening SMS to ${resolved.name}, ${settings.userName}.`,
+      action: 'phone_sms',
+      phoneAction: payload
+    };
+  }
+  const { delivered } = dispatchPhoneAction(payload);
+  if (delivered === 0) {
+    return {
+      reply: `Your phone isn't connected right now. Open /phone on your phone first to message ${resolved.name}.`,
+      action: 'phone_offline'
+    };
+  }
+  return {
+    reply: `Opening SMS to ${resolved.name} on your phone, ${settings.userName}.`,
+    action: 'phone_sms'
+  };
+}
+
+export function clearConversationMemory() {
+  conversationMemory = [];
+}
+
+function pushMemory(role, text) {
+  conversationMemory.push({ role, parts: [{ text }] });
+  if (conversationMemory.length > 16) {
+    conversationMemory = conversationMemory.slice(-16);
+  }
+}
+
+async function fetchWeather(cityQuery = '') {
+  const settings = getSettings();
+  const targetCity = (cityQuery || settings.city || '').trim();
+  const cacheKey = targetCity.toLowerCase();
+  const now = Date.now();
+  if (weatherCache.key === cacheKey && weatherCache.text && now - weatherCache.updatedAt < 1800_000) {
+    return weatherCache.text;
+  }
+
+  const loc = targetCity ? encodeURIComponent(targetCity) : '';
+  const res = await fetch(`https://wttr.in/${loc}?format=j1`, {
+    signal: AbortSignal.timeout(4500),
+    headers: { 'User-Agent': 'SigmaAssistant/1.0' }
+  });
+  if (!res.ok) throw new Error(`Weather service returned ${res.status}`);
+  const data = await res.json();
+  const cur = data?.current_condition?.[0];
+  const area = data?.nearest_area?.[0];
+  if (!cur) throw new Error('Weather data unavailable');
+  const place = area?.areaName?.[0]?.value || targetCity || 'your location';
+  const desc = cur.weatherDesc?.[0]?.value || 'Clear';
+  const summary = `Weather in ${place}: ${cur.temp_C}°C (feels like ${cur.FeelsLikeC}°C), ${desc}, humidity ${cur.humidity}%, wind ${cur.windspeedKmph} km/h.`;
+  weatherCache = { key: cacheKey, updatedAt: now, text: summary };
+  return summary;
+}
+
+async function fetchWikiSummary(topic) {
+  const slug = encodeURIComponent(topic.trim().replace(/\s+/g, '_'));
+  const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
+    signal: AbortSignal.timeout(4500),
+    headers: { 'User-Agent': 'SigmaAssistant/1.0' }
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  if (!data?.extract) return null;
+  const sentences = data.extract.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ');
+  return sentences || data.extract;
+}
+
+function parseTimerCommand(input) {
+  const m = input.match(
+    /^(?:please\s+)?(?:set\s+(?:a\s+)?)?(?:timer|alarm|countdown)\s+(?:for\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)(?:\s+(?:for|to|named|called)?\s*(.+))?$/i
+  ) || input.match(
+    /^(?:please\s+)?remind\s+me\s+in\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\s+(?:to\s+)?(.+)$/i
+  );
+  if (!m) return null;
+  const amount = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  const mult = unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1;
+  const seconds = Math.min(86400, Math.max(1, amount * mult));
+  const label = (m[3] || `${amount}${unit[0]} timer`).trim();
+  return { seconds, label };
+}
+
+async function sendMediaKey(charCode) {
+  await runShellCommand(`(New-Object -ComObject WScript.Shell).SendKeys([char]${charCode})`);
+}
+
+const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
+
+async function postGemini(model, apiKey, body) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify(body)
+  });
+}
+
+async function postGeminiWithFallback(settings, body) {
+  const preferred = (settings.geminiModel || 'gemini-3.1-flash-lite').trim();
+  const candidates = [...new Set([preferred, ...FALLBACK_MODELS])];
+  let lastStatus = 0;
+  let lastMessage = '';
+  let hadBusy = false;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const res = await postGemini(model, settings.geminiApiKey, body);
+    if (res.ok) return res;
+
+    lastStatus = res.status;
+    if (res.status === 503 || res.status === 429) hadBusy = true;
+    const raw = await res.text().catch(() => '');
+    try {
+      const parsed = JSON.parse(raw);
+      lastMessage = parsed?.error?.message || raw;
+    } catch {
+      lastMessage = raw;
+    }
+
+    const retryable = [404, 429, 500, 502, 503, 504].includes(res.status);
+    if (!retryable) break;
+    if (i < candidates.length - 1 && res.status !== 404) {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  }
+
+  if (hadBusy || lastStatus === 503 || lastStatus === 429) {
+    throw new Error('Cloud AI models are temporarily busy (503). Please try again in a few seconds');
+  }
+  throw new Error(`Gemini error (${lastStatus}): ${String(lastMessage).slice(0, 120)}`);
+}
+
+async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false } = {}) {
+  if (!settings.geminiApiKey) return null;
+
+  const systemPrompt = [
+    isMobile
+      ? `You are ${settings.assistantName} Mobile, a calm, concise J.A.R.V.I.S.-style AI assistant running directly on the user's phone (do NOT launch apps or browser windows on the PC unless the user explicitly says "on PC").`
+      : `You are ${settings.assistantName}, a calm, concise, intelligent J.A.R.V.I.S.-style AI assistant running on the user's Windows PC.`,
+    `Address the user as "${settings.userName}" occasionally without overdoing it.`,
+    isMobile ? 'Active client: Mobile Phone.' : `Live PC telemetry: ${formatTelemetrySummary(telemetry)}.`,
+    `Pending tasks (${state.tasks.filter((t) => !t.done).length}): ${state.tasks
+      .filter((t) => !t.done)
+      .slice(0, 5)
+      .map((t) => t.title)
+      .join('; ') || 'none'}.`,
+    `Saved notes (${state.notes.length}): ${state.notes
+      .slice(0, 5)
+      .map((n) => n.text)
+      .join('; ') || 'none'}.`,
+    `Saved contacts (${state.contacts.length}): ${state.contacts
+      .slice(0, 8)
+      .map((c) => `${c.name}${c.email ? `<${c.email}>` : ''}${c.phone ? `[${c.phone}]` : ''}`)
+      .join('; ') || 'none'}.`,
+    `Respond in JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep replies crisp (1-3 sentences) and suitable for voice synthesis.`
+  ].join('\n');
+
+  const payload = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [...conversationMemory, { role: 'user', parts: [{ text: message }] }],
+    generationConfig: {
+      temperature: 0.6,
+      responseMimeType: 'application/json'
+    }
+  };
+
+  const res = await postGeminiWithFallback(settings, payload);
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const parsed = JSON.parse(rawText);
+  pushMemory('user', message);
+  if (parsed?.reply) pushMemory('model', parsed.reply);
+  return parsed;
+}
+
+export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', prompt = '') {
+  const settings = getSettings();
+  const cleanPrompt =
+    String(prompt || '').trim() ||
+    'Describe what is on my screen concisely and point out anything helpful or actionable.';
+
+  if (!settings.geminiApiKey) {
+    const shotsDir = path.join(DATA_DIR, 'screenshots');
+    if (!fs.existsSync(shotsDir)) fs.mkdirSync(shotsDir, { recursive: true });
+    const filePath = path.join(shotsDir, `screen-${Date.now()}.jpg`);
+    fs.writeFileSync(filePath, Buffer.from(imageBase64, 'base64'));
+    return {
+      reply: `Saved screen snapshot to ${filePath}, ${settings.userName}. Add a Gemini API key in Settings so I can read and analyze what's on your screen.`,
+      action: 'screen_snapshot'
+    };
+  }
+
+  const payload = {
+    systemInstruction: {
+      parts: [
+        {
+          text: `You are ${settings.assistantName}, a J.A.R.V.I.S.-style AI inspecting the user's shared Windows screen. Address the user as "${settings.userName}". Be concise (2-4 sentences), clear, and directly answer based on what you see.`
+        }
+      ]
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: cleanPrompt },
+          { inlineData: { mimeType, data: imageBase64 } }
+        ]
+      }
+    ]
+  };
+
+  const res = await postGeminiWithFallback(settings, payload);
+  const data = await res.json();
+  const reply = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  appendHistory({ input: `[Screen] ${cleanPrompt}`, action: 'screen_vision', ok: true });
+  return {
+    reply: reply || `I inspected your screen, ${settings.userName}, but didn't detect clear text.`,
+    action: 'screen_vision'
+  };
+}
+
+function buildOfflineEmailDraft(recipientLabel, topic, userName) {
+  const cleanTopic = String(topic || '').trim().replace(/[.!?]+$/, '');
+  const lower = cleanTopic.toLowerCase();
+  const firstName = recipientLabel ? recipientLabel.split(/\s+/)[0] : '';
+  const greeting = firstName ? `Hi ${firstName},` : 'Hi,';
+  const sender = userName && userName.toLowerCase() !== 'sigma' ? userName : 'Siva';
+  const signOff = `Thanks,\n${sender}`;
+
+  if (/\bleave\b/.test(lower)) {
+    const when = /\btomorrow\b/.test(lower) ? 'tomorrow' : 'today';
+    const place = /\b(clg|college)\b/.test(lower) ? 'college' : '';
+    const detail = place
+      ? `I won't be able to attend ${place} ${when} and need to take leave.`
+      : `I won't be able to make it ${when} and need to take leave.`;
+    return {
+      subject: `Leave Request - ${when.charAt(0).toUpperCase() + when.slice(1)}`,
+      body: `${greeting}\n\n${detail} Please let me know if anything urgent needs my attention.\n\n${signOff}`
+    };
+  }
+  if (/\blate\b/.test(lower)) {
+    return {
+      subject: 'Running Late Today',
+      body: `${greeting}\n\nJust letting you know I'm running a bit late (${cleanTopic}). I'll join as soon as I can.\n\n${signOff}`
+    };
+  }
+  if (/\bmeeting|call\b/.test(lower)) {
+    return {
+      subject: 'Quick Sync / Meeting',
+      body: `${greeting}\n\nCould we connect regarding: ${cleanTopic}?\n\n${signOff}`
+    };
+  }
+  return {
+    subject: cleanTopic ? cleanTopic.charAt(0).toUpperCase() + cleanTopic.slice(1) : 'Quick Note',
+    body: `${greeting}\n\n${cleanTopic || 'Hope you are doing well.'}\n\n${signOff}`
+  };
+}
+
+async function sendSmtpEmail(settings, { to, subject, body }) {
+  const psScript = `
+    $msg = New-Object System.Net.Mail.MailMessage
+    $msg.From = $env:SIGMA_SMTP_FROM
+    $msg.To.Add($env:SIGMA_SMTP_TO)
+    $msg.Subject = $env:SIGMA_SMTP_SUBJ
+    $msg.Body = $env:SIGMA_SMTP_BODY
+    $smtp = New-Object System.Net.Mail.SmtpClient($env:SIGMA_SMTP_HOST, [int]$env:SIGMA_SMTP_PORT)
+    $smtp.EnableSsl = $true
+    $smtp.Credentials = New-Object System.Net.NetworkCredential($env:SIGMA_SMTP_FROM, $env:SIGMA_SMTP_PASS)
+    $smtp.Send($msg)
+  `;
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psScript],
+    {
+      timeout: 15000,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        SIGMA_SMTP_FROM: settings.smtpEmail,
+        SIGMA_SMTP_PASS: settings.smtpPassword,
+        SIGMA_SMTP_HOST: settings.smtpHost || 'smtp.gmail.com',
+        SIGMA_SMTP_PORT: String(settings.smtpPort || 587),
+        SIGMA_SMTP_TO: to,
+        SIGMA_SMTP_SUBJ: subject,
+        SIGMA_SMTP_BODY: body
+      }
+    }
+  );
+}
+
+async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', explicitSubject = '', explicitBody = '', isMobile = false }) {
+  const settings = getSettings();
+  const cleanTo = String(toQuery || '').trim().replace(/^(?:my\s+|the\s+)/i, '').replace(/[.!?]+$/, '');
+  const inlineEmailMatch = cleanTo.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  const contact = inlineEmailMatch ? null : findContact(cleanTo);
+  const toEmail = inlineEmailMatch ? inlineEmailMatch[0] : contact?.email || '';
+  const recipientLabel = contact?.name || (inlineEmailMatch ? '' : cleanTo);
+
+  let subject = explicitSubject;
+  let body = explicitBody;
+
+  if (!subject || !body) {
+    if (settings.geminiApiKey) {
+      try {
+        const res = await postGeminiWithFallback(settings, {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Draft a concise polite email for this request: "${rawInput || topic}". Recipient name: "${recipientLabel || 'Friend'}". Sender name: "${settings.userName}". Return JSON only: {"subject": string, "body": string}.`
+                }
+              ]
+            }
+          ],
+          generationConfig: { temperature: 0.5, responseMimeType: 'application/json' }
+        });
+        const data = await res.json();
+          const parsed = JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+          if (parsed.subject && parsed.body) {
+            subject = parsed.subject;
+            body = parsed.body;
+          }
+      } catch {
+        // Fall back to deterministic template below
+      }
+    }
+    if (!subject || !body) {
+      const draft = buildOfflineEmailDraft(recipientLabel, topic || rawInput, settings.userName);
+      subject = subject || draft.subject;
+      body = body || draft.body;
+    }
+  }
+
+  const mode = settings.emailMode || 'gmail';
+  if (mode === 'smtp') {
+    if (!settings.smtpEmail || !settings.smtpPassword) {
+      return {
+        reply: `Direct SMTP Auto-Send is selected, but your SMTP email or App Password isn't saved in Settings yet, ${settings.userName}.`,
+        action: 'email_needs_setup'
+      };
+    }
+    if (!toEmail) {
+      return {
+        reply: `Couldn't find an email address for "${recipientLabel || 'that recipient'}". Save it in the APPS tab first so I can send automatically.`,
+        action: 'email_needs_recipient'
+      };
+    }
+    await sendSmtpEmail(settings, { to: toEmail, subject, body });
+    return {
+      reply: `Email sent automatically via SMTP to ${toEmail} (Subject: "${subject}"), ${settings.userName}.`,
+      action: 'email_sent'
+    };
+  }
+
+  if (mode === 'mailto') {
+    const mailtoUrl = `mailto:${encodeURIComponent(toEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    if (isMobile) {
+      return {
+        reply: `Opening your phone Mail app${toEmail ? ` for ${toEmail}` : ''} (Subject: "${subject}").`,
+        action: 'email_composed_mobile',
+        phoneAction: { type: 'open_url', label: 'Mail', url: mailtoUrl, directScheme: true }
+      };
+    }
+    await shellExecute(mailtoUrl);
+  } else {
+    const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(toEmail)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    if (isMobile) {
+      return {
+        reply: `Opening Gmail compose on your phone${toEmail ? ` for ${toEmail}` : ''} (Subject: "${subject}").`,
+        action: 'email_composed_mobile',
+        phoneAction: { type: 'open_url', label: 'Gmail', url: gmailUrl, androidPackage: 'com.google.android.gm' }
+      };
+    }
+    await openSafeUrl(gmailUrl);
+  }
+
+  const missingNote = !toEmail
+    ? ` Tip: save a contact in the APPS tab so I auto-fill the recipient next time.`
+    : '';
+  return {
+    reply: `Drafted in ${mode === 'mailto' ? 'your Mail app' : 'Gmail compose'}${toEmail ? ` for ${toEmail}` : ''} (Subject: "${subject}"). Click Send in Gmail, or enable Direct SMTP Auto-Send in Settings to send automatically without clicking.${missingNote}`,
+    action: 'email_composed'
+  };
+}
+
+async function sendWhatsAppMessage({ toQuery = '', message = '', isMobile = false } = {}) {
+  const settings = getSettings();
+  const cleanTo = String(toQuery || '').trim().replace(/^(?:my\s+|the\s+)/i, '');
+  const contact = findContact(cleanTo);
+  const rawDigits = (contact?.phone || cleanTo).replace(/[^\d]/g, '');
+  const cleanMsg = String(message || '').trim();
+
+  if (rawDigits.length >= 7) {
+    const url = `https://wa.me/${rawDigits}${cleanMsg ? `?text=${encodeURIComponent(cleanMsg)}` : ''}`;
+    if (isMobile) {
+      return {
+        reply: `Opening WhatsApp on your phone for ${contact?.name || rawDigits}, ${settings.userName}.`,
+        action: 'whatsapp_mobile',
+        phoneAction: { type: 'open_url', label: `WhatsApp ${contact?.name || rawDigits}`, url, androidPackage: 'com.whatsapp' }
+      };
+    }
+    await openSafeUrl(url);
+    return {
+      reply: `Opened WhatsApp chat for ${contact?.name || rawDigits}${cleanMsg ? ` with your message pre-filled` : ''}, ${settings.userName}.`,
+      action: 'whatsapp_opened'
+    };
+  }
+
+  if (isMobile) {
+    return {
+      reply: `Opening WhatsApp on your phone, ${settings.userName}.`,
+      action: 'whatsapp_mobile',
+      phoneAction: { type: 'open_url', label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' }
+    };
+  }
+  await resolveAndOpenApp('whatsapp');
+  return {
+    reply: `Opened WhatsApp, ${settings.userName}. Add a phone number for "${cleanTo || 'your contact'}" in Contacts & Apps so I can jump straight to their chat.`,
+    action: 'whatsapp_opened'
+  };
+}
+
+export async function transcribeAudioWithGemini(base64Audio, mimeType) {
+  const settings = getSettings();
+  if (!settings.geminiApiKey) {
+    throw new Error('Add a Gemini API key in Settings for built-in audio transcription, or open Sigma in Chrome/Edge.');
+  }
+
+  const res = await postGeminiWithFallback(settings, {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: 'Transcribe the user voice command accurately as plain text only, with no quotes or extra commentary.' },
+          { inlineData: { mimeType: mimeType || 'audio/webm', data: base64Audio } }
+        ]
+      }
+    ]
+  });
+
+  const data = await res.json();
+  return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+}
+
+async function executeStructuredAction(action, { isMobile = false } = {}) {
+  if (!action || !action.type) return { tag: null };
+  if (action.type === 'open_app') {
+    if (isMobile) {
+      const target = resolveMobileTarget(String(action.value || ''));
+      if (target) return { tag: `phone_open:${target.label}`, phoneAction: target };
+    }
+    const opened = await resolveAndOpenApp(String(action.value || ''));
+    if (opened) return { tag: `launched:${opened.label}` };
+  } else if (action.type === 'close_app') {
+    if (isMobile) {
+      return {
+        tag: 'mobile_close_unsupported',
+        overrideReply: 'Android does not allow browser tabs to close other mobile apps. Switch to PC mode if you meant your computer.'
+      };
+    }
+    const closed = await closeAppByName(String(action.value || ''));
+    if (closed) return { tag: `closed:${closed}` };
+  } else if (action.type === 'open_url') {
+    if (isMobile) {
+      const url = String(action.value || '');
+      return { tag: `phone_url:${url}`, phoneAction: { type: 'open_url', label: url, url } };
+    }
+    await openSafeUrl(String(action.value || ''));
+    return { tag: `opened_url:${action.value}` };
+  } else if (action.type === 'web_search' && action.value) {
+    const url = `https://www.google.com/search?q=${encodeURIComponent(String(action.value))}`;
+    if (isMobile) {
+      return { tag: 'phone_web_search', phoneAction: { type: 'open_url', label: `Search: ${action.value}`, url } };
+    }
+    await openSafeUrl(url);
+    return { tag: 'web_search' };
+  } else if (action.type === 'add_note' && action.value) {
+    addNote(String(action.value));
+    return { tag: 'added_note', stateChanged: true };
+  } else if (action.type === 'add_task' && action.value) {
+    addTask(String(action.value));
+    return { tag: 'added_task', stateChanged: true };
+  } else if (action.type === 'complete_task' && action.value) {
+    const q = String(action.value).toLowerCase();
+    const match = getState().tasks.find((t) => !t.done && t.title.toLowerCase().includes(q));
+    if (match) {
+      toggleTask(match.id, true);
+      return { tag: 'completed_task', stateChanged: true };
+    }
+  } else if (action.type === 'add_contact' && action.value) {
+    const [name, email = '', phone = ''] = String(action.value).split('|');
+    if (name.trim()) {
+      addContact({ name, email, phone });
+      return { tag: 'add_contact', stateChanged: true };
+    }
+  } else if (action.type === 'set_timer' && action.value) {
+    const [secStr, ...rest] = String(action.value).split('|');
+    const seconds = Number(secStr);
+    if (seconds > 0) {
+      return { tag: 'set_timer', timer: { seconds, label: rest.join('|') || 'Timer' } };
+    }
+  } else if (action.type === 'send_email' && action.value) {
+    const [toQuery, explicitSubject, ...bodyParts] = String(action.value).split('|');
+    const res = await composeAndSendEmail({
+      toQuery,
+      explicitSubject,
+      explicitBody: bodyParts.join('|'),
+      topic: explicitSubject,
+      isMobile
+    });
+    return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
+  } else if (action.type === 'send_whatsapp' && action.value) {
+    const [toQuery, ...msgParts] = String(action.value).split('|');
+    const res = await sendWhatsAppMessage({ toQuery, message: msgParts.join('|'), isMobile });
+    return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
+  } else if (action.type === 'call_phone' && action.value) {
+    const res = sendCallToPhone(action.value, { returnDirectly: isMobile });
+    return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
+  } else if (action.type === 'send_sms' && action.value) {
+    const [toQuery, ...msgParts] = String(action.value).split('|');
+    const res = sendSmsToPhone(toQuery, msgParts.join('|'), { returnDirectly: isMobile });
+    return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
+  } else if (action.type === 'ring_phone') {
+    const { delivered } = dispatchPhoneAction({ type: 'ring', label: 'Find Phone' });
+    return {
+      tag: delivered ? 'phone_ring' : 'phone_offline',
+      overrideReply: delivered ? 'Ringing your connected phone now.' : 'No phone is currently connected to Sigma.'
+    };
+  } else if (action.type === 'lock_pc') {
+    await execFileAsync('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: false });
+    return { tag: 'locked_pc' };
+  } else if (action.type === 'shutdown_sigma') {
+    return { tag: 'shutdown_sigma', shutdownSigma: true };
+  }
+  return { tag: null };
+}
+
+export async function processAssistantInput(rawInput, context = {}) {
+  let input = String(rawInput || '').trim();
+  const settings = getSettings();
+  if (!input) {
+    return { reply: `Ready when you are, ${settings.userName}.`, action: null };
+  }
+
+  const explicitPc = /\b(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop|windows)\b/i.test(input);
+  const isPhoneSource = context?.source === 'phone';
+  const isMobile = isPhoneSource && context?.mode !== 'pc' && !explicitPc;
+  let lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+
+  if (/\b(turn\s+off|power\s+off|shut\s*down|off|stop|exit|quit|deactivate|kill|sleep)\s+(the\s+)?sigma\b|\bsigma\s+(off|stop|exit|quit)\b|\b(goodbye|bye)\s+sigma\b/.test(lower)) {
+    appendHistory({ input, action: 'shutdown_sigma', ok: true });
+    return {
+      reply: `Powering down Sigma systems. Goodbye, ${settings.userName}.`,
+      action: 'shutdown_sigma',
+      shutdownSigma: true
+    };
+  }
+
+  // Strip wake-word prefix like "sigma, open youtube" or "hey sigma send mail..."
+  const wakeStripped = input.replace(/^(?:hey\s+|ok\s+|hi\s+)?sigma[,:\s]+(?=\S)/i, '').trim();
+  if (wakeStripped && wakeStripped !== input) {
+    input = wakeStripped;
+    lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+  }
+
+  if (lower.startsWith('/cmd ') || lower.startsWith('cmd ') || lower.startsWith('run command ')) {
+    const cmd = lower.startsWith('/cmd ')
+      ? input.slice(5)
+      : lower.startsWith('cmd ')
+        ? input.slice(4)
+        : input.slice(12);
+    const result = await runShellCommand(cmd);
+    const output = result.stdout || result.stderr || (result.ok ? 'Command completed with no output.' : 'Command failed.');
+    appendHistory({ input, action: 'shell', ok: result.ok });
+    return {
+      reply: output,
+      action: 'shell',
+      commandResult: result
+    };
+  }
+
+  const voiceMatch = input.match(/^(?:set|change|switch|reset)\s+(?:sigma(?:'s)?\s+)?voice(?:\s+(?:to|back to)\s+(.+))?$|^use\s+(.+?)\s+voice$|^no\s+sarah\s+voice$/i);
+  if (voiceMatch) {
+    const rawVoice = (voiceMatch[1] || voiceMatch[2] || '').trim().replace(/^["']|["']$/g, '').slice(0, 80);
+    const nextVoice = !rawVoice || /^(normal|default|system|standard|reset|none)$/i.test(rawVoice) ? '' : rawVoice;
+    const updated = updateSettings({ voiceName: nextVoice });
+    const reply = updated.voiceName
+      ? `Voice updated to ${updated.voiceName}, ${settings.userName}.`
+      : `Voice reset to normal default voice, ${settings.userName}.`;
+    appendHistory({ input, action: 'set_voice', ok: true });
+    return { reply, action: 'set_voice', voiceName: updated.voiceName };
+  }
+
+  if (/\b(what('?s| is) the time|what time is it|tell me (a |the )?time|current time|time now)\b/.test(lower)) {
+    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const reply = `It is currently ${now}, ${settings.userName}.`;
+    appendHistory({ input, action: 'time', ok: true });
+    return { reply, action: 'time' };
+  }
+
+  if (/\b(what('?s| is) (the |today'?s )?date|today'?s date)\b/.test(lower)) {
+    const today = new Date().toLocaleDateString([], {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric'
+    });
+    const reply = `Today is ${today}, ${settings.userName}.`;
+    appendHistory({ input, action: 'date', ok: true });
+    return { reply, action: 'date' };
+  }
+
+  if (/\b(briefing|morning report|status report|daily summary)\b/.test(lower)) {
+    const result = await generateBriefingReply(settings);
+    appendHistory({ input, action: 'briefing', ok: true });
+    return result;
+  }
+
+  if (/\b(top ram|ram hogs|memory hogs|what('?s| is) using (the )?(ram|memory)|top processes)\b/.test(lower)) {
+    const telemetry = await getTelemetry(true);
+    const list = (telemetry.processes || [])
+      .slice(0, 5)
+      .map((p, i) => `${i + 1}. ${p.ProcessName} (${p.MemoryMB} MB)`)
+      .join(', ');
+    const reply = list
+      ? `Top memory processes (${telemetry.memory.usedGB}/${telemetry.memory.totalGB} GB used): ${list}. Say "close <app>" to free memory.`
+      : `Memory is ${telemetry.memory.usedGB}/${telemetry.memory.totalGB} GB (${telemetry.memory.usagePercent}%).`;
+    appendHistory({ input, action: 'top_ram', ok: true });
+    return { reply, action: 'top_ram', telemetry };
+  }
+
+  if (/\b(system status|diagnostics|health|cpu|ram|memory|disk|battery|telemetry)\b/.test(lower)) {
+    const telemetry = await getTelemetry(true);
+    const reply = `System diagnostics, ${settings.userName}: ${formatTelemetrySummary(telemetry)}.`;
+    appendHistory({ input, action: 'diagnostics', ok: true });
+    return { reply, action: 'diagnostics', telemetry };
+  }
+
+  const noteMatch = input.match(/^(?:take a |add |save )?(?:note|remember)(?:\s+that)?[:\s]+(.+)$/i);
+  if (noteMatch) {
+    const note = addNote(noteMatch[1]);
+    const reply = `Noted, ${settings.userName}: "${note.text}".`;
+    appendHistory({ input, action: 'add_note', ok: true });
+    return { reply, action: 'add_note', stateChanged: true };
+  }
+
+  const taskMatch = input.match(/^(?:add |create )?(?:task|todo|to-do|reminder)[:\s]+(.+)$/i);
+  if (taskMatch) {
+    const task = addTask(taskMatch[1]);
+    const reply = `Added to your task list, ${settings.userName}: "${task.title}".`;
+    appendHistory({ input, action: 'add_task', ok: true });
+    return { reply, action: 'add_task', stateChanged: true };
+  }
+
+  if (/\b(list|show|read)\s+(my\s+)?tasks\b/.test(lower)) {
+    const pending = getState().tasks.filter((t) => !t.done);
+    const reply = pending.length
+      ? `You have ${pending.length} pending task${pending.length > 1 ? 's' : ''}: ${pending.map((t, i) => `${i + 1}. ${t.title}`).join('; ')}.`
+      : `Your task list is completely clear, ${settings.userName}.`;
+    appendHistory({ input, action: 'list_tasks', ok: true });
+    return { reply, action: 'list_tasks' };
+  }
+
+  if (/\b(list|show|read)\s+(my\s+)?notes\b/.test(lower)) {
+    const notes = getState().notes;
+    const reply = notes.length
+      ? `You have ${notes.length} saved note${notes.length > 1 ? 's' : ''}: ${notes.slice(0, 5).map((n) => n.text).join('; ')}.`
+      : `You have no saved notes yet, ${settings.userName}.`;
+    appendHistory({ input, action: 'list_notes', ok: true });
+    return { reply, action: 'list_notes' };
+  }
+
+  if (/\b(lock (the )?(pc|laptop|computer|screen|workstation))\b/.test(lower)) {
+    await execFileAsync('rundll32.exe', ['user32.dll,LockWorkStation']);
+    appendHistory({ input, action: 'lock_pc', ok: true });
+    return { reply: `Locking your workstation now, ${settings.userName}.`, action: 'lock_pc' };
+  }
+
+  if (/\b(cancel|abort|stop)\s+(the\s+)?(shutdown|restart|reboot)\b/.test(lower)) {
+    await runShellCommand('shutdown /a');
+    appendHistory({ input, action: 'cancel_shutdown', ok: true });
+    return { reply: `Cancelled scheduled shutdown/restart, ${settings.userName}.`, action: 'cancel_shutdown' };
+  }
+
+  if (/\b(shut\s*down|power off)\b/.test(lower)) {
+    await runShellCommand('shutdown /s /t 15');
+    appendHistory({ input, action: 'shutdown_15s', ok: true });
+    return {
+      reply: `Shutting down the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
+      action: 'shutdown_15s'
+    };
+  }
+
+  if (/\b(restart|reboot)\s+(the\s+)?(pc|laptop|computer|system)\b/.test(lower)) {
+    await runShellCommand('shutdown /r /t 15');
+    appendHistory({ input, action: 'restart_15s', ok: true });
+    return {
+      reply: `Restarting the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
+      action: 'restart_15s'
+    };
+  }
+
+  if (/\b(sleep|hibernate)\s+(the\s+)?(pc|laptop|computer|system)\b/.test(lower)) {
+    await execFileAsync('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']);
+    appendHistory({ input, action: 'sleep_pc', ok: true });
+    return { reply: `Putting your system to sleep, ${settings.userName}.`, action: 'sleep_pc' };
+  }
+
+  if (/\b(mute|unmute)\b/.test(lower)) {
+    await sendMediaKey(173);
+    appendHistory({ input, action: 'toggle_mute', ok: true });
+    return { reply: `Toggled system audio mute, ${settings.userName}.`, action: 'toggle_mute' };
+  }
+
+  if (/\b(volume up|increase volume|louder)\b/.test(lower)) {
+    await sendMediaKey(175);
+    await sendMediaKey(175);
+    appendHistory({ input, action: 'volume_up', ok: true });
+    return { reply: `Increased volume, ${settings.userName}.`, action: 'volume_up' };
+  }
+
+  if (/\b(volume down|decrease volume|quieter|lower volume)\b/.test(lower)) {
+    await sendMediaKey(174);
+    await sendMediaKey(174);
+    appendHistory({ input, action: 'volume_down', ok: true });
+    return { reply: `Decreased volume, ${settings.userName}.`, action: 'volume_down' };
+  }
+
+  const closeMatch = input.match(/^(?:please\s+|can you\s+)?(?:close|quit|exit|kill)\s+(.+)$/i);
+  if (closeMatch) {
+    const targetToClose = closeMatch[1].trim().replace(/[.!?]+$/, '').toLowerCase();
+    if (/^(all|all\s+apps?|all\s+applications?|everything)$/.test(targetToClose)) {
+      return {
+        reply: `Please name a specific app to close (for example, "close chrome" or "close notepad"), ${settings.userName}.`,
+        action: 'close_guard'
+      };
+    }
+    const closed = await closeAppByName(closeMatch[1]);
+    if (closed) {
+      appendHistory({ input, action: `close:${closed}`, ok: true });
+      return { reply: `Closed ${closed}, ${settings.userName}.`, action: `close:${closed}` };
+    }
+    return { reply: `No running app matched "${closeMatch[1].trim()}", ${settings.userName}.`, action: 'close_miss' };
+  }
+
+  const timerSpec = parseTimerCommand(input);
+  if (timerSpec) {
+    appendHistory({ input, action: 'set_timer', ok: true });
+    return {
+      reply: `Timer set for ${timerSpec.seconds >= 60 ? `${Math.round((timerSpec.seconds / 60) * 10) / 10} minute(s)` : `${timerSpec.seconds} second(s)`} (${timerSpec.label}), ${settings.userName}.`,
+      action: 'set_timer',
+      timer: timerSpec
+    };
+  }
+
+  const completeMatch = input.match(/^(?:complete|finish|mark\s+done|done)\s+(?:task\s+)?(.+)$/i);
+  if (completeMatch) {
+    const query = completeMatch[1].trim().replace(/[.!?]+$/, '').toLowerCase();
+    const match = getState().tasks.find((t) => !t.done && t.title.toLowerCase().includes(query));
+    if (match) {
+      toggleTask(match.id, true);
+      appendHistory({ input, action: 'complete_task', ok: true });
+      return { reply: `Marked "${match.title}" complete, ${settings.userName}.`, action: 'complete_task', stateChanged: true };
+    }
+  }
+
+  const weatherMatch = lower.match(/^(?:what('?s| is) the )?weather(?:\s+(?:in|for)\s+(.+))?$/);
+  if (weatherMatch) {
+    try {
+      const report = await fetchWeather(weatherMatch[2] || '');
+      appendHistory({ input, action: 'weather', ok: true });
+      return { reply: report, action: 'weather' };
+    } catch (err) {
+      return { reply: `Weather lookup failed (${err.message}).`, action: 'error' };
+    }
+  }
+
+  if (/\b(stop|end|close)\s+(the\s+)?screen\s*shar(e|ing)\b/.test(lower)) {
+    return { reply: `Stopping screen share, ${settings.userName}.`, action: 'screen_share', screenAction: 'stop' };
+  }
+
+  if (/\b(share\s+(my\s+)?screen|start\s+screen\s*shar(e|ing))\b/.test(lower)) {
+    return { reply: `Starting screen share — choose a window or screen to share with me, ${settings.userName}.`, action: 'screen_share', screenAction: 'start' };
+  }
+
+  if (/\b(look at|read|check|analyze|what('?s| is) on|explain|debug)\s+(my\s+)?screen\b/.test(lower)) {
+    return { reply: `Inspecting your screen now, ${settings.userName}.`, action: 'screen_share', screenAction: 'analyze', screenPrompt: input };
+  }
+
+  const addContactMatch =
+    input.match(/^(?:add|save)\s+(?:a\s+)?contact\s+(.+)$/i) ||
+    input.match(/^(?:add|save)\s+(?!note\b|task\b|reminder\b)(.+?(?:\S+@\S+\.\S+|\+?\d[\d\s-]{6,}\d).*)$/i);
+  if (addContactMatch) {
+    let body = addContactMatch[1].trim();
+    const emailMatch = body.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i);
+    const email = emailMatch ? emailMatch[0] : '';
+    if (email) body = body.replace(email, ' ');
+
+    const phoneMatch = body.match(/(?:\+?\d[\d\s-]{6,}\d)/);
+    const phone = phoneMatch ? phoneMatch[0].replace(/\s+/g, '') : '';
+    if (phoneMatch) body = body.replace(phoneMatch[0], ' ');
+
+    const name = body.replace(/^contact\s+/i, '').replace(/\s+/g, ' ').trim();
+    if (name && (email || phone)) {
+      const saved = addContact({ name, email, phone });
+      appendHistory({ input, action: 'add_contact', ok: true });
+      return {
+        reply: `Saved contact ${saved.name}${saved.email ? ` (${saved.email})` : ''}${saved.phone ? ` [${saved.phone}]` : ''}, ${settings.userName}.`,
+        action: 'add_contact',
+        stateChanged: true
+      };
+    }
+  }
+
+  const importContactsMatch = input.match(/^import\s+contacts?\s+(.+)$/i);
+  if (importContactsMatch) {
+    try {
+      const summary = importContactsFromFile(importContactsMatch[1]);
+      appendHistory({ input, action: 'import_contacts', ok: true });
+      return {
+        reply: `Imported ${summary.added} new and updated ${summary.updated} contacts from ${summary.format.toUpperCase()} (Total: ${summary.contactsCount}), ${settings.userName}.`,
+        action: 'import_contacts',
+        stateChanged: true
+      };
+    } catch (err) {
+      return { reply: `Contact import failed: ${err.message}`, action: 'error' };
+    }
+  }
+
+  if (/\b(connect|sync|link|import)\s+(my\s+)?google\s+contacts\b|^google\s+contacts$/i.test(lower)) {
+    if (settings.googleRefreshToken) {
+      try {
+        const summary = await syncGoogleContacts();
+        appendHistory({ input, action: 'google_contacts_sync', ok: true });
+        return {
+          reply: `Synced Google Contacts: ${summary.added} added, ${summary.updated} updated (${summary.contactsCount} total contacts in Sigma), ${settings.userName}.`,
+          action: 'google_contacts_sync',
+          stateChanged: true
+        };
+      } catch (err) {
+        return { reply: `Google Contacts sync failed (${err.message}), ${settings.userName}.`, action: 'error' };
+      }
+    }
+    const authUrl = `http://127.0.0.1:${settings.port || 4242}/api/google/contacts/auth`;
+    if (settings.googleClientId && settings.googleClientSecret && !isMobile) {
+      await openSafeUrl(authUrl).catch(() => {});
+      return {
+        reply: `Opened Google Contacts sign-in in your browser (${authUrl}). Approve access to sync your contacts, ${settings.userName}.`,
+        action: 'google_contacts_auth'
+      };
+    }
+    return {
+      reply: `To connect Google Contacts: (1) Tap SYNC in Sigma Mobile on your phone to pick Google contacts or upload a .vcf/.csv export, (2) run "import contacts <path-to-contacts.csv>" in Sigma Command Prompt, or (3) run "contacts setup" in Command Prompt for live OAuth sync.`,
+      action: 'google_contacts_guide'
+    };
+  }
+
+  if (/\b(list|show)\s+(my\s+)?contacts\b/.test(lower)) {
+    const contacts = getState().contacts;
+    const reply = contacts.length
+      ? `Saved contacts: ${contacts.map((c) => `${c.name}${c.email ? ` <${c.email}>` : ''}${c.phone ? ` [${c.phone}]` : ''}`).join(', ')}.`
+      : `No contacts saved yet, ${settings.userName}. Add one in Contacts & Apps or say "add contact Rahul rahul@gmail.com".`;
+    return { reply, action: 'list_contacts' };
+  }
+
+  if (/\b(ring|find)\s+(my\s+)?(phone|mobile)\b/.test(lower)) {
+    const { delivered } = dispatchPhoneAction({ type: 'ring', label: 'Find Phone' });
+    appendHistory({ input, action: delivered ? 'phone_ring' : 'phone_offline', ok: delivered > 0 });
+    return {
+      reply: delivered ? `Ringing your phone now, ${settings.userName}.` : `No phone is connected right now, ${settings.userName}.`,
+      action: delivered ? 'phone_ring' : 'phone_offline'
+    };
+  }
+
+  const notifyPhoneMatch = input.match(/^(?:notify|tell|speak\s+on)\s+(?:my\s+)?phone[:\s]+(.+)$/i);
+  if (notifyPhoneMatch) {
+    const msg = notifyPhoneMatch[1].trim();
+    const { delivered } = dispatchPhoneAction({ type: 'notify', message: msg });
+    return {
+      reply: delivered ? `Sent "${msg}" to your phone, ${settings.userName}.` : `No phone is connected right now, ${settings.userName}.`,
+      action: delivered ? 'phone_notify' : 'phone_offline'
+    };
+  }
+
+  const openOnPhoneMatch = input.match(/^(?:open|launch)\s+(.+?)\s+(?:on|in)\s+(?:my\s+)?(?:phone|mobile)$/i);
+  if (openOnPhoneMatch) {
+    const mobileTarget = resolveMobileTarget(openOnPhoneMatch[1]);
+    if (isPhoneSource) {
+      return {
+        reply: `Opening ${mobileTarget.label} on your phone, ${settings.userName}.`,
+        action: 'phone_open_url',
+        phoneAction: mobileTarget
+      };
+    }
+    const { delivered } = dispatchPhoneAction(mobileTarget);
+    return {
+      reply: delivered ? `Opening ${mobileTarget.label} on your phone, ${settings.userName}.` : `No phone is connected right now, ${settings.userName}.`,
+      action: delivered ? 'phone_open_url' : 'phone_offline'
+    };
+  }
+
+  const callMatch = input.match(
+    /^(?:please\s+|can you\s+|could you\s+)?(?:call|dial|phone\s+call|make\s+a\s+call\s+to)\s+(?:to\s+)?(.+?)(?:\s+on\s+(?:my\s+)?phone)?$/i
+  );
+  if (callMatch) {
+    const res = sendCallToPhone(callMatch[1], { returnDirectly: isMobile });
+    appendHistory({ input, action: res.action, ok: res.action === 'phone_call' });
+    return res;
+  }
+
+  const smsMatch = input.match(
+    /^(?:please\s+|can you\s+)?(?:send\s+(?:an?\s+)?sms|sms|text)\s+(?:to\s+)?(.+)$/i
+  );
+  if (smsMatch) {
+    const rest = smsMatch[1]
+      .trim()
+      .replace(/[.!?]+$/, '')
+      .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague)\s+(?=\S)/i, '');
+    const { toQuery, message } = splitRecipientAndMessage(rest);
+    const res = sendSmsToPhone(toQuery, message, { returnDirectly: isMobile });
+    appendHistory({ input, action: res.action, ok: res.action === 'phone_sms' });
+    return res;
+  }
+
+  const emailMatch = input.match(
+    /^(?:please\s+|can you\s+|could you\s+)?(?:send\s+(?:(?:a|an|the)\s+)?(?:e-?mail|mail)|compose\s+(?:(?:a|an|the)\s+)?(?:e-?mail|mail)|write\s+(?:(?:a|an|the)\s+)?(?:e-?mail|mail)|e-?mail|mail)\s+(?:to\s+)?(.+)$/i
+  );
+  if (emailMatch) {
+    let rest = emailMatch[1].trim().replace(/[.!?]+$/, '');
+    let toQuery = rest;
+    let topic = '';
+    const splitTopic = rest.match(/^(.+?)\s+(?:for|about|regarding|saying|that|with|on)\s+(.+)$/i);
+    if (splitTopic) {
+      toQuery = splitTopic[1].trim();
+      topic = splitTopic[2].trim();
+    }
+    toQuery = toQuery
+      .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague|boss|manager)\s+(?=\S)/i, '')
+      .trim();
+    const res = await composeAndSendEmail({ toQuery, topic, rawInput: input, isMobile });
+    appendHistory({ input, action: res.action, ok: true });
+    return res;
+  }
+
+  const waMatch = input.match(
+    /^(?:please\s+|can you\s+|could you\s+)?(?:send\s+(?:(?:a|the)\s+)?)?whatsapp(?:\s+message)?\s+(?:to\s+)?(.+)$/i
+  );
+  if (waMatch) {
+    const rest = waMatch[1]
+      .trim()
+      .replace(/[.!?]+$/, '')
+      .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague)\s+(?=\S)/i, '');
+    const { toQuery, message } = splitRecipientAndMessage(rest);
+    const res = await sendWhatsAppMessage({ toQuery, message, isMobile });
+    appendHistory({ input, action: res.action, ok: true });
+    return res;
+  }
+
+  const searchMatch = input.match(/^(?:please\s+)?(?:search|google|look up)\s+(?:for\s+)?(.+)$/i);
+  if (searchMatch) {
+    const qText = searchMatch[1].trim().replace(/\s+(?:on|in)\s+(?:my\s+)?(?:phone|mobile|pc|laptop)$/i, '').trim();
+    const url = `https://www.google.com/search?q=${encodeURIComponent(qText)}`;
+    if (isMobile) {
+      appendHistory({ input, action: 'phone_search', ok: true });
+      return {
+        reply: `Searching Google on your phone for "${qText}".`,
+        action: 'phone_search',
+        phoneAction: { type: 'open_url', label: `Google: ${qText}`, url }
+      };
+    }
+    await openSafeUrl(url);
+    appendHistory({ input, action: 'web_search', ok: true });
+    return { reply: `Searching Google for "${qText}".`, action: 'web_search' };
+  }
+
+  const ytMatch = input.match(/^(?:please\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
+  if (ytMatch) {
+    const qText = ytMatch[1].trim().replace(/\s+(?:on\s+youtube|on\s+phone|in\s+mobile|on\s+mobile|on\s+pc)$/gi, '').trim();
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(qText)}`;
+    if (isMobile) {
+      appendHistory({ input, action: 'phone_youtube', ok: true });
+      return {
+        reply: `Searching YouTube on your phone for "${qText}".`,
+        action: 'phone_youtube',
+        phoneAction: { type: 'open_url', label: `YouTube: ${qText}`, url, androidPackage: 'com.google.android.youtube' }
+      };
+    }
+    await openSafeUrl(url);
+    appendHistory({ input, action: 'youtube_search', ok: true });
+    return { reply: `Searching YouTube for "${qText}".`, action: 'youtube_search' };
+  }
+
+  const openMatch = input.match(/^(?:please\s+|can you\s+|could you\s+)?(?:open|launch|start)\s+(.+)$/i);
+  if (openMatch) {
+    const targetRaw = openMatch[1].replace(/\s+(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop|windows|phone|mobile)$/i, '').trim();
+    if (isMobile) {
+      const mobileTarget = resolveMobileTarget(targetRaw);
+      if (mobileTarget) {
+        appendHistory({ input, action: `phone_open:${mobileTarget.label}`, ok: true });
+        return {
+          reply: `Opening ${mobileTarget.label} on your phone, ${settings.userName}.`,
+          action: 'phone_open_url',
+          phoneAction: mobileTarget
+        };
+      }
+    }
+    try {
+      const opened = await resolveAndOpenApp(targetRaw);
+      if (opened) {
+        appendHistory({ input, action: `${opened.kind}:${opened.label}`, ok: true });
+        return {
+          reply: `${opened.kind === 'url' ? 'Opening' : 'Launching'} ${opened.label}, ${settings.userName}.`,
+          action: `${opened.kind}:${opened.label}`
+        };
+      }
+    } catch (err) {
+      return { reply: `I couldn't launch that app: ${err.message}`, action: 'error' };
+    }
+  }
+
+  if (settings.geminiApiKey) {
+    try {
+      const telemetry = await getTelemetry();
+      const state = getState();
+      const ai = await callGeminiIfConfigured(input, settings, telemetry, state, { isMobile });
+      if (ai && ai.reply) {
+        const execResult = await executeStructuredAction(ai.action, { isMobile });
+        appendHistory({ input, action: execResult.tag || 'gemini', ok: true });
+        return {
+          reply: execResult.overrideReply || ai.reply,
+          action: execResult.tag || 'ai',
+          phoneAction: execResult.phoneAction || null,
+          stateChanged: Boolean(execResult.stateChanged),
+          timer: execResult.timer || null,
+          shutdownSigma: Boolean(execResult.shutdownSigma)
+        };
+      }
+    } catch (err) {
+      appendHistory({ input, action: 'gemini_error', ok: false });
+      if (/^(hi|hello|hey|sigma|wake up|are you there)/.test(lower)) {
+        return {
+          reply: `At your service, ${settings.userName}. Local Sigma systems are online (cloud AI is currently busy).`,
+          action: 'greeting'
+        };
+      }
+      return {
+        reply: `My cloud AI link encountered an error (${err.message}), ${settings.userName}. Local system commands remain active.`,
+        action: 'error'
+      };
+    }
+  }
+
+  const wikiMatch = input.match(/^(?:wiki|wikipedia|who is|what is|tell me about)\s+(.+)$/i);
+  if (wikiMatch) {
+    try {
+      const summary = await fetchWikiSummary(wikiMatch[1].replace(/[?]+$/, ''));
+      if (summary) {
+        appendHistory({ input, action: 'wiki', ok: true });
+        return { reply: summary, action: 'wiki' };
+      }
+    } catch {
+      // Fall through cleanly if offline
+    }
+  }
+
+  if (/^(hi|hello|hey|sigma|wake up|are you there)/.test(lower)) {
+    const briefings = getBriefings();
+    const extra = briefings.length ? ` Your latest briefing was recorded at ${new Date(briefings[0].createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : '';
+    return {
+      reply: `At your service, ${settings.userName}. All local Sigma modules are online.${extra} Try asking for a briefing, weather, top RAM apps, a 5-minute timer, or opening an app.`,
+      action: 'greeting'
+    };
+  }
+
+  if (/\b(who are you|what can you do|help)\b/.test(lower)) {
+    return {
+      reply: `I am Sigma, your personal Jarvis-style AI HUD. I can run system diagnostics, show top RAM apps, open or close Windows apps, set timers, check weather or Wikipedia, manage notes and tasks, control volume/power, and run PowerShell via "cmd <command>". Add a Gemini API key in Settings for multi-turn AI reasoning.`,
+      action: 'help'
+    };
+  }
+
+  return {
+    reply: `I heard "${input}", ${settings.userName}. Try "briefing", "top ram", "weather", "set timer 5 minutes", "open vscode", "close chrome", "wiki <topic>", or add a Gemini API key in Settings for full AI chat.`,
+    action: 'unmatched'
+  };
+}

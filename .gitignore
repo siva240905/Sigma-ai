@@ -1,0 +1,6 @@
+﻿sigma/data/
+*.pfx
+*.cer
+.vercel/
+node_modules/
+.DS_Store

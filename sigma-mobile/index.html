@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#030911" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>SIGMA // Mobile Assistant</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./mobile.css" />
+</head>
+<body>
+  <div id="setupModal" class="modal-backdrop hidden">
+    <form id="setupForm" class="modal-card">
+      <div class="modal-head">
+        <span>SIGMA MOBILE SETUP</span>
+        <button id="closeSetupBtn" type="button" class="btn">X</button>
+      </div>
+      <label class="field">
+        Your Name
+        <input id="userNameInput" type="text" placeholder="Sigma" />
+      </label>
+      <label class="field">
+        Gemini API Key (saved only on this phone)
+        <input id="geminiKeyInput" type="password" placeholder="Paste Gemini API key" />
+      </label>
+      <label class="field">
+        Gemini Model
+        <input id="geminiModelInput" type="text" placeholder="gemini-3.1-flash-lite" />
+      </label>
+      <label class="field">
+        Voice Name (blank = normal default)
+        <input id="voiceNameInput" type="text" placeholder="Leave blank for normal voice" />
+      </label>
+      <label class="field">
+        Default City (for Weather)
+        <input id="cityInput" type="text" placeholder="Optional city name" />
+      </label>
+      <p id="contactsCountLabel" class="hint">Contacts saved on phone: 0</p>
+      <div class="row-btns">
+        <button id="pickerImportBtn" type="button" class="btn">Phone Contacts</button>
+        <button id="fileImportBtn" type="button" class="btn">Import CSV / VCF</button>
+        <button id="clearContactsBtn" type="button" class="btn danger">Clear</button>
+      </div>
+      <button type="submit" class="btn accent">SAVE ON PHONE</button>
+    </form>
+  </div>
+
+  <main class="phone-wrap">
+    <header class="phone-top">
+      <span class="brand">SIGMA // <span id="netBadge" class="status-badge">STANDALONE</span></span>
+      <div class="top-actions">
+        <button id="installBtn" class="btn accent hidden">INSTALL</button>
+        <button id="syncBtn" class="btn" title="Sync phone or Google CSV/VCF contacts">SYNC</button>
+        <button id="ttsBtn" class="btn">TTS: ON</button>
+        <button id="setupBtn" class="btn">SETUP</button>
+      </div>
+      <input id="contactsFileInput" type="file" accept=".csv,.vcf,text/csv,text/vcard" hidden />
+    </header>
+
+    <section class="orb-section">
+      <button id="orbBtn" class="orb-btn" title="Tap to speak">
+        <span class="ring r1"></span>
+        <span class="ring r2"></span>
+        <canvas id="orbCanvas" width="180" height="180"></canvas>
+        <span id="orbStatus" class="orb-status">SIGMA</span>
+      </button>
+    </section>
+
+    <div id="timerPill" class="timer-pill hidden"></div>
+
+    <div id="actionBanner" class="action-banner hidden">
+      <a id="actionLink" class="action-cta" href="#">TAP TO OPEN</a>
+      <button id="dismissActionBtn" type="button" class="btn">X</button>
+    </div>
+
+    <section id="replyBox" class="reply-box">Sigma Mobile ready (standalone — no PC required). Tap the Orb or type below.</section>
+
+    <section class="quick-grid">
+      <button class="q-btn" data-cmd="open instagram">Instagram</button>
+      <button class="q-btn" data-cmd="open youtube">YouTube</button>
+      <button class="q-btn" data-cmd="open whatsapp">WhatsApp</button>
+      <button class="q-btn" data-cmd="open maps">Maps</button>
+      <button class="q-btn" data-cmd="open spotify">Spotify</button>
+      <button class="q-btn" data-cmd="weather">Weather</button>
+      <button class="q-btn" data-cmd="briefing">Briefing</button>
+      <button class="q-btn" data-cmd="open dialer">Dialer</button>
+    </section>
+
+    <form id="cmdForm" class="cmd-bar">
+      <input id="cmdInput" type="text" autocomplete="off" placeholder="Ask Sigma Mobile..." />
+      <button type="button" id="micBtn" class="btn">MIC</button>
+      <button type="submit" class="btn accent">SEND</button>
+    </form>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

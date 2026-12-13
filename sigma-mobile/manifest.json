@@ -1,0 +1,19 @@
+{
+  "name": "Sigma Mobile Assistant",
+  "short_name": "Sigma",
+  "description": "Standalone Jarvis-style mobile voice and app assistant",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#030911",
+  "theme_color": "#030911",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

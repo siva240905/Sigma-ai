@@ -1,0 +1,264 @@
+import os from 'node:os';
+import readline from 'node:readline';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { getSettings, getState, ROOT_DIR, updateSettings } from './lib/storage.js';
+import { openHudInDesktopBrowser, processAssistantInput } from './lib/actions.js';
+import { getPhoneClientCount, startServer, triggerSigmaShutdown } from './server.js';
+import { importContactsFromFile, syncGoogleContacts } from './lib/google-contacts.js';
+
+const settings = getSettings();
+const port = Number(process.env.SIGMA_PORT || settings.port || 4242);
+const httpsPort = Number(process.env.SIGMA_HTTPS_PORT || settings.httpsPort || 4443);
+
+const C = {
+  reset: '\x1b[0m',
+  cyan: '\x1b[36m',
+  dim: '\x1b[90m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  bold: '\x1b[1m'
+};
+
+let rl = null;
+let serverOwned = false;
+
+function getLanUrls(protocol = 'http', targetPort = port) {
+  const nets = os.networkInterfaces();
+  const urls = [];
+  for (const entries of Object.values(nets)) {
+    for (const net of entries || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        urls.push(`${protocol}://${net.address}:${targetPort}/phone`);
+      }
+    }
+  }
+  return urls;
+}
+
+function printBanner() {
+  const cur = getSettings();
+  const phoneHttpsUrls = getLanUrls('https', httpsPort);
+  const phoneHttpUrls = getLanUrls('http', port);
+  console.clear();
+  console.log(`${C.cyan}${C.bold}  ========================================${C.reset}`);
+  console.log(`${C.cyan}${C.bold}    SIGMA // COMMAND PROMPT + ORB + PHONE${C.reset}`);
+  console.log(`${C.cyan}${C.bold}  ========================================${C.reset}`);
+  console.log(`${C.dim}  Orb URL  : http://127.0.0.1:${port}/`);
+  console.log(`  Phone Mic: ${phoneHttpsUrls.join(' , ') || `https://<PC-IP>:${httpsPort}/phone`}  (HTTPS for Mic)`);
+  console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
+  console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
+  console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
+  console.log(`  Commands : type any command, or: orb | phone | contacts setup | contacts sync | setup | exit${C.reset}\n`);
+}
+
+function redrawPrompt() {
+  if (rl) rl.prompt(true);
+}
+
+async function bootServerOrAttach() {
+  try {
+    await startServer({
+      port,
+      quiet: true,
+      onCommand: (input, result, source) => {
+        if (source === 'cli') return;
+        const tag = source === 'phone' ? 'PHONE' : 'ORB';
+        process.stdout.write(`\n${C.yellow}[${tag}] > ${input}${C.reset}\n`);
+        process.stdout.write(`${C.green}[SIGMA] ${result.reply}${C.reset}\n`);
+        redrawPrompt();
+      }
+    });
+    serverOwned = true;
+  } catch (err) {
+    if (err.code === 'EADDRINUSE') {
+      console.log(`${C.dim}  Attached to running Sigma Orb server on port ${port}.${C.reset}\n`);
+    } else {
+      throw err;
+    }
+  }
+}
+
+async function runSetupWizard() {
+  const ask = (q) => new Promise((resolve) => rl.question(q, (ans) => resolve(ans.trim())));
+  console.log(`${C.cyan}--- Quick Sigma Setup (press Enter to keep current) ---${C.reset}`);
+  const cur = getSettings();
+  const userName = await ask(`Your Name [${cur.userName}]: `);
+  const geminiApiKey = await ask(`Gemini API Key [${cur.geminiApiKey ? 'saved' : 'none'}]: `);
+  const emailMode = await ask(`Email Mode (gmail/mailto/smtp) [${cur.emailMode}]: `);
+  const patch = {};
+  if (userName) patch.userName = userName;
+  if (geminiApiKey) patch.geminiApiKey = geminiApiKey;
+  if (['gmail', 'mailto', 'smtp'].includes(emailMode)) patch.emailMode = emailMode;
+  if (patch.emailMode === 'smtp' || (!patch.emailMode && cur.emailMode === 'smtp')) {
+    const smtpEmail = await ask(`SMTP Email [${cur.smtpEmail || 'none'}]: `);
+    const smtpPassword = await ask(`SMTP App Password [${cur.smtpPassword ? 'saved' : 'none'}]: `);
+    if (smtpEmail) patch.smtpEmail = smtpEmail;
+    if (smtpPassword) patch.smtpPassword = smtpPassword;
+  }
+  updateSettings(patch);
+  console.log(`${C.green}Settings saved.${C.reset}\n`);
+}
+
+async function handleLine(rawLine) {
+  const line = rawLine.trim();
+  if (!line) {
+    redrawPrompt();
+    return;
+  }
+  const lower = line.toLowerCase();
+
+  if (lower === 'clear' || lower === 'cls') {
+    printBanner();
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'orb') {
+    await openHudInDesktopBrowser(port, 'orb');
+    console.log(`${C.green}[SIGMA] Opened bottom-right Orb.${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'phone') {
+    const cur = getSettings();
+    const httpsUrls = getLanUrls('https', httpsPort);
+    const httpUrls = getLanUrls('http', port);
+    console.log(`${C.cyan}[PHONE MIC (HTTPS)] ${httpsUrls.join(' , ') || `https://<PC-IP>:${httpsPort}/phone`}${C.reset}`);
+    console.log(`${C.cyan}[PHONE HTTP]        ${httpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`} | PIN: ${cur.phonePin} | Connected: ${getPhoneClientCount()}${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  const pinMatch = line.match(/^pin\s+(\d{4,6})$/i);
+  if (pinMatch) {
+    updateSettings({ phonePin: pinMatch[1] });
+    console.log(`${C.green}[SIGMA] Updated Phone PIN to ${pinMatch[1]}.${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'clap on' || lower === 'clap off') {
+    const enabled = lower === 'clap on';
+    updateSettings({ clapWakeEnabled: enabled });
+    console.log(`${C.green}[SIGMA] Clap wake ${enabled ? 'enabled' : 'disabled'} (reload Orb to apply).${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'tts on' || lower === 'tts off') {
+    const enabled = lower === 'tts on';
+    updateSettings({ ttsEnabled: enabled });
+    console.log(`${C.green}[SIGMA] Voice TTS ${enabled ? 'enabled' : 'disabled'}.${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'contacts setup' || lower === 'google contacts setup') {
+    const ask = (q) => new Promise((resolve) => rl.question(q, (ans) => resolve(ans.trim())));
+    const cur = getSettings();
+    const redirectUri = `http://127.0.0.1:${port}/api/google/contacts/callback`;
+    console.log(`${C.cyan}--- Google Contacts OAuth Setup ---${C.reset}`);
+    console.log(`${C.dim}Redirect URI to add in Google Cloud Console: ${redirectUri}${C.reset}`);
+    console.log(`${C.dim}(Alternative: export Google CSV/vCard from contacts.google.com and run: import contacts <filePath>)${C.reset}`);
+    const clientId = await ask(`Google Client ID [${cur.googleClientId ? 'saved' : 'none'}]: `);
+    const clientSecret = await ask(`Google Client Secret [${cur.googleClientSecret ? 'saved' : 'none'}]: `);
+    const patch = {};
+    if (clientId) patch.googleClientId = clientId;
+    if (clientSecret) patch.googleClientSecret = clientSecret;
+    const saved = updateSettings(patch);
+    if (saved.googleClientId && saved.googleClientSecret) {
+      const authUrl = `http://127.0.0.1:${port}/api/google/contacts/auth`;
+      console.log(`${C.green}[SIGMA] Opening Google sign-in: ${authUrl}${C.reset}`);
+      execFile('cmd.exe', ['/c', 'start', '', authUrl], { windowsHide: true }, () => {});
+    } else {
+      console.log(`${C.yellow}[SIGMA] Client ID and Secret are both needed for OAuth sync.${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'contacts sync' || lower === 'google contacts sync') {
+    try {
+      const summary = await syncGoogleContacts();
+      console.log(`${C.green}[SIGMA] Synced Google Contacts: +${summary.added} new, ${summary.updated} updated (${summary.contactsCount} total).${C.reset}`);
+    } catch (err) {
+      console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower.startsWith('import contacts ')) {
+    const filePath = line.slice(16).trim();
+    try {
+      const summary = importContactsFromFile(filePath);
+      console.log(`${C.green}[SIGMA] Imported ${summary.added} new, ${summary.updated} updated from ${summary.format.toUpperCase()} (${summary.contactsCount} total).${C.reset}`);
+    } catch (err) {
+      console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'setup') {
+    await runSetupWizard();
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'exit' || lower === 'quit') {
+    if (serverOwned) {
+      triggerSigmaShutdown();
+      return;
+    }
+    await fetch(`http://127.0.0.1:${port}/api/shutdown`, { method: 'POST' }).catch(() => {});
+    process.exit(0);
+  }
+
+  try {
+    let result;
+    if (serverOwned) {
+      result = await processAssistantInput(line);
+    } else {
+      const res = await fetch(`http://127.0.0.1:${port}/api/command`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: line, source: 'cli' })
+      });
+      result = await res.json();
+    }
+    console.log(`${C.green}[SIGMA] ${result.reply}${C.reset}`);
+    if (result.shutdownSigma) {
+      if (serverOwned) triggerSigmaShutdown();
+      else setTimeout(() => process.exit(0), 1400);
+      return;
+    }
+  } catch (err) {
+    console.log(`${C.yellow}[ERROR] ${err.message}${C.reset}`);
+  }
+  redrawPrompt();
+}
+
+await bootServerOrAttach();
+printBanner();
+
+// Start tray icon after CLI has bound port 4242 so CLI owns the server & logs Orb commands
+execFile(
+  'wscript.exe',
+  [path.join(ROOT_DIR, 'scripts', 'sigma-tray.vbs')],
+  { windowsHide: true },
+  () => {}
+);
+openHudInDesktopBrowser(port, 'orb').catch(() => {});
+
+rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout,
+  prompt: `${C.cyan}SIGMA> ${C.reset}`
+});
+
+rl.on('line', handleLine);
+rl.on('close', () => process.exit(0));
+rl.prompt();

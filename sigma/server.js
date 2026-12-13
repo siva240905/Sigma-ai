@@ -1,0 +1,633 @@
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  addBriefing,
+  addContact,
+  addNote,
+  addTask,
+  DATA_DIR,
+  deleteContact,
+  deleteNote,
+  deleteTask,
+  getBriefings,
+  getSettings,
+  getState,
+  importContactsBulk,
+  ROOT_DIR,
+  toggleTask,
+  updateSettings
+} from './lib/storage.js';
+import {
+  exchangeGoogleAuthCode,
+  getGoogleAuthUrl,
+  importContactsFromText,
+  syncGoogleContacts
+} from './lib/google-contacts.js';
+
+const execFileAsync = promisify(execFile);
+import { getTelemetry } from './lib/telemetry.js';
+import {
+  analyzeScreenFrame,
+  clearConversationMemory,
+  openHudInDesktopBrowser,
+  processAssistantInput,
+  runShellCommand,
+  setPhoneDispatcher,
+  transcribeAudioWithGemini
+} from './lib/actions.js';
+
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png'
+};
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 4 * 1024 * 1024) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return raw ? JSON.parse(raw) : {};
+}
+
+function isLocalRequest(req) {
+  const addr = req.socket?.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function serveStatic(reqPath, res) {
+  const safePath = reqPath === '/' ? '/index.html' : reqPath === '/phone' ? '/phone.html' : reqPath;
+  const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
+  if (!resolved.startsWith(PUBLIC_DIR)) {
+    sendJson(res, 403, { error: 'Forbidden' });
+    return;
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    sendJson(res, 404, { error: 'Not found' });
+    return;
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-store'
+  });
+  fs.createReadStream(resolved).pipe(res);
+}
+
+let commandListener = null;
+const sseClients = new Set();
+const phoneClients = new Set();
+
+export function getPhoneClientCount() {
+  return phoneClients.size;
+}
+
+export function pushToPhone(payload) {
+  const data = JSON.stringify(payload);
+  let delivered = 0;
+  for (const res of phoneClients) {
+    try {
+      res.write(`event: action\ndata: ${data}\n\n`);
+      delivered++;
+    } catch {
+      phoneClients.delete(res);
+    }
+  }
+  return { delivered };
+}
+
+setPhoneDispatcher(pushToPhone);
+
+export function triggerSigmaShutdown() {
+  for (const res of sseClients) {
+    try {
+      res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
+      res.end();
+    } catch {}
+  }
+  sseClients.clear();
+
+  setTimeout(() => {
+    const psClose = [
+      "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }",
+      "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-tray.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    ].join('; ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psClose],
+      { windowsHide: true },
+      () => {
+        if (httpsServer) {
+          try { httpsServer.close(); } catch {}
+        }
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 500).unref();
+      }
+    );
+  }, 1200);
+}
+
+let httpsServer = null;
+let activeHttpsPort = null;
+
+function getCurrentLanIps() {
+  const nets = os.networkInterfaces();
+  const ips = [];
+  for (const entries of Object.values(nets)) {
+    for (const net of entries || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        ips.push(net.address);
+      }
+    }
+  }
+  return ips.sort();
+}
+
+async function ensureHttpsPfx() {
+  const pfxPath = path.join(DATA_DIR, 'sigma-https.pfx');
+  const cerPath = path.join(DATA_DIR, 'sigma-ca.cer');
+  const metaPath = path.join(DATA_DIR, 'sigma-https-meta.json');
+  const passphrase = 'sigma-local';
+  const currentIps = getCurrentLanIps();
+
+  try {
+    if (fs.existsSync(pfxPath) && fs.existsSync(cerPath) && fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const ageDays = (Date.now() - Number(meta.createdAt || 0)) / (1000 * 60 * 60 * 24);
+      if (ageDays < 180 && JSON.stringify(meta.ips || []) === JSON.stringify(currentIps)) {
+        return { pfx: fs.readFileSync(pfxPath), passphrase };
+      }
+    }
+  } catch {}
+
+  const sanEntries = ['DNS=localhost', 'IPAddress=127.0.0.1', ...currentIps.map((ip) => `IPAddress=${ip}`)].join('&');
+  const safePfx = pfxPath.replace(/'/g, "''");
+  const safeCer = cerPath.replace(/'/g, "''");
+  const psScript = [
+    "$cert = New-SelfSignedCertificate -Subject 'CN=Sigma Local HTTPS' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @(\"2.5.29.19={text}CA=true&pathlength=0\",\"2.5.29.17={text}" + sanEntries + "\") -NotAfter (Get-Date).AddYears(3) -KeyExportPolicy Exportable",
+    `$pw = ConvertTo-SecureString -String '${passphrase}' -Force -AsPlainText`,
+    `Export-PfxCertificate -Cert $cert -FilePath '${safePfx}' -Password $pw | Out-Null`,
+    `Export-Certificate -Cert $cert -FilePath '${safeCer}' | Out-Null`,
+    'Remove-Item -Path $cert.PSPath -Force'
+  ].join('; ');
+
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+    { timeout: 15000, windowsHide: true }
+  );
+  fs.writeFileSync(metaPath, JSON.stringify({ ips: currentIps, createdAt: Date.now() }), 'utf8');
+  return { pfx: fs.readFileSync(pfxPath), passphrase };
+}
+
+async function handleRequest(req, res) {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  const pathname = url.pathname;
+
+  try {
+    if (pathname === '/api/health' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        assistant: 'Sigma',
+        time: new Date().toISOString(),
+        httpsPort: activeHttpsPort
+      });
+    }
+
+    if (pathname === '/sigma-ca.cer' && req.method === 'GET') {
+      const cerPath = path.join(DATA_DIR, 'sigma-ca.cer');
+      if (!fs.existsSync(cerPath)) return sendJson(res, 404, { error: 'Certificate not ready yet' });
+      res.writeHead(200, {
+        'Content-Type': 'application/pkix-cert',
+        'Content-Disposition': 'attachment; filename="sigma-ca.cer"',
+        'Cache-Control': 'no-store'
+      });
+      fs.createReadStream(cerPath).pipe(res);
+      return;
+    }
+
+    if (pathname === '/api/phone/auth' && req.method === 'POST') {
+      const body = await readBody(req);
+      const s = getSettings();
+      const valid = String(body.pin || '').trim() === String(s.phonePin);
+      return sendJson(res, valid ? 200 : 401, { ok: valid, error: valid ? undefined : 'Invalid PIN' });
+    }
+
+    if (pathname === '/api/phone/events' && req.method === 'GET') {
+      const s = getSettings();
+      const pin = String(url.searchParams.get('pin') || req.headers['x-sigma-pin'] || '').trim();
+      if (!isLocalRequest(req) && (!s.phonePin || pin !== String(s.phonePin))) {
+        return sendJson(res, 401, { error: 'Phone PIN required' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      res.write('event: ready\ndata: {"ok":true}\n\n');
+      phoneClients.add(res);
+      const pingTimer = setInterval(() => {
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          clearInterval(pingTimer);
+          phoneClients.delete(res);
+        }
+      }, 15000);
+      req.on('close', () => {
+        clearInterval(pingTimer);
+        phoneClients.delete(res);
+      });
+      return;
+    }
+
+    if (pathname.startsWith('/api/') && !isLocalRequest(req)) {
+      const s = getSettings();
+      const pin = String(req.headers['x-sigma-pin'] || '').trim();
+      if (!s.phonePin || pin !== String(s.phonePin)) {
+        return sendJson(res, 401, { error: 'Phone PIN required' });
+      }
+    }
+
+    if (pathname === '/api/events' && req.method === 'GET') {
+      for (const prev of sseClients) {
+        try {
+          prev.write('event: replaced\ndata: {"reason":"new_orb"}\n\n');
+          prev.end();
+        } catch {}
+      }
+      sseClients.clear();
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      });
+      res.write('event: ready\ndata: {"ok":true}\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    if (pathname === '/api/telemetry' && req.method === 'GET') {
+      const force = url.searchParams.get('force') === '1';
+      const telemetry = await getTelemetry(force);
+      return sendJson(res, 200, telemetry);
+    }
+
+    if (pathname === '/api/state' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ...getState(),
+        briefings: getBriefings()
+      });
+    }
+
+    if (pathname === '/api/settings' && req.method === 'GET') {
+      const s = getSettings();
+      return sendJson(res, 200, {
+        ...s,
+        hasGeminiKey: Boolean(s.geminiApiKey),
+        hasGoogleContacts: Boolean(s.googleRefreshToken),
+        hasGoogleClientConfig: Boolean(s.googleClientId && s.googleClientSecret),
+        geminiApiKey: s.geminiApiKey ? '••••••••' : '',
+        smtpPassword: s.smtpPassword ? '••••••••' : '',
+        googleClientSecret: s.googleClientSecret ? '••••••••' : '',
+        googleRefreshToken: s.googleRefreshToken ? '••••••••' : '',
+        phonePin: isLocalRequest(req) ? s.phonePin : '••••'
+      });
+    }
+
+    if (pathname === '/api/settings' && req.method === 'POST') {
+      const body = await readBody(req);
+      const patch = {};
+      if (typeof body.userName === 'string' && body.userName.trim()) {
+        patch.userName = body.userName.trim().slice(0, 40);
+      }
+      if (typeof body.geminiModel === 'string' && body.geminiModel.trim()) {
+        patch.geminiModel = body.geminiModel.trim();
+      }
+      if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
+      if (typeof body.voiceName === 'string') {
+        const cleanedVoice = body.voiceName.trim().slice(0, 80);
+        patch.voiceName = /^(normal|default|reset|none)$/i.test(cleanedVoice) ? '' : cleanedVoice;
+      }
+      if (typeof body.wakeWordEnabled === 'boolean') patch.wakeWordEnabled = body.wakeWordEnabled;
+      if (typeof body.clapWakeEnabled === 'boolean') patch.clapWakeEnabled = body.clapWakeEnabled;
+      if (body.clapCount === 1 || body.clapCount === 2) patch.clapCount = body.clapCount;
+      if (['low', 'medium', 'high'].includes(body.clapSensitivity)) {
+        patch.clapSensitivity = body.clapSensitivity;
+      }
+      if (typeof body.city === 'string') {
+        patch.city = body.city.trim().slice(0, 60);
+      }
+      if (['gmail', 'mailto', 'smtp'].includes(body.emailMode)) {
+        patch.emailMode = body.emailMode;
+      }
+      if (typeof body.smtpEmail === 'string') patch.smtpEmail = body.smtpEmail.trim();
+      if (typeof body.smtpHost === 'string' && body.smtpHost.trim()) {
+        patch.smtpHost = body.smtpHost.trim();
+      }
+      if (body.smtpPort !== undefined && Number(body.smtpPort) > 0) {
+        patch.smtpPort = Number(body.smtpPort);
+      }
+      if (typeof body.smtpPassword === 'string' && body.smtpPassword !== '••••••••') {
+        patch.smtpPassword = body.smtpPassword;
+      }
+      if (typeof body.geminiApiKey === 'string' && body.geminiApiKey !== '••••••••') {
+        patch.geminiApiKey = body.geminiApiKey.trim();
+      }
+      if (typeof body.googleClientId === 'string') {
+        patch.googleClientId = body.googleClientId.trim();
+      }
+      if (typeof body.googleClientSecret === 'string' && body.googleClientSecret !== '••••••••') {
+        patch.googleClientSecret = body.googleClientSecret.trim();
+      }
+      const updated = updateSettings(patch);
+      return sendJson(res, 200, {
+        ...updated,
+        hasGeminiKey: Boolean(updated.geminiApiKey),
+        hasGoogleContacts: Boolean(updated.googleRefreshToken),
+        hasGoogleClientConfig: Boolean(updated.googleClientId && updated.googleClientSecret),
+        geminiApiKey: updated.geminiApiKey ? '••••••••' : '',
+        smtpPassword: updated.smtpPassword ? '••••••••' : '',
+        googleClientSecret: updated.googleClientSecret ? '••••••••' : '',
+        googleRefreshToken: updated.googleRefreshToken ? '••••••••' : ''
+      });
+    }
+
+    if (pathname === '/api/command' && req.method === 'POST') {
+      const body = await readBody(req);
+      const result = await processAssistantInput(body.input, { source: body.source || 'orb', mode: body.mode || '' });
+      if (commandListener) commandListener(body.input, result, body.source || 'orb');
+      sendJson(res, 200, result);
+      if (result.shutdownSigma) triggerSigmaShutdown();
+      return;
+    }
+
+    if (pathname === '/api/shutdown' && req.method === 'POST') {
+      const reply = { reply: 'Powering down Sigma systems.', action: 'shutdown_sigma', shutdownSigma: true };
+      sendJson(res, 200, reply);
+      triggerSigmaShutdown();
+      return;
+    }
+
+    if (pathname === '/api/open-browser' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const launched = await openHudInDesktopBrowser(port, body.mode || 'tab');
+      return sendJson(res, 200, { ok: true, launched });
+    }
+
+    if (pathname === '/api/memory/clear' && req.method === 'POST') {
+      clearConversationMemory();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/screen/analyze' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.imageBase64) {
+        return sendJson(res, 400, { error: 'Screen frame required' });
+      }
+      const result = await analyzeScreenFrame(body.imageBase64, body.mimeType, body.prompt);
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/contacts' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.name?.trim()) return sendJson(res, 400, { error: 'Contact name required' });
+      return sendJson(res, 201, addContact(body));
+    }
+
+    if (pathname === '/api/contacts/import' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (Array.isArray(body.contacts)) {
+        const result = importContactsBulk(body.contacts);
+        return sendJson(res, 200, { ok: true, format: 'picker', ...result });
+      }
+      if (typeof body.rawText === 'string' && body.rawText.trim()) {
+        const result = importContactsFromText(body.rawText, body.fileName || '');
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      return sendJson(res, 400, { error: 'Provide contacts array or rawText (.csv/.vcf)' });
+    }
+
+    if (pathname === '/api/google/contacts/status' && req.method === 'GET') {
+      const s = getSettings();
+      return sendJson(res, 200, {
+        connected: Boolean(s.googleRefreshToken),
+        hasClientConfig: Boolean(s.googleClientId && s.googleClientSecret),
+        lastSyncAt: s.googleLastSyncAt || '',
+        contactsCount: getState().contacts.length
+      });
+    }
+
+    if (pathname === '/api/google/contacts/auth' && req.method === 'GET') {
+      const s = getSettings();
+      const host = req.headers.host || `127.0.0.1:${s.port || 4242}`;
+      const redirectUri = `http://${host.split(':')[0] === 'localhost' ? host : `127.0.0.1:${s.port || 4242}`}/api/google/contacts/callback`;
+      if (!s.googleClientId || !s.googleClientSecret) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!DOCTYPE html><html><body style="font-family:sans-serif;background:#07131e;color:#d9f5ff;padding:28px;max-width:680px;margin:auto">` +
+            `<h2>Connect Google Contacts to Sigma</h2>` +
+            `<p><b>Easiest (no setup):</b> On your phone tap <b>SYNC</b> in Sigma Mobile, or export Google Contacts from <a href="https://contacts.google.com" style="color:#5ef2ff">contacts.google.com</a> (Export &rarr; Google CSV / vCard) and run <code>import contacts &lt;path&gt;</code> in Sigma Command Prompt.</p>` +
+            `<p><b>Live Google OAuth Sync:</b> Create a Desktop/Web OAuth Client ID in Google Cloud Console (enable <i>Google People API</i>), add authorized redirect URI <code>${redirectUri}</code>, then run <code>contacts setup</code> in Sigma Command Prompt.</p>` +
+            `</body></html>`
+        );
+        return;
+      }
+      const authUrl = getGoogleAuthUrl(redirectUri);
+      res.writeHead(302, { Location: authUrl });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/api/google/contacts/callback' && req.method === 'GET') {
+      const s = getSettings();
+      const code = url.searchParams.get('code') || '';
+      const err = url.searchParams.get('error') || '';
+      if (err || !code) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<h3>Google Contacts authorization failed: ${err || 'missing code'}</h3>`);
+        return;
+      }
+      const host = req.headers.host || `127.0.0.1:${s.port || 4242}`;
+      const redirectUri = `http://${host.split(':')[0] === 'localhost' ? host : `127.0.0.1:${s.port || 4242}`}/api/google/contacts/callback`;
+      const summary = await exchangeGoogleAuthCode(code, redirectUri);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!DOCTYPE html><html><body style="font-family:sans-serif;background:#07131e;color:#d9f5ff;padding:32px;text-align:center">` +
+          `<h2>Google Contacts Connected!</h2>` +
+          `<p>Imported <b>${summary.added}</b> new and updated <b>${summary.updated}</b> contacts (Total in Sigma: <b>${summary.contactsCount}</b>).</p>` +
+          `<p>You can close this tab now.</p></body></html>`
+      );
+      return;
+    }
+
+    if (pathname === '/api/google/contacts/sync' && req.method === 'POST') {
+      const summary = await syncGoogleContacts();
+      return sendJson(res, 200, { ok: true, ...summary });
+    }
+
+    if (pathname.startsWith('/api/contacts/') && req.method === 'DELETE') {
+      const id = pathname.slice('/api/contacts/'.length);
+      return sendJson(res, 200, { deleted: deleteContact(id) });
+    }
+
+    if (pathname === '/api/voice/audio' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.audioBase64) {
+        return sendJson(res, 400, { error: 'Audio payload required' });
+      }
+      const transcript = await transcribeAudioWithGemini(body.audioBase64, body.mimeType);
+      if (!transcript) {
+        return sendJson(res, 200, {
+          transcript: '',
+          reply: "I didn't catch that. Please try speaking clearly.",
+          action: 'voice_empty'
+        });
+      }
+      const result = await processAssistantInput(transcript, { source: body.source || 'phone', mode: body.mode || '' });
+      if (commandListener) commandListener(transcript, result, body.source || 'phone');
+      sendJson(res, 200, { transcript, ...result });
+      if (result.shutdownSigma) triggerSigmaShutdown();
+      return;
+    }
+
+    if (pathname === '/api/shell' && req.method === 'POST') {
+      const body = await readBody(req);
+      const result = await runShellCommand(body.command || '');
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/notes' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.text?.trim()) return sendJson(res, 400, { error: 'Note text required' });
+      return sendJson(res, 201, addNote(body.text));
+    }
+
+    if (pathname.startsWith('/api/notes/') && req.method === 'DELETE') {
+      const id = pathname.slice('/api/notes/'.length);
+      return sendJson(res, 200, { deleted: deleteNote(id) });
+    }
+
+    if (pathname === '/api/tasks' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.title?.trim()) return sendJson(res, 400, { error: 'Task title required' });
+      return sendJson(res, 201, addTask(body.title));
+    }
+
+    if (pathname.startsWith('/api/tasks/') && req.method === 'PATCH') {
+      const id = pathname.slice('/api/tasks/'.length);
+      const body = await readBody(req);
+      const task = toggleTask(id, body.done);
+      return task ? sendJson(res, 200, task) : sendJson(res, 404, { error: 'Task not found' });
+    }
+
+    if (pathname.startsWith('/api/tasks/') && req.method === 'DELETE') {
+      const id = pathname.slice('/api/tasks/'.length);
+      return sendJson(res, 200, { deleted: deleteTask(id) });
+    }
+
+    if (pathname === '/api/briefings' && req.method === 'GET') {
+      return sendJson(res, 200, getBriefings());
+    }
+
+    if (pathname === '/api/briefings' && req.method === 'POST') {
+      const body = await readBody(req);
+      const item = addBriefing(body);
+      return sendJson(res, 201, item);
+    }
+
+    if (pathname === '/favicon.ico' && req.method === 'GET') {
+      const icoPath = path.join(ROOT_DIR, 'assets', 'sigma.ico');
+      if (fs.existsSync(icoPath)) {
+        res.writeHead(200, { 'Content-Type': 'image/x-icon' });
+        fs.createReadStream(icoPath).pipe(res);
+        return;
+      }
+    }
+
+    if (req.method === 'GET') {
+      return serveStatic(pathname, res);
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message || 'Internal server error' });
+  }
+}
+
+const server = http.createServer(handleRequest);
+
+export async function startServer({ port: customPort, httpsPort: customHttpsPort, quiet = false, onCommand = null } = {}) {
+  commandListener = onCommand;
+  const settings = getSettings();
+  const listenPort = Number(customPort || process.env.SIGMA_PORT || settings.port || 4242);
+  const listenHttpsPort = Number(customHttpsPort || process.env.SIGMA_HTTPS_PORT || settings.httpsPort || 4443);
+  const listenHost = process.env.SIGMA_HOST || settings.bindHost || '0.0.0.0';
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenPort, listenHost, () => {
+      server.removeListener('error', reject);
+      if (!quiet) {
+        console.log(`Sigma Orb listening on http://127.0.0.1:${listenPort} (LAN ${listenHost}:${listenPort})`);
+      }
+      resolve();
+    });
+  });
+
+  if (listenHttpsPort > 0) {
+    try {
+      const tlsCreds = await ensureHttpsPfx();
+      const tlsServer = https.createServer(tlsCreds, handleRequest);
+      await new Promise((resolve, reject) => {
+        tlsServer.once('error', reject);
+        tlsServer.listen(listenHttpsPort, listenHost, () => {
+          tlsServer.removeListener('error', reject);
+          httpsServer = tlsServer;
+          activeHttpsPort = listenHttpsPort;
+          if (!quiet) {
+            console.log(`Sigma HTTPS listening on https://127.0.0.1:${listenHttpsPort} (Phone Mic enabled)`);
+          }
+          resolve();
+        });
+      });
+    } catch {
+      activeHttpsPort = null;
+    }
+  }
+
+  return { server, httpsServer, port: listenPort, httpsPort: activeHttpsPort };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startServer();
+}

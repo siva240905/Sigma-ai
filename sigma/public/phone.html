@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#030911" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>SIGMA // Mobile</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/phone.css" />
+</head>
+<body>
+  <div id="pinGate" class="pin-gate hidden">
+    <form id="pinForm" class="pin-card">
+      <div class="pin-title">SIGMA MOBILE LINK</div>
+      <p class="pin-sub">Enter the 4-digit PIN shown in Sigma Command Prompt</p>
+      <input id="pinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4-digit PIN" required />
+      <div id="pinError" class="pin-error"></div>
+      <button type="submit" class="btn accent">CONNECT</button>
+    </form>
+  </div>
+
+  <main class="phone-wrap">
+    <header class="phone-top">
+      <span class="brand">SIGMA // <span id="linkState" class="link-badge">MOBILE</span></span>
+      <div class="top-actions">
+        <button id="contactsBtn" class="btn" title="Sync or import Google Contacts">SYNC</button>
+        <button id="modeBtn" class="btn">MOBILE</button>
+        <button id="ttsBtn" class="btn">TTS: ON</button>
+        <button id="lockBtn" class="btn">PIN</button>
+      </div>
+      <input id="contactsFileInput" type="file" accept=".csv,.vcf,text/csv,text/vcard" hidden />
+    </header>
+
+    <section class="orb-section">
+      <button id="orbBtn" class="orb-btn" title="Tap to speak or activate">
+        <span class="ring r1"></span>
+        <span class="ring r2"></span>
+        <canvas id="phoneOrbCanvas" width="180" height="180"></canvas>
+        <span id="orbStatus" class="orb-status">SIGMA</span>
+      </button>
+    </section>
+
+    <div id="actionBanner" class="action-banner hidden">
+      <a id="actionLink" class="action-cta" href="#">TAP TO OPEN</a>
+      <button id="dismissActionBtn" type="button" class="btn">X</button>
+    </div>
+
+    <section id="replyBox" class="reply-box">Sigma Mobile ready. Tap a quick action or speak/type a command.</section>
+
+    <section class="quick-grid">
+      <button class="q-btn" data-cmd="open instagram" data-pc-cmd="briefing">Instagram</button>
+      <button class="q-btn" data-cmd="open youtube" data-pc-cmd="system status">YouTube</button>
+      <button class="q-btn" data-cmd="open whatsapp" data-pc-cmd="top ram">WhatsApp</button>
+      <button class="q-btn" data-cmd="open maps" data-pc-cmd="weather">Maps</button>
+      <button class="q-btn" data-cmd="open spotify" data-pc-cmd="open chrome">Spotify</button>
+      <button class="q-btn" data-cmd="weather" data-pc-cmd="open youtube">Weather</button>
+      <button class="q-btn" data-cmd="briefing" data-pc-cmd="mute">Briefing</button>
+      <button class="q-btn danger" data-cmd="open dialer" data-pc-cmd="lock pc">Dialer</button>
+    </section>
+
+    <form id="cmdForm" class="cmd-bar">
+      <input id="cmdInput" type="text" autocomplete="off" placeholder="Ask Sigma Mobile..." />
+      <button type="button" id="micBtn" class="btn">MIC</button>
+      <button type="submit" class="btn accent">SEND</button>
+    </form>
+  </main>
+
+  <script type="module" src="/phone.js"></script>
+</body>
+</html>

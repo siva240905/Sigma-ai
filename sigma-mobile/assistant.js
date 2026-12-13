@@ -1,0 +1,496 @@
+import { findContact, getContacts, importContactsBulk } from './contacts.js';
+
+const SETTINGS_KEY = 'sigma_mobile_settings_v1';
+const NOTES_KEY = 'sigma_mobile_notes_v1';
+const TASKS_KEY = 'sigma_mobile_tasks_v1';
+
+const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
+
+const MOBILE_APP_MAP = {
+  instagram: { label: 'Instagram', url: 'https://www.instagram.com/', androidPackage: 'com.instagram.android' },
+  insta: { label: 'Instagram', url: 'https://www.instagram.com/', androidPackage: 'com.instagram.android' },
+  youtube: { label: 'YouTube', url: 'https://www.youtube.com/', androidPackage: 'com.google.android.youtube' },
+  yt: { label: 'YouTube', url: 'https://www.youtube.com/', androidPackage: 'com.google.android.youtube' },
+  whatsapp: { label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' },
+  wa: { label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' },
+  spotify: { label: 'Spotify', url: 'https://open.spotify.com/', androidPackage: 'com.spotify.music' },
+  gmail: { label: 'Gmail', url: 'https://mail.google.com/', androidPackage: 'com.google.android.gm' },
+  mail: { label: 'Mail', url: 'mailto:', directScheme: true },
+  maps: { label: 'Google Maps', url: 'https://maps.google.com/', androidPackage: 'com.google.android.apps.maps' },
+  'google maps': { label: 'Google Maps', url: 'https://maps.google.com/', androidPackage: 'com.google.android.apps.maps' },
+  facebook: { label: 'Facebook', url: 'https://www.facebook.com/', androidPackage: 'com.facebook.katana' },
+  fb: { label: 'Facebook', url: 'https://www.facebook.com/', androidPackage: 'com.facebook.katana' },
+  twitter: { label: 'X', url: 'https://x.com/', androidPackage: 'com.twitter.android' },
+  x: { label: 'X', url: 'https://x.com/', androidPackage: 'com.twitter.android' },
+  telegram: { label: 'Telegram', url: 'https://t.me/', androidPackage: 'org.telegram.messenger' },
+  snapchat: { label: 'Snapchat', url: 'https://www.snapchat.com/', androidPackage: 'com.snapchat.android' },
+  netflix: { label: 'Netflix', url: 'https://www.netflix.com/', androidPackage: 'com.netflix.mediaclient' },
+  amazon: { label: 'Amazon', url: 'https://www.amazon.in/', androidPackage: 'in.amazon.mShop.android.shopping' },
+  flipkart: { label: 'Flipkart', url: 'https://www.flipkart.com/', androidPackage: 'com.flipkart.android' },
+  linkedin: { label: 'LinkedIn', url: 'https://www.linkedin.com/', androidPackage: 'com.linkedin.android' },
+  reddit: { label: 'Reddit', url: 'https://www.reddit.com/', androidPackage: 'com.reddit.frontpage' },
+  github: { label: 'GitHub', url: 'https://github.com/', androidPackage: 'com.github.android' },
+  google: { label: 'Google', url: 'https://www.google.com/', androidPackage: 'com.google.android.googlequicksearchbox' },
+  chrome: { label: 'Chrome', url: 'https://www.google.com/', androidPackage: 'com.android.chrome' },
+  chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/', androidPackage: 'com.openai.chatgpt' },
+  calendar: { label: 'Calendar', url: 'https://calendar.google.com/', androidPackage: 'com.google.android.calendar' },
+  'play store': { label: 'Play Store', url: 'https://play.google.com/store', androidPackage: 'com.android.vending' },
+  playstore: { label: 'Play Store', url: 'https://play.google.com/store', androidPackage: 'com.android.vending' },
+  phone: { label: 'Dialer', url: 'tel:', directScheme: true },
+  dialer: { label: 'Dialer', url: 'tel:', directScheme: true },
+  messages: { label: 'Messages', url: 'sms:', directScheme: true },
+  sms: { label: 'Messages', url: 'sms:', directScheme: true }
+};
+
+let memory = [];
+
+export function getMobileSettings() {
+  const defaults = {
+    assistantName: 'Sigma',
+    userName: 'Sigma',
+    geminiApiKey: '',
+    geminiModel: 'gemini-3.1-flash-lite',
+    ttsEnabled: true,
+    voiceName: '',
+    city: ''
+  };
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveMobileSettings(patch) {
+  const next = { ...getMobileSettings(), ...patch };
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+  return next;
+}
+
+function readList(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function addNote(text) {
+  const notes = readList(NOTES_KEY);
+  const item = { id: `n-${Date.now()}`, text: text.trim(), createdAt: new Date().toISOString() };
+  notes.unshift(item);
+  localStorage.setItem(NOTES_KEY, JSON.stringify(notes.slice(0, 50)));
+  return item;
+}
+
+function addTask(title) {
+  const tasks = readList(TASKS_KEY);
+  const item = { id: `t-${Date.now()}`, title: title.trim(), done: false };
+  tasks.unshift(item);
+  localStorage.setItem(TASKS_KEY, JSON.stringify(tasks.slice(0, 50)));
+  return item;
+}
+
+function resolveMobileTarget(rawTarget) {
+  const cleaned = String(rawTarget || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/\s+(?:on|in)\s+(?:my\s+|the\s+)?(?:phone|mobile|android|iphone)\b/gi, '')
+    .replace(/^(?:the|my)\s+/i, '')
+    .replace(/\s+(?:app|application)$/i, '')
+    .trim();
+  const lower = cleaned.toLowerCase();
+  if (!lower) return null;
+  if (MOBILE_APP_MAP[lower]) return { type: 'open_url', ...MOBILE_APP_MAP[lower] };
+  if (/^https?:\/\//i.test(cleaned)) return { type: 'open_url', label: cleaned, url: cleaned };
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(cleaned)) {
+    return { type: 'open_url', label: cleaned, url: `https://${cleaned}` };
+  }
+  return {
+    type: 'open_url',
+    label: cleaned,
+    url: `https://www.google.com/search?q=${encodeURIComponent(cleaned)}`
+  };
+}
+
+function splitRecipientAndMessage(rest) {
+  const clean = String(rest || '').trim();
+  const explicit = clean.match(/^(.+?)\s+(?:saying|that|:)\s*(.+)$/i);
+  if (explicit) return { toQuery: explicit[1].trim(), message: explicit[2].trim() };
+
+  const lower = clean.toLowerCase();
+  const contacts = [...getContacts()].sort((a, b) => b.name.length - a.name.length);
+  for (const c of contacts) {
+    const cname = c.name.toLowerCase();
+    if (lower === cname) return { toQuery: c.name, message: '' };
+    if (lower.startsWith(`${cname} `)) return { toQuery: c.name, message: clean.slice(c.name.length).trim() };
+    const first = cname.split(/\s+/)[0];
+    if (first && lower.startsWith(`${first} `)) return { toQuery: first, message: clean.slice(first.length).trim() };
+  }
+  const parts = clean.split(/\s+/);
+  return { toQuery: parts[0] || clean, message: parts.slice(1).join(' ') };
+}
+
+function resolvePhoneContact(rawQuery) {
+  const clean = String(rawQuery || '')
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague|buddy)\s+(?=\S)/i, '')
+    .trim();
+  const contact = findContact(clean);
+  const rawDigits = (contact?.phone || clean).replace(/[^\d+]/g, '');
+  return {
+    query: clean,
+    name: contact?.name || clean,
+    phone: rawDigits.replace(/[^\d]/g, '').length >= 7 ? rawDigits : ''
+  };
+}
+
+function parseTimerCommand(input) {
+  const m = input.match(/\b(?:timer|remind me in|alarm in)\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)\b(?:\s+(?:(?:for|to)\s+)?(.+))?$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult = unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1;
+  return { seconds: Math.round(num * mult), label: (m[3] || 'Mobile Timer').trim() };
+}
+
+async function fetchWeather(cityQuery, settings) {
+  let lat = null;
+  let lon = null;
+  let place = cityQuery || settings.city || '';
+
+  if (place) {
+    const geo = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(place)}&count=1`).then((r) => r.json());
+    const hit = geo?.results?.[0];
+    if (!hit) throw new Error(`Could not find location "${place}"`);
+    lat = hit.latitude;
+    lon = hit.longitude;
+    place = `${hit.name}${hit.country ? `, ${hit.country}` : ''}`;
+  } else if (navigator.geolocation) {
+    const pos = await new Promise((resolve, reject) =>
+      navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 6000, maximumAge: 300000 })
+    ).catch(() => null);
+    if (pos) {
+      lat = pos.coords.latitude;
+      lon = pos.coords.longitude;
+      place = 'your current location';
+    }
+  }
+
+  if (lat === null || lon === null) {
+    throw new Error('Specify a city (e.g. "weather in Chennai") or allow Location permission.');
+  }
+
+  const w = await fetch(
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,wind_speed_10m`
+  ).then((r) => r.json());
+  const cur = w?.current;
+  if (!cur) throw new Error('Weather data unavailable');
+  return `Weather in ${place}: ${cur.temperature_2m}°C, humidity ${cur.relative_humidity_2m}%, wind ${cur.wind_speed_10m} km/h.`;
+}
+
+async function postGeminiDirect(settings, body) {
+  const preferred = (settings.geminiModel || 'gemini-3.1-flash-lite').trim();
+  const candidates = [...new Set([preferred, ...FALLBACK_MODELS])];
+  let lastMsg = '';
+  let lastStatus = 0;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.geminiApiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (res.ok) return res.json();
+    lastStatus = res.status;
+    const raw = await res.text().catch(() => '');
+    try {
+      lastMsg = JSON.parse(raw)?.error?.message || raw;
+    } catch {
+      lastMsg = raw;
+    }
+    if (![404, 429, 500, 502, 503, 504].includes(res.status)) break;
+  }
+  throw new Error(`Gemini error (${lastStatus}): ${String(lastMsg).slice(0, 120)}`);
+}
+
+export async function transcribeAudioDirect(base64Audio, mimeType) {
+  const settings = getMobileSettings();
+  if (!settings.geminiApiKey) {
+    throw new Error('Add your Gemini API key in SETUP for voice recording transcription.');
+  }
+  const data = await postGeminiDirect(settings, {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: 'Transcribe the user voice command accurately as plain text only, with no quotes or extra commentary.' },
+          { inlineData: { mimeType: mimeType || 'audio/webm', data: base64Audio } }
+        ]
+      }
+    ]
+  });
+  return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+}
+
+export async function processMobileCommand(rawInput) {
+  let input = String(rawInput || '').trim();
+  const settings = getMobileSettings();
+  if (!input) return { reply: `Ready when you are, ${settings.userName}.` };
+
+  input = input.replace(/^(?:hey\s+|ok\s+|hi\s+)?sigma[,:\s]+(?=\S)/i, '').trim();
+  const lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+
+  const voiceMatch = input.match(/^(?:set|change|switch|reset)\s+(?:sigma(?:'s)?\s+)?voice(?:\s+(?:to|back to)\s+(.+))?$|^use\s+(.+?)\s+voice$/i);
+  if (voiceMatch) {
+    const rawVoice = (voiceMatch[1] || voiceMatch[2] || '').trim();
+    const nextVoice = !rawVoice || /^(normal|default|system|standard|reset|none)$/i.test(rawVoice) ? '' : rawVoice;
+    saveMobileSettings({ voiceName: nextVoice });
+    return {
+      reply: nextVoice ? `Voice updated to ${nextVoice}, ${settings.userName}.` : `Voice reset to normal default voice, ${settings.userName}.`,
+      voiceName: nextVoice
+    };
+  }
+
+  if (/\b(what('?s| is) the time|what time is it|current time|time now)\b/.test(lower)) {
+    return { reply: `It is currently ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, ${settings.userName}.` };
+  }
+
+  if (/\b(what('?s| is) (the |today'?s )?date|today'?s date)\b/.test(lower)) {
+    return {
+      reply: `Today is ${new Date().toLocaleDateString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}, ${settings.userName}.`
+    };
+  }
+
+  if (/\b(briefing|summary|daily summary|status)\b/.test(lower)) {
+    const tasks = readList(TASKS_KEY).filter((t) => !t.done);
+    const notes = readList(NOTES_KEY);
+    return {
+      reply: `Sigma Mobile online, ${settings.userName}. Contacts saved: ${getContacts().length}, pending tasks: ${tasks.length}, notes: ${notes.length}.`
+    };
+  }
+
+  const noteMatch = input.match(/^(?:take a |add |save )?(?:note|remember)(?:\s+that)?[:\s]+(.+)$/i);
+  if (noteMatch) {
+    const note = addNote(noteMatch[1]);
+    return { reply: `Noted, ${settings.userName}: "${note.text}".` };
+  }
+
+  const taskMatch = input.match(/^(?:add |create )?(?:task|todo|to-do|reminder)[:\s]+(.+)$/i);
+  if (taskMatch) {
+    const task = addTask(taskMatch[1]);
+    return { reply: `Added task "${task.title}", ${settings.userName}.` };
+  }
+
+  const timer = parseTimerCommand(input);
+  if (timer) {
+    return {
+      reply: `Timer set for ${timer.seconds >= 60 ? `${Math.round((timer.seconds / 60) * 10) / 10} minute(s)` : `${timer.seconds} second(s)`} (${timer.label}).`,
+      timer
+    };
+  }
+
+  const weatherMatch = lower.match(/^(?:what('?s| is) the )?weather(?:\s+(?:in|for)\s+(.+))?$/);
+  if (weatherMatch) {
+    try {
+      return { reply: await fetchWeather(weatherMatch[2] || '', settings) };
+    } catch (err) {
+      return { reply: `Weather lookup failed: ${err.message}` };
+    }
+  }
+
+  const addContactMatch =
+    input.match(/^(?:add|save)\s+(?:a\s+)?contact\s+(.+)$/i) ||
+    input.match(/^(?:add|save)\s+(?!note\b|task\b|reminder\b)(.+?(?:\S+@\S+\.\S+|\+?\d[\d\s-]{6,}\d).*)$/i);
+  if (addContactMatch) {
+    let body = addContactMatch[1].trim();
+    const em = body.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i);
+    const email = em ? em[0] : '';
+    if (email) body = body.replace(email, ' ');
+    const pm = body.match(/(?:\+?\d[\d\s-]{6,}\d)/);
+    const phone = pm ? pm[0].replace(/\s+/g, '') : '';
+    if (pm) body = body.replace(pm[0], ' ');
+    const name = body.replace(/^contact\s+/i, '').replace(/\s+/g, ' ').trim();
+    if (name && (email || phone)) {
+      importContactsBulk([{ name, email, phone }]);
+      return { reply: `Saved contact ${name}${phone ? ` [${phone}]` : ''}${email ? ` (${email})` : ''}, ${settings.userName}.` };
+    }
+  }
+
+  if (/\b(list|show)\s+(my\s+)?contacts\b/.test(lower)) {
+    const list = getContacts();
+    if (!list.length) return { reply: 'No contacts saved yet. Tap SYNC to import from your phone or Google CSV/VCF.' };
+    const sample = list.slice(0, 12).map((c) => c.name).join(', ');
+    return { reply: `You have ${list.length} contacts saved (e.g. ${sample}${list.length > 12 ? ', ...' : ''}).` };
+  }
+
+  const callMatch = input.match(/^(?:please\s+|can you\s+)?(?:call|dial|phone call)\s+(?:to\s+)?(.+)$/i);
+  if (callMatch) {
+    const r = resolvePhoneContact(callMatch[1]);
+    if (!r.phone) return { reply: `No phone number found for "${r.query}". Tap SYNC to import contacts or say "add contact ${r.query} +91XXXXXXXXXX".` };
+    return {
+      reply: `Dialing ${r.name} (${r.phone}), ${settings.userName}.`,
+      phoneAction: { type: 'call', name: r.name, phone: r.phone }
+    };
+  }
+
+  const smsMatch = input.match(/^(?:please\s+|can you\s+)?(?:send\s+(?:an?\s+)?sms|sms|text)\s+(?:to\s+)?(.+)$/i);
+  if (smsMatch) {
+    const rest = smsMatch[1].trim().replace(/[.!?]+$/, '').replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague)\s+(?=\S)/i, '');
+    const { toQuery, message } = splitRecipientAndMessage(rest);
+    const r = resolvePhoneContact(toQuery);
+    if (!r.phone) return { reply: `No phone number found for "${r.query}".` };
+    return {
+      reply: `Opening SMS to ${r.name}, ${settings.userName}.`,
+      phoneAction: { type: 'sms', name: r.name, phone: r.phone, message }
+    };
+  }
+
+  const waMatch = input.match(/^(?:please\s+|can you\s+)?(?:send\s+(?:a\s+)?)?whatsapp(?:\s+message)?\s+(?:to\s+)?(.+)$/i);
+  if (waMatch) {
+    const rest = waMatch[1].trim().replace(/[.!?]+$/, '').replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague)\s+(?=\S)/i, '');
+    const { toQuery, message } = splitRecipientAndMessage(rest);
+    const r = resolvePhoneContact(toQuery);
+    const digits = r.phone.replace(/[^\d]/g, '');
+    const url = digits.length >= 7 ? `https://wa.me/${digits}${message ? `?text=${encodeURIComponent(message)}` : ''}` : 'https://wa.me/';
+    return {
+      reply: `Opening WhatsApp${digits.length >= 7 ? ` for ${r.name}` : ''}, ${settings.userName}.`,
+      phoneAction: { type: 'open_url', label: `WhatsApp${digits.length >= 7 ? ` ${r.name}` : ''}`, url, androidPackage: 'com.whatsapp' }
+    };
+  }
+
+  const emailMatch = input.match(/^(?:please\s+|can you\s+)?(?:send\s+(?:(?:a|an|the)\s+)?(?:e-?mail|mail)|e-?mail|mail)\s+(?:to\s+)?(.+)$/i);
+  if (emailMatch) {
+    let rest = emailMatch[1].trim().replace(/[.!?]+$/, '');
+    let toQuery = rest;
+    let topic = '';
+    const sp = rest.match(/^(.+?)\s+(?:for|about|regarding|saying|that|with|on)\s+(.+)$/i);
+    if (sp) { toQuery = sp[1].trim(); topic = sp[2].trim(); }
+    const em = toQuery.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+    const contact = em ? null : findContact(toQuery);
+    const toEmail = em ? em[0] : contact?.email || '';
+    const subject = topic ? topic.charAt(0).toUpperCase() + topic.slice(1) : 'Quick Note';
+    const body = `Hi ${contact?.name || toQuery || ''},\n\n${topic || ''}\n\nThanks,\n${settings.userName}`;
+    const url = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(toEmail)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    return {
+      reply: `Opening Gmail compose${toEmail ? ` for ${toEmail}` : ''}.`,
+      phoneAction: { type: 'open_url', label: 'Gmail', url, androidPackage: 'com.google.android.gm' }
+    };
+  }
+
+  const mapsMatch = input.match(/^(?:directions to|navigate to|maps?)\s+(.+)$/i);
+  if (mapsMatch) {
+    const q = mapsMatch[1].trim();
+    return {
+      reply: `Opening Google Maps for "${q}".`,
+      phoneAction: {
+        type: 'open_url',
+        label: `Maps: ${q}`,
+        url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`,
+        androidPackage: 'com.google.android.apps.maps'
+      }
+    };
+  }
+
+  const searchMatch = input.match(/^(?:please\s+)?(?:search|google|look up)\s+(?:for\s+)?(.+)$/i);
+  if (searchMatch) {
+    const q = searchMatch[1].trim();
+    return {
+      reply: `Searching Google for "${q}".`,
+      phoneAction: { type: 'open_url', label: `Google: ${q}`, url: `https://www.google.com/search?q=${encodeURIComponent(q)}` }
+    };
+  }
+
+  const ytMatch = input.match(/^(?:please\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
+  if (ytMatch) {
+    const q = ytMatch[1].trim().replace(/\s+on\s+youtube$/i, '').trim();
+    return {
+      reply: `Searching YouTube for "${q}".`,
+      phoneAction: {
+        type: 'open_url',
+        label: `YouTube: ${q}`,
+        url: `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+        androidPackage: 'com.google.android.youtube'
+      }
+    };
+  }
+
+  const openMatch = input.match(/^(?:please\s+|can you\s+)?(?:open|launch|start)\s+(.+)$/i);
+  if (openMatch) {
+    const target = resolveMobileTarget(openMatch[1]);
+    if (target) {
+      return { reply: `Opening ${target.label}, ${settings.userName}.`, phoneAction: target };
+    }
+  }
+
+  if (settings.geminiApiKey) {
+    try {
+      const contactsHint = getContacts().slice(0, 15).map((c) => `${c.name}${c.phone ? `[${c.phone}]` : ''}`).join('; ');
+      const sys = [
+        `You are ${settings.assistantName} Mobile, a concise, helpful J.A.R.V.I.S.-style AI assistant running directly on the user's phone.`,
+        `User name: "${settings.userName}". Saved contacts sample: ${contactsHint || 'none'}.`,
+        `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer", "value": string}}.`,
+        `Keep voice replies crisp (1-3 sentences).`
+      ].join('\n');
+      const data = await postGeminiDirect(settings, {
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [...memory, { role: 'user', parts: [{ text: input }] }],
+        generationConfig: { temperature: 0.6, responseMimeType: 'application/json' }
+      });
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const parsed = JSON.parse(rawText);
+      memory = [...memory, { role: 'user', parts: [{ text: input }] }, { role: 'model', parts: [{ text: parsed.reply || '' }] }].slice(-12);
+
+      let phoneAction = null;
+      let timerOut = null;
+      const a = parsed.action;
+      if (a?.type === 'open_app') phoneAction = resolveMobileTarget(a.value);
+      else if (a?.type === 'open_url' && a.value) phoneAction = { type: 'open_url', label: a.value, url: a.value };
+      else if (a?.type === 'web_search' && a.value) phoneAction = { type: 'open_url', label: a.value, url: `https://www.google.com/search?q=${encodeURIComponent(a.value)}` };
+      else if (a?.type === 'maps_search' && a.value) phoneAction = { type: 'open_url', label: a.value, url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(a.value)}`, androidPackage: 'com.google.android.apps.maps' };
+      else if (a?.type === 'call_phone' && a.value) {
+        const r = resolvePhoneContact(a.value);
+        if (r.phone) phoneAction = { type: 'call', name: r.name, phone: r.phone };
+      } else if (a?.type === 'send_sms' && a.value) {
+        const [who, ...msg] = String(a.value).split('|');
+        const r = resolvePhoneContact(who);
+        if (r.phone) phoneAction = { type: 'sms', name: r.name, phone: r.phone, message: msg.join('|') };
+      } else if (a?.type === 'send_whatsapp' && a.value) {
+        const [who, ...msg] = String(a.value).split('|');
+        const r = resolvePhoneContact(who);
+        const digits = r.phone.replace(/[^\d]/g, '');
+        if (digits.length >= 7) phoneAction = { type: 'open_url', label: `WhatsApp ${r.name}`, url: `https://wa.me/${digits}?text=${encodeURIComponent(msg.join('|'))}`, androidPackage: 'com.whatsapp' };
+      } else if (a?.type === 'add_note' && a.value) addNote(a.value);
+      else if (a?.type === 'add_task' && a.value) addTask(a.value);
+      else if (a?.type === 'set_timer' && a.value) {
+        const [sec, ...lbl] = String(a.value).split('|');
+        if (Number(sec) > 0) timerOut = { seconds: Number(sec), label: lbl.join('|') || 'Timer' };
+      }
+
+      return { reply: parsed.reply || 'Done.', phoneAction, timer: timerOut };
+    } catch (err) {
+      return { reply: `AI error (${err.message}). Local phone commands remain ready.` };
+    }
+  }
+
+  const wikiMatch = input.match(/^(?:wiki|wikipedia|who is|what is|tell me about)\s+(.+)$/i);
+  if (wikiMatch) {
+    try {
+      const q = encodeURIComponent(wikiMatch[1].replace(/[?]+$/, '').trim());
+      const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${q}`).then((r) => (r.ok ? r.json() : null));
+      if (res?.extract) return { reply: res.extract.split('. ').slice(0, 2).join('. ') + '.' };
+    } catch {}
+  }
+
+  if (/^(hi|hello|hey|sigma)\b/.test(lower)) {
+    return { reply: `At your service, ${settings.userName}. Sigma Mobile is running directly on your phone. Add your Gemini key in SETUP for full AI chat, or tap SYNC to import contacts.` };
+  }
+
+  return { reply: `I heard "${input}". Try "open instagram", "call amma", "weather", "search ...", or add your Gemini API key in SETUP for full AI replies.` };
+}
