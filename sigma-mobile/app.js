@@ -361,67 +361,165 @@ async function sendToPc(cmd, s) {
   }
 }
 
+let lastBrainError = '';
+let directGistMode = false;
+
+function extractGistId(raw) {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  const match = clean.match(/([a-f0-9]{20,64})$/i);
+  return match ? match[1] : clean.split('/').pop();
+}
+
+async function safeFetch(url, options = {}, timeoutMs = 8000) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, ctrl ? { ...options, signal: ctrl.signal } : options);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function brainHeaders(s = getMobileSettings()) {
   const h = { 'Content-Type': 'application/json' };
+  const cleanGist = extractGistId(s.gistId);
   if (s.pcPin) h['x-sigma-pin'] = s.pcPin;
-  if (s.gistToken) h['x-sigma-gist-token'] = s.gistToken;
-  if (s.gistId) h['x-sigma-gist-id'] = s.gistId;
-  if (s.geminiApiKey) h['x-gemini-key'] = s.geminiApiKey;
+  if (s.gistToken) h['x-sigma-gist-token'] = s.gistToken.trim();
+  if (cleanGist) h['x-sigma-gist-id'] = cleanGist;
+  if (s.geminiApiKey) h['x-gemini-key'] = s.geminiApiKey.trim();
   return h;
 }
 
+async function readGistDirectly(token, rawGistId) {
+  const gistId = extractGistId(rawGistId);
+  const res = await safeFetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+    headers: {
+      Authorization: `Bearer ${token.trim()}`,
+      Accept: 'application/vnd.github+json'
+    }
+  }, 8000);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.message || `GitHub HTTP ${res.status}`);
+  const file = data?.files?.['sigma-brain.json'] || Object.values(data?.files || {})[0];
+  let content = file?.content || '';
+  if (file?.truncated && file?.raw_url) {
+    content = await safeFetch(file.raw_url, { headers: { Authorization: `Bearer ${token.trim()}` } }, 8000).then((r) => r.text());
+  }
+  return JSON.parse(content || '{}');
+}
+
+async function patchGistDirectly(token, rawGistId, stateObj) {
+  const gistId = extractGistId(rawGistId);
+  const res = await safeFetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token.trim()}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      files: {
+        'sigma-brain.json': {
+          content: JSON.stringify({ ...stateObj, updatedAt: new Date().toISOString() }, null, 2)
+        }
+      }
+    })
+  }, 8000);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.message || `GitHub PATCH ${res.status}`);
+  }
+}
+
+function applySyncedBrainData(data, s) {
+  if (data.profile?.summaryText) {
+    saveMobileSettings({
+      userName: data.profile.name || s.userName,
+      profileText: data.profile.summaryText
+    });
+  }
+  if (Array.isArray(data.contacts) && data.contacts.length) {
+    saveContacts(data.contacts);
+  }
+}
+
 async function initCloudBrain({ pullFull = true } = {}) {
+  lastBrainError = '';
+  directGistMode = false;
   if (!navigator.onLine) {
+    lastBrainError = 'Device is offline.';
     cloudBrainReady = false;
     updateHeaderUi();
     return false;
   }
   const s = getMobileSettings();
+  const cleanGistId = extractGistId(s.gistId);
+
   try {
-    const res = await fetch(`./api/brain${pullFull ? '?full=1' : ''}`, {
-      headers: brainHeaders(s),
-      signal: AbortSignal.timeout(6000)
-    });
-    if (res.status === 401) {
-      cloudBrainReady = false;
-      updateHeaderUi();
-      return false;
-    }
-    const data = await res.json();
-    cloudBrainReady = Boolean(data?.configured);
-    if (cloudBrainReady) {
-      if (data.profile?.summaryText) {
-        saveMobileSettings({
-          userName: data.profile.name || s.userName,
-          profileText: data.profile.summaryText
-        });
-      }
-      if (Array.isArray(data.contacts) && data.contacts.length) {
-        saveContacts(data.contacts);
-      }
+    const res = await safeFetch(`./api/brain${pullFull ? '?full=1' : ''}`, {
+      headers: brainHeaders(s)
+    }, 7000);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.configured) {
+      cloudBrainReady = true;
+      applySyncedBrainData(data, s);
       startBrainPhonePoll();
+      updateHeaderUi();
+      return true;
     }
-    updateHeaderUi();
-    return cloudBrainReady;
-  } catch {
-    cloudBrainReady = false;
-    updateHeaderUi();
-    return false;
+    if (res.status === 401) {
+      lastBrainError = 'Enter your 4-digit Phone/Brain PIN (3757) in SETUP.';
+    } else if (data?.error) {
+      lastBrainError = data.error;
+    }
+  } catch (err) {
+    lastBrainError = err.message;
   }
+
+  // Fallback: if user entered Token & Gist ID in SETUP, connect directly to GitHub Gist
+  if (s.gistToken && cleanGistId) {
+    try {
+      const state = await readGistDirectly(s.gistToken, cleanGistId);
+      directGistMode = true;
+      cloudBrainReady = true;
+      lastBrainError = '';
+      applySyncedBrainData(state, s);
+      startBrainPhonePoll();
+      updateHeaderUi();
+      return true;
+    } catch (err) {
+      lastBrainError = `GitHub Gist error: ${err.message}`;
+    }
+  }
+
+  cloudBrainReady = false;
+  updateHeaderUi();
+  return false;
 }
 
 async function pollCloudPhoneActions() {
   if (!cloudBrainReady || !navigator.onLine || document.hidden) return;
   try {
-    const res = await fetch('./api/brain', {
-      method: 'POST',
-      headers: brainHeaders(),
-      signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ action: 'poll_phone' })
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    for (const payload of data?.pendingPhoneActions || []) {
+    let pending = [];
+    if (directGistMode) {
+      const s = getMobileSettings();
+      const state = await readGistDirectly(s.gistToken, s.gistId);
+      if (Array.isArray(state.pendingPhoneActions) && state.pendingPhoneActions.length) {
+        pending = state.pendingPhoneActions.splice(0, state.pendingPhoneActions.length);
+        await patchGistDirectly(s.gistToken, s.gistId, state);
+      }
+    } else {
+      const res = await safeFetch('./api/brain', {
+        method: 'POST',
+        headers: brainHeaders(),
+        body: JSON.stringify({ action: 'poll_phone' })
+      }, 6000);
+      if (!res.ok) return;
+      const data = await res.json();
+      pending = data?.pendingPhoneActions || [];
+    }
+    for (const payload of pending) {
       if (payload?.type === 'ring') {
         playAlarmTone();
         replyBox.textContent = 'PC Sigma is ringing your phone!';
@@ -442,14 +540,26 @@ function startBrainPhonePoll() {
 }
 
 async function sendToCloudBrain(cmd, s) {
-  const res = await fetch('./api/brain', {
+  if (directGistMode) {
+    const explicitPc = /\b(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop)\b|\b(lock pc|top ram|system status|shutdown sigma)\b/i.test(cmd);
+    if (s.mode === 'pc' || explicitPc) {
+      const state = await readGistDirectly(s.gistToken, s.gistId);
+      const list = Array.isArray(state.pendingPcActions) ? state.pendingPcActions : [];
+      list.push({ id: `pc-${Date.now()}`, input: cmd, createdAt: new Date().toISOString() });
+      state.pendingPcActions = list.slice(-20);
+      await patchGistDirectly(s.gistToken, s.gistId, state);
+      return { reply: `Sent to Shared Gist PC queue: "${cmd}". Your PC Sigma will run it shortly.` };
+    }
+    return processMobileCommand(cmd);
+  }
+
+  const res = await safeFetch('./api/brain', {
     method: 'POST',
     headers: brainHeaders(s),
-    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({ action: 'command', input: cmd, source: 'phone', mode: s.mode || 'phone' })
-  });
+  }, 15000);
   if (res.status === 401) {
-    return { reply: 'Shared Brain rejected PIN. Set your PIN in SETUP.' };
+    return { reply: 'Shared Brain rejected PIN. Set your PIN (3757) in SETUP.' };
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -721,18 +831,25 @@ setupBtn.addEventListener('click', () => {
 closeSetupBtn.addEventListener('click', () => setupModal.classList.add('hidden'));
 
 syncBrainBtn.addEventListener('click', async () => {
+  const cleanGist = extractGistId(gistIdInput.value);
+  gistIdInput.value = cleanGist;
   saveMobileSettings({
     pcPin: pcPinInput.value.trim(),
-    gistId: gistIdInput.value.trim(),
+    gistId: cleanGist,
     gistToken: gistTokenInput.value.trim(),
     geminiApiKey: geminiKeyInput.value.trim()
   });
   replyBox.textContent = 'Connecting to Shared Cloud Brain...';
   const ok = await initCloudBrain({ pullFull: true });
-  setupModal.classList.add('hidden');
-  replyBox.textContent = ok
-    ? `Shared Cloud Brain connected! Synced ${getContacts().length} contacts and profile.`
-    : 'Shared Brain not configured yet. Set SIGMA_GIST_TOKEN & SIGMA_GIST_ID on Vercel (or enter Gist ID & GitHub Token in SETUP).';
+  if (ok) {
+    setupModal.classList.add('hidden');
+    replyBox.textContent = `Shared Cloud Brain connected! Synced ${getContacts().length} contacts and profile.`;
+  } else {
+    setupModal.classList.add('hidden');
+    replyBox.textContent = lastBrainError
+      ? `Cloud Brain failed: ${lastBrainError}`
+      : 'Shared Brain not configured yet. Enter Phone/Brain PIN, Gist ID, and GitHub Token in SETUP.';
+  }
 });
 
 testPcBtn.addEventListener('click', async () => {
@@ -776,7 +893,7 @@ setupForm.addEventListener('submit', (e) => {
     profileText: profileInput.value.trim(),
     pcUrl: nextPcUrl,
     pcPin: pcPinInput.value.trim(),
-    gistId: gistIdInput.value.trim(),
+    gistId: extractGistId(gistIdInput.value),
     gistToken: gistTokenInput.value.trim()
   });
   updateHeaderUi();

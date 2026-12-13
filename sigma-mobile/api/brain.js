@@ -27,7 +27,7 @@ export default async function handler(req, res) {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const creds = resolveBrainCreds(req, body);
 
-  if (!isBrainAuthorized(creds)) {
+  if (!isBrainAuthorized(creds, req)) {
     res.status(401).json({ error: 'Invalid Sigma PIN' });
     return;
   }

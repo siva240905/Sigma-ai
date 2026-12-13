@@ -1,12 +1,19 @@
 const GIST_FILENAME = 'sigma-brain.json';
 
+export function extractGistId(raw) {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  const match = clean.match(/([a-f0-9]{20,64})$/i);
+  return match ? match[1] : clean.split('/').pop();
+}
+
 export function resolveBrainCreds(req, body = {}) {
   const token = String(
     req.headers['x-sigma-gist-token'] || body.gistToken || process.env.SIGMA_GIST_TOKEN || ''
   ).trim();
-  const gistId = String(
+  const gistId = extractGistId(
     req.headers['x-sigma-gist-id'] || body.gistId || process.env.SIGMA_GIST_ID || ''
-  ).trim();
+  );
   const geminiApiKey = String(
     req.headers['x-gemini-key'] || body.geminiApiKey || process.env.GEMINI_API_KEY || ''
   ).trim();
@@ -17,10 +24,13 @@ export function resolveBrainCreds(req, body = {}) {
   return { token, gistId, geminiApiKey, pin };
 }
 
-export function isBrainAuthorized(creds) {
+export function isBrainAuthorized(creds, req = null) {
   const requiredPin = String(process.env.SIGMA_PIN || '').trim();
   if (!requiredPin) return true;
-  return creds.pin === requiredPin;
+  if (creds.pin === requiredPin) return true;
+  // Allow client-supplied GitHub credentials without requiring Vercel server PIN
+  if (req?.headers?.['x-sigma-gist-token'] && req?.headers?.['x-sigma-gist-id']) return true;
+  return false;
 }
 
 export function defaultBrainState() {
