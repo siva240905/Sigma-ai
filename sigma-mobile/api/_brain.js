@@ -322,6 +322,30 @@ export async function processCommonBrain(rawInput, state, { source = 'phone', mo
     };
   }
 
+  if (/^(?:leetcode\s+daily|daily\s+challenge|leetcode\s+challenge|today'?s?\s+leetcode)$/i.test(lower)) {
+    try {
+      const lcRes = await fetch('https://leetcode.com/graphql', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Referer: 'https://leetcode.com' },
+        body: JSON.stringify({
+          query: 'query { activeDailyCodingChallengeQuestion { date link question { questionFrontendId title difficulty acRate topicTags { name } } } }'
+        })
+      });
+      const lc = await lcRes.json();
+      const d = lc?.data?.activeDailyCodingChallengeQuestion;
+      if (d?.question) {
+        const q = d.question;
+        const url = `https://leetcode.com${d.link}`;
+        const tags = (q.topicTags || []).map((t) => t.name).join(', ');
+        return {
+          reply: `LeetCode Daily (${d.date}): #${q.questionFrontendId} "${q.title}" [${q.difficulty} • ${Math.round(q.acRate)}% • ${tags}]`,
+          phoneAction: { type: 'open_url', label: `LeetCode #${q.questionFrontendId}`, url },
+          stateDirty: false
+        };
+      }
+    } catch {}
+  }
+
   if (/\b(what('?s| is) the time|what time is it|current time|time now)\b/.test(lower)) {
     return { reply: `It is currently ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, ${userName}.`, stateDirty: false };
   }

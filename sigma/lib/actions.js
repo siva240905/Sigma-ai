@@ -310,7 +310,7 @@ async function generateBriefingReply(settings) {
   };
 }
 
-async function resolveAndOpenApp(rawName) {
+export async function resolveAndOpenApp(rawName) {
   const cleaned = rawName
     .trim()
     .replace(/[.!?]+$/, '')
@@ -347,7 +347,7 @@ async function resolveAndOpenApp(rawName) {
   return null;
 }
 
-async function closeAppByName(rawName) {
+export async function closeAppByName(rawName) {
   const cleaned = rawName
     .trim()
     .replace(/[.!?]+$/, '')
@@ -568,8 +568,18 @@ function parseTimerCommand(input) {
   return { seconds, label };
 }
 
-async function sendMediaKey(charCode) {
+export async function sendMediaKey(charCode) {
   await runShellCommand(`(New-Object -ComObject WScript.Shell).SendKeys([char]${charCode})`);
+}
+
+async function askGeminiText(prompt, settings = getSettings()) {
+  if (!settings?.geminiApiKey) return '';
+  const res = await postGeminiWithFallback(settings, {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { temperature: 0.4 }
+  });
+  const data = await res.json();
+  return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
 }
 
 const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
@@ -839,7 +849,12 @@ async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', ex
   let body = explicitBody;
 
   if (!subject || !body) {
-    const pluginHit = await runPluginMatch(input, { ...context, settings, isMobile });
+    const pluginHit = await runPluginMatch(input, {
+    ...context,
+    settings,
+    isMobile,
+    askGemini: (prompt) => askGeminiText(prompt, settings)
+  });
   if (pluginHit) {
     appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
     return pluginHit;
@@ -1717,7 +1732,12 @@ export async function processAssistantInput(rawInput, context = {}) {
     }
   }
 
-  const pluginHit = await runPluginMatch(input, { ...context, settings, isMobile });
+  const pluginHit = await runPluginMatch(input, {
+    ...context,
+    settings,
+    isMobile,
+    askGemini: (prompt) => askGeminiText(prompt, settings)
+  });
   if (pluginHit) {
     appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
     return pluginHit;
