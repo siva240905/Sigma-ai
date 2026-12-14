@@ -7,6 +7,7 @@ import { openHudInDesktopBrowser, processAssistantInput } from './lib/actions.js
 import { getPhoneClientCount, startServer, triggerSigmaShutdown } from './server.js';
 import { importContactsFromFile, syncGoogleContacts } from './lib/google-contacts.js';
 import { pushPcDataToCloudBrain, setupCloudBrain, syncCloudBrainOnce } from './lib/cloud-brain.js';
+import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 
 const settings = getSettings();
 const port = Number(process.env.SIGMA_PORT || settings.port || 4242);
@@ -50,7 +51,7 @@ function printBanner() {
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
   console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : type any command, or: orb | phone | brain setup | brain sync | setup | exit${C.reset}\n`);
+  console.log(`  Commands : type any command, or: orb | phone | plugins | brain setup | setup | exit${C.reset}\n`);
 }
 
 function redrawPrompt() {
@@ -247,6 +248,32 @@ async function handleLine(rawLine) {
   if (lower === 'brain status') {
     const cur = getSettings();
     console.log(`${C.cyan}[BRAIN] Gist ID: ${cur.gistId || 'not set'} | Token: ${cur.gistToken ? 'saved' : 'not set'} | Vercel URL: ${cur.cloudBrainUrl || 'not set'}${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'plugins') {
+    const items = await listPlugins();
+    console.log(`${C.cyan}--- Sigma Plugins (${items.length}) ---${C.reset}`);
+    for (const p of items) {
+      console.log(`  ${p.enabled ? C.green + '[ON ]' : C.yellow + '[OFF]'} ${p.name.padEnd(16)} ${C.dim}${p.description} (${p.commands.slice(0, 2).join(', ')})${C.reset}`);
+    }
+    redrawPrompt();
+    return;
+  }
+
+  if (lower.startsWith('plugin on ') || lower.startsWith('plugin off ')) {
+    const enabled = lower.startsWith('plugin on ');
+    const query = line.slice(enabled ? 10 : 11).trim();
+    const updated = await setPluginEnabled(query, enabled);
+    console.log(updated ? `${C.green}[SIGMA] Plugin "${updated.name}" ${updated.enabled ? 'enabled' : 'disabled'}.${C.reset}` : `${C.yellow}[SIGMA] Plugin "${query}" not found.${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'plugins reload') {
+    const items = await loadPlugins(true);
+    console.log(`${C.green}[SIGMA] Reloaded ${items.length} plugins.${C.reset}`);
     redrawPrompt();
     return;
   }

@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   geminiModel: 'gemini-3.1-flash-lite',
   ttsEnabled: true,
   voiceName: '',
+  disabledPlugins: [],
   wakeWordEnabled: false,
   clapWakeEnabled: false,
   clapCount: 1,

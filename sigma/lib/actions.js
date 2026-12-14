@@ -19,6 +19,7 @@ import {
 } from './storage.js';
 import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
 import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
+import { listPlugins, loadPlugins, runPluginMatch, setPluginEnabled } from './plugins.js';
 import { formatTelemetrySummary, getTelemetry } from './telemetry.js';
 
 const execFileAsync = promisify(execFile);
@@ -838,7 +839,13 @@ async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', ex
   let body = explicitBody;
 
   if (!subject || !body) {
-    if (settings.geminiApiKey) {
+    const pluginHit = await runPluginMatch(input, { ...context, settings, isMobile });
+  if (pluginHit) {
+    appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
+    return pluginHit;
+  }
+
+  if (settings.geminiApiKey) {
       try {
         const res = await postGeminiWithFallback(settings, {
           contents: [
@@ -1142,6 +1149,32 @@ export async function processAssistantInput(rawInput, context = {}) {
       : `Voice reset to normal default voice, ${settings.userName}.`;
     appendHistory({ input, action: 'set_voice', ok: true });
     return { reply, action: 'set_voice', voiceName: updated.voiceName };
+  }
+
+  if (/^(?:list\s+plugins|show\s+plugins|plugins?)$/i.test(lower)) {
+    const items = await listPlugins();
+    const reply = items.length
+      ? `Sigma Plugins (${items.length}): ${items.map((p) => `${p.name} [${p.enabled ? 'ON' : 'OFF'}] (${p.commands.slice(0, 2).join(', ')})`).join('; ')}.`
+      : 'No plugins found in plugins/ folder.';
+    return { reply, action: 'list_plugins', plugins: items };
+  }
+
+  const pluginToggleMatch = lower.match(/^(enable|disable)\s+plugin\s+(.+)$/i);
+  if (pluginToggleMatch) {
+    const enable = pluginToggleMatch[1].toLowerCase() === 'enable';
+    const updated = await setPluginEnabled(pluginToggleMatch[2], enable);
+    if (!updated) {
+      return { reply: `Plugin "${pluginToggleMatch[2].trim()}" not found.`, action: 'plugin_miss' };
+    }
+    return {
+      reply: `Plugin "${updated.name}" ${updated.enabled ? 'enabled' : 'disabled'}.`,
+      action: 'plugin_toggle'
+    };
+  }
+
+  if (/^reload\s+plugins$/i.test(lower)) {
+    const items = await loadPlugins(true);
+    return { reply: `Reloaded ${items.length} Sigma plugins.`, action: 'reload_plugins' };
   }
 
   if (/\b(what('?s| is) the time|what time is it|tell me (a |the )?time|current time|time now)\b/.test(lower)) {
@@ -1682,6 +1715,12 @@ export async function processAssistantInput(rawInput, context = {}) {
     } catch (err) {
       return { reply: `I couldn't launch that app: ${err.message}`, action: 'error' };
     }
+  }
+
+  const pluginHit = await runPluginMatch(input, { ...context, settings, isMobile });
+  if (pluginHit) {
+    appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
+    return pluginHit;
   }
 
   if (settings.geminiApiKey) {

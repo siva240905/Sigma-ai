@@ -45,6 +45,7 @@ import {
   transcribeAudioWithGemini
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
+import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
@@ -608,6 +609,22 @@ async function handleRequest(req, res) {
       const body = await readBody(req);
       const item = addBriefing(body);
       return sendJson(res, 201, item);
+    }
+
+    if (pathname === '/api/plugins' && req.method === 'GET') {
+      return sendJson(res, 200, { plugins: await listPlugins() });
+    }
+
+    if (pathname === '/api/plugins/toggle' && req.method === 'POST') {
+      const body = await readBody(req);
+      const updated = await setPluginEnabled(body.name, Boolean(body.enabled));
+      if (!updated) return sendJson(res, 404, { error: 'Plugin not found' });
+      return sendJson(res, 200, { ok: true, plugin: updated });
+    }
+
+    if (pathname === '/api/plugins/reload' && req.method === 'POST') {
+      await loadPlugins(true);
+      return sendJson(res, 200, { ok: true, plugins: await listPlugins() });
     }
 
     if (pathname === '/favicon.ico' && req.method === 'GET') {
