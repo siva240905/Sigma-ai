@@ -86,7 +86,7 @@ async function fetchImapEmails({ settings, unreadOnly = false, limit = 5 }) {
       `FETCH ${latestIds.join(',')} (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])`
     );
     const parts = fetchRaw.split(/\*\s+\d+\s+FETCH/i).slice(1);
-    const messages = parts.map((p) => parseHeaders(p)).filter((m) => m.subject || m.from);
+    const messages = parts.map((p) => parseHeaders(p)).filter((m) => m.subject || m.from).reverse();
     return { totalMatches, messages };
   } finally {
     client.close();
@@ -108,9 +108,14 @@ export default {
     const clean = input.trim();
     const lower = clean.toLowerCase().replace(/[.!?]+$/, '');
 
-    const isUnread = /\b(unread|unseen)\s+(e-?mails?|messages?|mails?)|find\s+unread\b/.test(lower);
-    const isSummarize = /\b(summarize|summary|important)\b.*\b(e-?mails?|inbox|messages?)\b|\bsummarize\s+important\b/.test(lower);
-    const isRead = /\b(read|check|show|list|get)\s+(?:my\s+|latest\s+|recent\s+)?(?:e-?mails?|inbox|mails?)\b/.test(lower);
+    const isEmailDomain =
+      /\b(e-?mails?|inbox|mails?|gmail)\b/.test(lower) ||
+      /\b(unread|unseen|incoming)\s+messages?\b/.test(lower);
+    if (!isEmailDomain || /\b(send|write|compose|draft|forward)\b/.test(lower)) return null;
+
+    const isUnread = /\b(unread|unseen)\b/.test(lower);
+    const isSummarize = /\b(summarize|summary|brief|important|priority)\b/.test(lower);
+    const isRead = /\b(read|check|show|list|get|open|fetch|view|incoming|new|latest|recent|any|do i have|did i get)\b/.test(lower);
 
     if (!isUnread && !isSummarize && !isRead) return null;
 
@@ -123,14 +128,14 @@ export default {
           : 'https://mail.google.com/mail/u/0/#inbox';
       if (isMobile) {
         return {
-          reply: `Opening ${isUnread ? 'unread Gmail messages' : 'Gmail inbox'} on your phone. (Add an App Password in Settings for voice inbox summaries.)`,
+          reply: `Opening ${isUnread ? 'unread Gmail messages' : 'Gmail inbox'} on your phone. To let Sigma read emails aloud, save a Gmail App Password in PC Settings.`,
           action: 'plugin_email_mobile',
           phoneAction: { type: 'open_url', label: 'Gmail Inbox', url: targetUrl, androidPackage: 'com.google.android.gm' }
         };
       }
       await openSafeUrl(targetUrl);
       return {
-        reply: `Opened ${isUnread ? 'unread Gmail search' : 'Gmail inbox'} in your browser, ${settings?.userName || 'Sivakumar'}. Save an App Password in Settings if you want Sigma to read and summarize emails directly here.`,
+        reply: `Opened ${isUnread ? 'unread Gmail search' : 'Gmail inbox'} in Chrome, ${settings?.userName || 'Sivakumar'}. For Sigma to read incoming mails aloud directly here, enable 2-Step Verification on Google and save a 16-char App Password in Sigma Settings.`,
         action: 'plugin_email_web'
       };
     }

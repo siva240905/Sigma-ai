@@ -6,10 +6,9 @@ import { getSettings, ROOT_DIR, updateSettings } from './storage.js';
 export const PLUGINS_DIR = path.join(ROOT_DIR, 'plugins');
 
 let loadedPlugins = [];
-let initialized = false;
+let lastSignature = '';
 
 export async function loadPlugins(force = false) {
-  if (initialized && !force) return loadedPlugins;
   if (!fs.existsSync(PLUGINS_DIR)) {
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
   }
@@ -18,11 +17,18 @@ export async function loadPlugins(force = false) {
     .filter((f) => f.endsWith('.js') && !f.startsWith('_'))
     .sort();
 
+  const fileMtimes = files.map((file) => {
+    const fullPath = path.join(PLUGINS_DIR, file);
+    const mtime = Math.trunc(fs.statSync(fullPath).mtimeMs);
+    return { file, fullPath, mtime };
+  });
+  const signature = fileMtimes.map((f) => `${f.file}:${f.mtime}`).join('|');
+  if (!force && signature === lastSignature) return loadedPlugins;
+
   const next = [];
-  for (const file of files) {
+  for (const { file, fullPath, mtime } of fileMtimes) {
     try {
-      const fullPath = path.join(PLUGINS_DIR, file);
-      const url = `${pathToFileURL(fullPath).href}?t=${force ? Date.now() : '1'}`;
+      const url = `${pathToFileURL(fullPath).href}?t=${mtime}`;
       const mod = await import(url);
       const plugin = mod.default || mod.plugin || mod;
       if (plugin && typeof plugin.match === 'function') {
@@ -40,7 +46,7 @@ export async function loadPlugins(force = false) {
     }
   }
   loadedPlugins = next;
-  initialized = true;
+  lastSignature = signature;
   return loadedPlugins;
 }
 

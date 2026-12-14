@@ -346,6 +346,25 @@ export async function processCommonBrain(rawInput, state, { source = 'phone', mo
     } catch {}
   }
 
+  if (
+    (/\b(e-?mails?|inbox|mails?|gmail)\b/.test(lower) || /\b(unread|unseen|incoming)\s+messages?\b/.test(lower)) &&
+    !/\b(send|write|compose|draft|forward)\b/.test(lower) &&
+    /\b(unread|unseen|summarize|summary|important|read|check|show|list|get|open|fetch|view|incoming|new|latest|recent|any)\b/.test(lower)
+  ) {
+    const isUnread = /\b(unread|unseen)\b/.test(lower);
+    const isImportant = /\b(summarize|summary|important|priority)\b/.test(lower);
+    const url = isUnread
+      ? 'https://mail.google.com/mail/u/0/#search/is%3Aunread'
+      : isImportant
+        ? 'https://mail.google.com/mail/u/0/#search/is%3Aimportant+OR+is%3Aunread'
+        : 'https://mail.google.com/mail/u/0/#inbox';
+    return {
+      reply: `Opening ${isUnread ? 'unread Gmail messages' : isImportant ? 'important Gmail messages' : 'your Gmail inbox'} on your phone.`,
+      phoneAction: { type: 'open_url', label: 'Gmail Inbox', url, androidPackage: 'com.google.android.gm' },
+      stateDirty: false
+    };
+  }
+
   if (/\b(what('?s| is) the time|what time is it|current time|time now)\b/.test(lower)) {
     return { reply: `It is currently ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, ${userName}.`, stateDirty: false };
   }
