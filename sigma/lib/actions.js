@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -646,7 +647,14 @@ async function postGeminiWithFallback(settings, body) {
 
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
-    const res = await postGemini(model, settings.geminiApiKey, body);
+    let res;
+    try {
+      res = await postGemini(model, settings.geminiApiKey, body);
+    } catch (err) {
+      hadBusy = true;
+      lastMessage = err?.message || 'Network timeout';
+      continue;
+    }
     if (res.ok) return res;
 
     lastStatus = res.status;
@@ -722,6 +730,57 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
   return parsed;
 }
 
+let screenShareActive = false;
+
+export async function capturePcScreenBase64() {
+  const pyCode = [
+    'import io, base64',
+    'from PIL import ImageGrab',
+    "img = ImageGrab.grab().convert('RGB')",
+    'img.thumbnail((1280, 1280))',
+    'buf = io.BytesIO()',
+    "img.save(buf, format='JPEG', quality=75, optimize=True)",
+    "print(base64.b64encode(buf.getvalue()).decode('ascii'))"
+  ].join('; ');
+
+  try {
+    const { stdout } = await execFileAsync('python', ['-c', pyCode], {
+      timeout: 8000,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    const b64 = String(stdout || '').trim();
+    if (b64.length > 500) return b64;
+  } catch {
+    // Fallback to clean Windows Forms JPEG capture if Pillow isn't installed
+  }
+
+  const tmpPath = path.join(os.tmpdir(), `sigma-cap-${Date.now()}.jpg`);
+  const safeTmp = tmpPath.replace(/'/g, "''");
+  const psScript = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    '$rect = [System.Windows.Forms.SystemInformation]::VirtualScreen',
+    '$bmp = New-Object System.Drawing.Bitmap($rect.Width, $rect.Height)',
+    '$gr = [System.Drawing.Graphics]::FromImage($bmp)',
+    '$gr.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)',
+    `$bmp.Save('${safeTmp}', [System.Drawing.Imaging.ImageFormat]::Jpeg)`,
+    '$gr.Dispose()',
+    '$bmp.Dispose()'
+  ].join('; ');
+
+  try {
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
+      timeout: 10000,
+      windowsHide: true
+    });
+    const b64 = fs.readFileSync(tmpPath).toString('base64');
+    return b64;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+}
+
 export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', prompt = '') {
   const settings = getSettings();
   const cleanPrompt =
@@ -743,7 +802,7 @@ export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', p
     systemInstruction: {
       parts: [
         {
-          text: `You are ${settings.assistantName}, a J.A.R.V.I.S.-style AI inspecting the user's shared Windows screen. Address the user as "${settings.userName}". Be concise (2-4 sentences), clear, and directly answer based on what you see.`
+          text: `You are ${settings.assistantName}, a J.A.R.V.I.S.-style AI seeing the user's shared Windows screen. Address the user as "${settings.userName}". Read the visible screen carefully — including messages, emails, code, errors, or questions — and directly answer, explain, fix, or draft the exact reply the user asked for in 2-5 crisp sentences suitable for voice or chat.`
         }
       ]
     },
@@ -761,9 +820,12 @@ export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', p
   const res = await postGeminiWithFallback(settings, payload);
   const data = await res.json();
   const reply = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  const finalReply = reply || `I inspected your screen, ${settings.userName}, but didn't detect clear text.`;
+  pushMemory('user', `[Screen] ${cleanPrompt}`);
+  pushMemory('model', finalReply);
   appendHistory({ input: `[Screen] ${cleanPrompt}`, action: 'screen_vision', ok: true });
   return {
-    reply: reply || `I inspected your screen, ${settings.userName}, but didn't detect clear text.`,
+    reply: finalReply,
     action: 'screen_vision'
   };
 }
@@ -858,6 +920,16 @@ async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', ex
   if (pluginHit) {
     appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
     return pluginHit;
+  }
+
+  if (screenShareActive) {
+    try {
+      const b64 = await capturePcScreenBase64();
+      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
+      return { ...vision, screenShareActive: true };
+    } catch {
+      // Fall through to normal Gemini chat if live capture fails
+    }
   }
 
   if (settings.geminiApiKey) {
@@ -1436,16 +1508,48 @@ export async function processAssistantInput(rawInput, context = {}) {
     }
   }
 
-  if (/\b(stop|end|close)\s+(the\s+)?screen\s*shar(e|ing)\b/.test(lower)) {
-    return { reply: `Stopping screen share, ${settings.userName}.`, action: 'screen_share', screenAction: 'stop' };
+  if (/\b(stop|end|close|turn off)\s+(the\s+)?(screen\s*shar(e|ing)|sharing(?:\s+my\s+screen)?|my\s+share)\b/.test(lower)) {
+    screenShareActive = false;
+    return { reply: `Stopped screen share, ${settings.userName}.`, action: 'screen_share_stop', screenAction: 'stop', screenShareActive: false };
   }
 
-  if (/\b(share\s+(my\s+)?screen|start\s+screen\s*shar(e|ing))\b/.test(lower)) {
-    return { reply: `Starting screen share — choose a window or screen to share with me, ${settings.userName}.`, action: 'screen_share', screenAction: 'start' };
+  if (/\b(share\s+(?:my\s+)?screen|start\s+(?:the\s+)?screen\s*shar(e|ing)|turn\s+on\s+screen\s*shar(e|ing))\b/.test(lower)) {
+    screenShareActive = true;
+    try {
+      const b64 = await capturePcScreenBase64();
+      const vision = await analyzeScreenFrame(
+        b64,
+        'image/jpeg',
+        `Screen share just started. User said: "${input}". Briefly describe what is currently on the screen and offer to help or reply to it.`
+      );
+      return {
+        reply: `${vision.reply} (Screen share is active — ask any follow-up or say "stop screen share".)`,
+        action: 'screen_share_start',
+        screenAction: 'start',
+        screenShareActive: true
+      };
+    } catch (err) {
+      return {
+        reply: `Screen share is active, ${settings.userName}, though initial capture had an error (${err.message}).`,
+        action: 'screen_share_start',
+        screenAction: 'start',
+        screenShareActive: true
+      };
+    }
   }
 
-  if (/\b(look at|read|check|analyze|what('?s| is) on|explain|debug)\s+(my\s+)?screen\b/.test(lower)) {
-    return { reply: `Inspecting your screen now, ${settings.userName}.`, action: 'screen_share', screenAction: 'analyze', screenPrompt: input };
+  const isScreenInspect =
+    /\b(see|look at|watch|view|read|check|scan|inspect|analyze|explain|debug|solve|answer|reply(?:\s+(?:to|for))?|what(?:'?s| is)\s+on)\s+(?:the\s+|my\s+|current\s+)?(?:pc\s+)?(?:screen|share|display)\b/.test(lower) ||
+    /\b(see|look at|read|check|analyze|reply(?:\s+(?:to|for))?)\s+(?:to\s+)?my\s+share\b/.test(lower) ||
+    /\b(what(?:'?s| is)\s+(?:on\s+)?(?:my\s+)?screen)\b/.test(lower);
+  if (isScreenInspect) {
+    try {
+      const b64 = await capturePcScreenBase64();
+      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
+      return { ...vision, screenShareActive };
+    } catch (err) {
+      return { reply: `Could not capture your screen (${err.message}), ${settings.userName}.`, action: 'error', screenShareActive };
+    }
   }
 
   const addContactMatch =
@@ -1741,6 +1845,16 @@ export async function processAssistantInput(rawInput, context = {}) {
   if (pluginHit) {
     appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
     return pluginHit;
+  }
+
+  if (screenShareActive) {
+    try {
+      const b64 = await capturePcScreenBase64();
+      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
+      return { ...vision, screenShareActive: true };
+    } catch {
+      // Fall through to normal Gemini chat if live capture fails
+    }
   }
 
   if (settings.geminiApiKey) {

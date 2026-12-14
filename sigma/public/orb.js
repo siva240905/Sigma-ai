@@ -15,6 +15,11 @@ let clapStream = null;
 let clapTimer = null;
 let clapActive = false;
 let muteUntil = 0;
+let screenShareActive = false;
+
+function idleLabel() {
+  return screenShareActive ? 'SHARING' : 'SIGMA';
+}
 
 // Position Orb window cleanly in bottom-right corner above Windows taskbar
 try {
@@ -75,12 +80,12 @@ function speak(text, onDone = null) {
     },
     onEnd: () => {
       muteUntil = Date.now() + 500;
-      setOrbState('idle', 'SIGMA');
+      setOrbState('idle', idleLabel());
       if (onDone) onDone();
     },
     onError: () => {
       muteUntil = Date.now() + 300;
-      setOrbState('idle', 'SIGMA');
+      setOrbState('idle', idleLabel());
       if (onDone) onDone();
     }
   });
@@ -103,6 +108,7 @@ async function runCommand(text) {
   try {
     const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
+    if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
     if (res.shutdownSigma) {
       speak(res.reply, () => setTimeout(closeOrbWindow, 250));
       setTimeout(closeOrbWindow, 1400);
