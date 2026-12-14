@@ -16,6 +16,22 @@ const MALE_VOICE_TOKENS = ['david', 'mark', 'ravi', 'guy', 'george', 'daniel', '
 
 let speakSeq = 0;
 let speakTimer = null;
+let currentAudio = null;
+let currentAudioUrl = '';
+
+function stopActiveAudio() {
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.src = '';
+    } catch {}
+    currentAudio = null;
+  }
+  if (currentAudioUrl) {
+    try { URL.revokeObjectURL(currentAudioUrl); } catch {}
+    currentAudioUrl = '';
+  }
+}
 
 function refreshVoices() {
   if (!('speechSynthesis' in window)) return [];
@@ -98,6 +114,7 @@ export function cancelSpeech() {
     clearTimeout(speakTimer);
     speakTimer = null;
   }
+  stopActiveAudio();
   if ('speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -105,15 +122,10 @@ export function cancelSpeech() {
   }
 }
 
-export function speakWithVoice({ text, voiceName = '', rate = 1.03, onStart, onEnd, onError }) {
+function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEnd, onError }) {
   if (!('speechSynthesis' in window)) {
     if (onEnd) onEnd();
     return false;
-  }
-  const seq = ++speakSeq;
-  if (speakTimer) {
-    clearTimeout(speakTimer);
-    speakTimer = null;
   }
   window.speechSynthesis.cancel();
 
@@ -140,4 +152,71 @@ export function speakWithVoice({ text, voiceName = '', rate = 1.03, onStart, onE
   }, 35);
 
   return true;
+}
+
+export function speakWithVoice({
+  text,
+  voiceName = '',
+  rate = 1.03,
+  useElevenLabs = false,
+  ttsUrl = '/api/tts',
+  pin = '',
+  onStart,
+  onEnd,
+  onError
+}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) {
+    if (onEnd) onEnd();
+    return false;
+  }
+
+  const seq = ++speakSeq;
+  if (speakTimer) {
+    clearTimeout(speakTimer);
+    speakTimer = null;
+  }
+  stopActiveAudio();
+  if ('speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch {}
+  }
+
+  if (useElevenLabs) {
+    (async () => {
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (pin) headers['x-sigma-pin'] = pin;
+        const res = await fetch(ttsUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text: cleanText })
+        });
+        if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (seq !== speakSeq) return;
+
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        currentAudio = audio;
+        currentAudioUrl = url;
+        audio.onplay = () => { if (onStart) onStart(); };
+        audio.onended = () => {
+          stopActiveAudio();
+          if (seq === speakSeq && onEnd) onEnd();
+        };
+        audio.onerror = () => {
+          stopActiveAudio();
+          if (seq === speakSeq) speakViaBrowser({ seq, text: cleanText, voiceName, rate, onStart, onEnd, onError });
+        };
+        await audio.play();
+      } catch {
+        if (seq === speakSeq) {
+          speakViaBrowser({ seq, text: cleanText, voiceName, rate, onStart, onEnd, onError });
+        }
+      }
+    })();
+    return true;
+  }
+
+  return speakViaBrowser({ seq, text: cleanText, voiceName, rate, onStart, onEnd, onError });
 }

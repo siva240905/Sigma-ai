@@ -31,6 +31,7 @@ let phonePin = localStorage.getItem('sigma_phone_pin') || '';
 let ttsOn = localStorage.getItem('sigma_phone_tts') !== '0';
 let sigmaMode = localStorage.getItem('sigma_phone_mode') === 'pc' ? 'pc' : 'mobile';
 let voiceName = localStorage.getItem('sigma_voice_name') || '';
+let hasElevenLabsVoice = false;
 let recognition = null;
 let isListening = false;
 let phoneEvents = null;
@@ -71,10 +72,12 @@ function updateModeUi() {
 }
 
 function speak(text) {
-  if (!ttsOn || !('speechSynthesis' in window)) return;
+  if (!ttsOn || (!hasElevenLabsVoice && !('speechSynthesis' in window))) return;
   speakWithVoice({
     text,
     voiceName,
+    useElevenLabs: hasElevenLabsVoice,
+    pin: phonePin,
     rate: 1.03,
     onStart: () => setOrb('speaking', 'SPEAKING'),
     onEnd: () => setOrb('idle', 'SIGMA'),
@@ -108,6 +111,7 @@ async function sendCommand(text) {
       voiceName = res.voiceName;
       localStorage.setItem('sigma_voice_name', voiceName);
     }
+    if (typeof res.hasElevenLabsVoice === 'boolean') hasElevenLabsVoice = res.hasElevenLabsVoice;
     replyBox.textContent = res.reply;
     if (res.phoneAction?.type !== 'play_song') speak(res.reply);
     if (res.phoneAction) handlePcAction(res.phoneAction, { fromSelf: true });
@@ -166,6 +170,7 @@ async function sendRecordedAudio(blob, mimeType) {
       voiceName = res.voiceName;
       localStorage.setItem('sigma_voice_name', voiceName);
     }
+    if (typeof res.hasElevenLabsVoice === 'boolean') hasElevenLabsVoice = res.hasElevenLabsVoice;
     replyBox.textContent = res.transcript ? `> ${res.transcript}\n${res.reply}` : res.reply;
     speak(res.reply);
     if (res.phoneAction) handlePcAction(res.phoneAction, { fromSelf: true });
@@ -613,6 +618,7 @@ pinForm.addEventListener('submit', async (e) => {
         voiceName = s.voiceName;
         localStorage.setItem('sigma_voice_name', voiceName);
       }
+      if (typeof s.hasElevenLabsVoice === 'boolean') hasElevenLabsVoice = s.hasElevenLabsVoice;
     } catch {}
     connectPhoneBridge();
   } catch (err) {

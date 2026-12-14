@@ -1226,16 +1226,61 @@ export async function processAssistantInput(rawInput, context = {}) {
     };
   }
 
-  const voiceMatch = input.match(/^(?:set|change|switch|reset)\s+(?:sigma(?:'s)?\s+)?voice(?:\s+(?:to|back to)\s+(.+))?$|^use\s+(.+?)\s+voice$|^no\s+sarah\s+voice$/i);
+  const voiceKeyMatch = input.match(/^(?:set\s+)?(?:elevenlabs|voice)\s+(?:api\s+)?key\s+(\S+)$/i);
+  if (voiceKeyMatch) {
+    const key = voiceKeyMatch[1].trim();
+    const updated = updateSettings({ elevenLabsApiKey: key });
+    appendHistory({ input: '[Voice API key updated]', action: 'set_voice_key', ok: true });
+    return {
+      reply: `ElevenLabs API key saved${updated.elevenLabsVoiceId ? ` for voice ${updated.elevenLabsVoiceId}` : ''}, ${settings.userName}. Voice synthesis is now active.`,
+      action: 'set_voice_key',
+      hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
+    };
+  }
+
+  const elevenUrlMatch = input.match(/elevenlabs\.io\/(?:app\/)?(?:voice-library|voices)\/([A-Za-z0-9]{15,36})/i);
+  const voiceMatch =
+    elevenUrlMatch ||
+    input.match(/^(?:set|change|switch|reset)\s+(?:sigma(?:'s)?\s+)?voice(?:\s+(?:to|back to)\s+(.+))?$|^use\s+(?:this\s+)?(?:voice\s+(.+)|(.+?)\s+voice)$|^no\s+sarah\s+voice$/i);
   if (voiceMatch) {
-    const rawVoice = (voiceMatch[1] || voiceMatch[2] || '').trim().replace(/^["']|["']$/g, '').slice(0, 80);
-    const nextVoice = !rawVoice || /^(normal|default|system|standard|reset|none)$/i.test(rawVoice) ? '' : rawVoice;
-    const updated = updateSettings({ voiceName: nextVoice });
-    const reply = updated.voiceName
-      ? `Voice updated to ${updated.voiceName}, ${settings.userName}.`
-      : `Voice reset to normal default voice, ${settings.userName}.`;
+    const rawVoice = elevenUrlMatch
+      ? elevenUrlMatch[1]
+      : (voiceMatch[1] || voiceMatch[2] || voiceMatch[3] || '').trim().replace(/^["']|["']$/g, '').slice(0, 80);
+
+    if (/^(normal|default|system|standard|reset|none)$/i.test(rawVoice) || (!rawVoice && !elevenUrlMatch)) {
+      const updated = updateSettings({ voiceName: '', elevenLabsVoiceId: '' });
+      appendHistory({ input, action: 'set_voice', ok: true });
+      return {
+        reply: `Voice reset to normal default voice, ${settings.userName}.`,
+        action: 'set_voice',
+        voiceName: updated.voiceName,
+        hasElevenLabsVoice: false
+      };
+    }
+
+    const extractedId = rawVoice.match(/([A-Za-z0-9]{18,32})/)?.[1];
+    if (elevenUrlMatch || (extractedId && /^[A-Za-z0-9]{18,32}$/.test(rawVoice))) {
+      const voiceId = elevenUrlMatch ? elevenUrlMatch[1] : extractedId;
+      const updated = updateSettings({ elevenLabsVoiceId: voiceId });
+      appendHistory({ input, action: 'set_elevenlabs_voice', ok: true });
+      return {
+        reply: updated.elevenLabsApiKey
+          ? `ElevenLabs voice updated to ${voiceId}, ${settings.userName}.`
+          : `Saved ElevenLabs voice ID ${voiceId}, ${settings.userName}. Add your ElevenLabs API key once via "voice key <YOUR_API_KEY>" in Sigma CLI so I can speak with this voice (using system fallback until then).`,
+        action: 'set_elevenlabs_voice',
+        elevenLabsVoiceId: voiceId,
+        hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
+      };
+    }
+
+    const updated = updateSettings({ voiceName: rawVoice, elevenLabsVoiceId: '' });
     appendHistory({ input, action: 'set_voice', ok: true });
-    return { reply, action: 'set_voice', voiceName: updated.voiceName };
+    return {
+      reply: `Voice updated to ${updated.voiceName}, ${settings.userName}.`,
+      action: 'set_voice',
+      voiceName: updated.voiceName,
+      hasElevenLabsVoice: false
+    };
   }
 
   if (/^(?:list\s+plugins|show\s+plugins|plugins?)$/i.test(lower)) {

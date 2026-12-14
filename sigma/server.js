@@ -347,10 +347,13 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, {
         ...s,
         hasGeminiKey: Boolean(s.geminiApiKey),
+        hasElevenLabsKey: Boolean(s.elevenLabsApiKey),
+        hasElevenLabsVoice: Boolean(s.elevenLabsApiKey && s.elevenLabsVoiceId),
         hasGoogleContacts: Boolean(s.googleRefreshToken),
         hasGoogleClientConfig: Boolean(s.googleClientId && s.googleClientSecret),
         hasCloudBrain: Boolean(s.gistId && (s.gistToken || s.cloudBrainUrl)),
         geminiApiKey: s.geminiApiKey ? '••••••••' : '',
+        elevenLabsApiKey: s.elevenLabsApiKey ? '••••••••' : '',
         smtpPassword: s.smtpPassword ? '••••••••' : '',
         gistToken: s.gistToken ? '••••••••' : '',
         googleClientSecret: s.googleClientSecret ? '••••••••' : '',
@@ -372,6 +375,15 @@ async function handleRequest(req, res) {
       if (typeof body.voiceName === 'string') {
         const cleanedVoice = body.voiceName.trim().slice(0, 80);
         patch.voiceName = /^(normal|default|reset|none)$/i.test(cleanedVoice) ? '' : cleanedVoice;
+      }
+      if (typeof body.elevenLabsVoiceId === 'string') {
+        patch.elevenLabsVoiceId = body.elevenLabsVoiceId.trim().slice(0, 80);
+      }
+      if (typeof body.elevenLabsModel === 'string' && body.elevenLabsModel.trim()) {
+        patch.elevenLabsModel = body.elevenLabsModel.trim().slice(0, 60);
+      }
+      if (typeof body.elevenLabsApiKey === 'string' && body.elevenLabsApiKey !== '••••••••') {
+        patch.elevenLabsApiKey = body.elevenLabsApiKey.trim();
       }
       if (typeof body.wakeWordEnabled === 'boolean') patch.wakeWordEnabled = body.wakeWordEnabled;
       if (typeof body.clapWakeEnabled === 'boolean') patch.clapWakeEnabled = body.clapWakeEnabled;
@@ -417,10 +429,13 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, {
         ...updated,
         hasGeminiKey: Boolean(updated.geminiApiKey),
+        hasElevenLabsKey: Boolean(updated.elevenLabsApiKey),
+        hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId),
         hasGoogleContacts: Boolean(updated.googleRefreshToken),
         hasGoogleClientConfig: Boolean(updated.googleClientId && updated.googleClientSecret),
         hasCloudBrain: Boolean(updated.gistId && (updated.gistToken || updated.cloudBrainUrl)),
         geminiApiKey: updated.geminiApiKey ? '••••••••' : '',
+        elevenLabsApiKey: updated.elevenLabsApiKey ? '••••••••' : '',
         smtpPassword: updated.smtpPassword ? '••••••••' : '',
         gistToken: updated.gistToken ? '••••••••' : '',
         googleClientSecret: updated.googleClientSecret ? '••••••••' : '',
@@ -432,8 +447,55 @@ async function handleRequest(req, res) {
       const body = await readBody(req);
       const result = await processAssistantInput(body.input, { source: body.source || 'orb', mode: body.mode || '' });
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
-      sendJson(res, 200, result);
+      const cur = getSettings();
+      sendJson(res, 200, {
+        ...result,
+        hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId)
+      });
       if (result.shutdownSigma) triggerSigmaShutdown();
+      return;
+    }
+
+    if (pathname === '/api/tts' && req.method === 'POST') {
+      const body = await readBody(req);
+      const s = getSettings();
+      const voiceId = String(body.voiceId || s.elevenLabsVoiceId || '').trim();
+      const spokenText = String(body.text || '')
+        .replace(/https?:\/\/\S+/gi, 'link')
+        .replace(/[*_`#]/g, '')
+        .trim()
+        .slice(0, 1200);
+      if (!s.elevenLabsApiKey || !voiceId || !spokenText) {
+        return sendJson(res, 400, { error: 'ElevenLabs API key, voice ID, and text are required' });
+      }
+      const elRes = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+        {
+          method: 'POST',
+          headers: {
+            'xi-api-key': s.elevenLabsApiKey,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg'
+          },
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({
+            text: spokenText,
+            model_id: s.elevenLabsModel || 'eleven_flash_v2_5',
+            voice_settings: { stability: 0.45, similarity_boost: 0.78 }
+          })
+        }
+      );
+      if (!elRes.ok) {
+        const msg = await elRes.text().catch(() => '');
+        return sendJson(res, elRes.status, { error: `ElevenLabs error (${elRes.status}): ${msg.slice(0, 160)}` });
+      }
+      const audioBuf = Buffer.from(await elRes.arrayBuffer());
+      res.writeHead(200, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': audioBuf.length,
+        'Cache-Control': 'no-store'
+      });
+      res.end(audioBuf);
       return;
     }
 

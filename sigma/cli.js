@@ -157,6 +157,21 @@ async function handleLine(rawLine) {
     return;
   }
 
+  if (lower === 'voice setup') {
+    const ask = (q) => new Promise((resolve) => rl.question(q, (ans) => resolve(ans.trim())));
+    const cur = getSettings();
+    console.log(`${C.cyan}--- ElevenLabs Voice Setup ---${C.reset}`);
+    const vid = await ask(`ElevenLabs Voice ID [${cur.elevenLabsVoiceId || 'none'}]: `);
+    const key = await ask(`ElevenLabs API Key [${cur.elevenLabsApiKey ? 'saved' : 'none'}]: `);
+    const patch = {};
+    if (vid) patch.elevenLabsVoiceId = vid;
+    if (key) patch.elevenLabsApiKey = key;
+    const saved = updateSettings(patch);
+    console.log(`${C.green}[SIGMA] Voice ID: ${saved.elevenLabsVoiceId || 'system'} | ElevenLabs Key: ${saved.elevenLabsApiKey ? 'saved' : 'not set'}.${C.reset}\n`);
+    redrawPrompt();
+    return;
+  }
+
   if (lower === 'contacts setup' || lower === 'google contacts setup') {
     const ask = (q) => new Promise((resolve) => rl.question(q, (ans) => resolve(ans.trim())));
     const cur = getSettings();

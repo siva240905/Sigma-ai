@@ -7,7 +7,7 @@ const orbLabel = document.getElementById('orbLabel');
 
 const orb = mountHoloOrb(orbCanvas);
 
-let settings = { userName: 'Sir', ttsEnabled: true, voiceName: '', clapWakeEnabled: false, clapCount: 1, clapSensitivity: 'medium' };
+let settings = { userName: 'Sir', ttsEnabled: true, voiceName: '', hasElevenLabsVoice: false, clapWakeEnabled: false, clapCount: 1, clapSensitivity: 'medium' };
 let recognition = null;
 let isListening = false;
 let clapCtx = null;
@@ -66,13 +66,14 @@ function playChime() {
 }
 
 function speak(text, onDone = null) {
-  if (!settings.ttsEnabled || !('speechSynthesis' in window)) {
+  if (!settings.ttsEnabled || (!settings.hasElevenLabsVoice && !('speechSynthesis' in window))) {
     if (onDone) onDone();
     return;
   }
   speakWithVoice({
     text,
     voiceName: settings.voiceName || '',
+    useElevenLabs: Boolean(settings.hasElevenLabsVoice),
     rate: 1.03,
     onStart: () => {
       muteUntil = Date.now() + 9000;
@@ -108,6 +109,7 @@ async function runCommand(text) {
   try {
     const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
+    if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
     if (res.shutdownSigma) {
       speak(res.reply, () => setTimeout(closeOrbWindow, 250));
