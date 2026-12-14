@@ -234,8 +234,15 @@ async function handleRequest(req, res) {
         ok: true,
         assistant: 'Sigma',
         time: new Date().toISOString(),
-        httpsPort: activeHttpsPort
+        httpsPort: activeHttpsPort,
+        capabilities: ['tts', 'screen_capture', 'plugins']
       });
+    }
+
+    if (pathname === '/api/shutdown' && req.method === 'POST' && isLocalRequest(req)) {
+      sendJson(res, 200, { ok: true, shuttingDown: true });
+      triggerSigmaShutdown();
+      return;
     }
 
     if (pathname === '/sigma-ca.cer' && req.method === 'GET') {

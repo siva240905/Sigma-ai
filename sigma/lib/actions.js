@@ -781,6 +781,42 @@ export async function capturePcScreenBase64() {
   }
 }
 
+export async function testElevenLabsVoice(settings = getSettings()) {
+  const apiKey = String(settings?.elevenLabsApiKey || '').trim();
+  const voiceId = String(settings?.elevenLabsVoiceId || '').trim();
+  if (!apiKey || !voiceId) {
+    return { ok: false, status: 400, error: 'Both elevenLabsApiKey and elevenLabsVoiceId are required.' };
+  }
+  try {
+    const res = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg'
+        },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          text: 'Ready.',
+          model_id: settings.elevenLabsModel || 'eleven_flash_v2_5'
+        })
+      }
+    );
+    if (res.ok) {
+      const buf = await res.arrayBuffer();
+      return { ok: true, status: res.status, bytes: buf.byteLength };
+    }
+    const raw = await res.text().catch(() => '');
+    let msg = raw;
+    try { msg = JSON.parse(raw)?.detail?.message || raw; } catch {}
+    return { ok: false, status: res.status, error: String(msg).slice(0, 180) };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || 'Network error' };
+  }
+}
+
 export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', prompt = '') {
   const settings = getSettings();
   const cleanPrompt =
@@ -1230,11 +1266,27 @@ export async function processAssistantInput(rawInput, context = {}) {
   if (voiceKeyMatch) {
     const key = voiceKeyMatch[1].trim();
     const updated = updateSettings({ elevenLabsApiKey: key });
+    const check = updated.elevenLabsVoiceId ? await testElevenLabsVoice(updated) : null;
     appendHistory({ input: '[Voice API key updated]', action: 'set_voice_key', ok: true });
+    const statusNote = check
+      ? check.ok
+        ? `ElevenLabs voice test passed (${updated.elevenLabsVoiceId})!`
+        : `ElevenLabs returned an error (${check.status}): ${check.error}. Make sure "Text to Speech" permission is enabled on this API key.`
+      : 'Save an ElevenLabs voice ID/URL next.';
     return {
-      reply: `ElevenLabs API key saved${updated.elevenLabsVoiceId ? ` for voice ${updated.elevenLabsVoiceId}` : ''}, ${settings.userName}. Voice synthesis is now active.`,
+      reply: `ElevenLabs API key saved, ${settings.userName}. ${statusNote}`,
       action: 'set_voice_key',
-      hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
+      hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId && (!check || check.ok))
+    };
+  }
+
+  if (/^(?:test|check)\s+(?:elevenlabs\s+)?voice$/i.test(lower)) {
+    const check = await testElevenLabsVoice(settings);
+    return {
+      reply: check.ok
+        ? `ElevenLabs voice ${settings.elevenLabsVoiceId} is working (${check.bytes} bytes generated).`
+        : `ElevenLabs check failed (${check.status}): ${check.error}`,
+      action: 'test_voice'
     };
   }
 

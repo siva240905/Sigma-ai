@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { getSettings, getState, ROOT_DIR, updateSettings } from './lib/storage.js';
-import { openHudInDesktopBrowser, processAssistantInput } from './lib/actions.js';
+import { openHudInDesktopBrowser, processAssistantInput, testElevenLabsVoice } from './lib/actions.js';
 import { getPhoneClientCount, startServer, triggerSigmaShutdown } from './server.js';
 import { importContactsFromFile, syncGoogleContacts } from './lib/google-contacts.js';
 import { pushPcDataToCloudBrain, setupCloudBrain, syncCloudBrainOnce } from './lib/cloud-brain.js';
@@ -74,6 +74,30 @@ async function bootServerOrAttach() {
     serverOwned = true;
   } catch (err) {
     if (err.code === 'EADDRINUSE') {
+      try {
+        const health = await fetch(`http://127.0.0.1:${port}/api/health`).then((r) => r.json());
+        if (!Array.isArray(health?.capabilities) || !health.capabilities.includes('tts')) {
+          await fetch(`http://127.0.0.1:${port}/api/command`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ input: 'close sigma', source: 'cli' })
+          }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 700));
+          await startServer({
+            port,
+            quiet: true,
+            onCommand: (input, result, source) => {
+              if (source === 'cli') return;
+              const tag = source === 'phone' ? 'PHONE' : 'ORB';
+              process.stdout.write(`\n${C.yellow}[${tag}] > ${input}${C.reset}\n`);
+              process.stdout.write(`${C.green}[SIGMA] ${result.reply}${C.reset}\n`);
+              redrawPrompt();
+            }
+          });
+          serverOwned = true;
+          return;
+        }
+      } catch {}
       console.log(`${C.dim}  Attached to running Sigma Orb server on port ${port}.${C.reset}\n`);
     } else {
       throw err;
@@ -167,7 +191,13 @@ async function handleLine(rawLine) {
     if (vid) patch.elevenLabsVoiceId = vid;
     if (key) patch.elevenLabsApiKey = key;
     const saved = updateSettings(patch);
-    console.log(`${C.green}[SIGMA] Voice ID: ${saved.elevenLabsVoiceId || 'system'} | ElevenLabs Key: ${saved.elevenLabsApiKey ? 'saved' : 'not set'}.${C.reset}\n`);
+    console.log(`${C.green}[SIGMA] Voice ID: ${saved.elevenLabsVoiceId || 'system'} | ElevenLabs Key: ${saved.elevenLabsApiKey ? 'saved' : 'not set'}.${C.reset}`);
+    if (saved.elevenLabsApiKey && saved.elevenLabsVoiceId) {
+      const check = await testElevenLabsVoice(saved);
+      console.log(check.ok ? `${C.green}[SIGMA] ElevenLabs test OK (${check.bytes} bytes audio).${C.reset}\n` : `${C.yellow}[WARN] ElevenLabs check failed (${check.status}): ${check.error}${C.reset}\n`);
+    } else {
+      console.log('');
+    }
     redrawPrompt();
     return;
   }
