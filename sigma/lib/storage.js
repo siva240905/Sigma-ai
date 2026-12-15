@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS = {
   elevenLabsApiKey: '',
   elevenLabsVoiceId: '',
   elevenLabsModel: 'eleven_flash_v2_5',
+  screenPermissionGranted: false,
   disabledPlugins: [],
   wakeWordEnabled: false,
   clapWakeEnabled: false,

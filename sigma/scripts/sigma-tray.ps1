@@ -9,14 +9,9 @@ $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\SigmaTrayIconMutex', [ref]$createdNew)
 if (-not $createdNew) {
   if ($ActivateOnStart) {
-    Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
-    $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
-    if ($browser) {
-      Start-Process -FilePath $browser -ArgumentList '--app=http://127.0.0.1:4242/', '--window-size=260,260'
-    } else {
-      Start-Process 'http://127.0.0.1:4242/'
+    $overlayScript = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'scripts\sigma-overlay.ps1'
+    if (Test-Path $overlayScript) {
+      Start-Process -FilePath 'powershell.exe' -ArgumentList '-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $overlayScript -WindowStyle Hidden
     }
   }
   exit 0
@@ -59,13 +54,17 @@ function Stop-SigmaServer {
 
 function Open-SigmaOrb {
   Start-SigmaServer
-  Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
+  $overlayScript = Join-Path $rootDir 'scripts\sigma-overlay.ps1'
+  if (Test-Path $overlayScript) {
+    Start-Process -FilePath 'powershell.exe' -ArgumentList '-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $overlayScript -WindowStyle Hidden
+    return
+  }
   $url = "http://127.0.0.1:$port/"
   $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
   if ($browser) {
-    Start-Process -FilePath $browser -ArgumentList "--app=$url", '--window-size=260,260'
+    Start-Process -FilePath $browser -ArgumentList "--app=$url", '--window-size=360,480'
   } else {
     Start-Process $url
   }
@@ -88,7 +87,7 @@ $notifyIcon.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
-$orbItem = New-Object System.Windows.Forms.ToolStripMenuItem('Activate Bottom-Right Orb')
+$orbItem = New-Object System.Windows.Forms.ToolStripMenuItem('Activate Floating Overlay')
 $orbItem.Font = New-Object System.Drawing.Font($orbItem.Font, [System.Drawing.FontStyle]::Bold)
 $orbItem.Add_Click({ Open-SigmaOrb })
 

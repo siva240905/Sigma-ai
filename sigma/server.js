@@ -38,6 +38,8 @@ import {
   analyzeScreenFrame,
   clearConversationMemory,
   findYouTubeVideo,
+  grantScreenPermission,
+  observeScreenWithContext,
   openHudInDesktopBrowser,
   processAssistantInput,
   runShellCommand,
@@ -46,6 +48,14 @@ import {
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
+import {
+  completeTask,
+  createTask,
+  getMonitorSnapshot,
+  resolveConfirmation,
+  setOverlayStatus,
+  taskEvents
+} from './lib/task-monitor.js';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
@@ -109,6 +119,21 @@ let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
 
+function broadcastSse(eventName, payload) {
+  const line = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(line);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+taskEvents.on('status', (data) => broadcastSse('status', data));
+taskEvents.on('task', (data) => broadcastSse('task', data));
+taskEvents.on('confirmation', (data) => broadcastSse('confirmation', data));
+
 export function getPhoneClientCount() {
   return phoneClients.size;
 }
@@ -142,7 +167,7 @@ export function triggerSigmaShutdown() {
   setTimeout(() => {
     const psClose = [
       "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }",
-      "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-tray.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+      "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-tray.ps1*' -or $_.CommandLine -like '*sigma-overlay.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     ].join('; ');
 
     execFile(
@@ -302,22 +327,86 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/events' && req.method === 'GET') {
-      for (const prev of sseClients) {
-        try {
-          prev.write('event: replaced\ndata: {"reason":"new_orb"}\n\n');
-          prev.end();
-        } catch {}
+      const role = url.searchParams.get('role') || 'overlay';
+      if (role === 'orb') {
+        for (const prev of sseClients) {
+          if (prev._sigmaRole === 'orb') {
+            try {
+              prev.write('event: replaced\ndata: {"reason":"new_orb"}\n\n');
+              prev.end();
+            } catch {}
+            sseClients.delete(prev);
+          }
+        }
       }
-      sseClients.clear();
+      res._sigmaRole = role;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive'
       });
-      res.write('event: ready\ndata: {"ok":true}\n\n');
+      res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, snapshot: getMonitorSnapshot() })}\n\n`);
       sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      const keepAlive = setInterval(() => {
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          clearInterval(keepAlive);
+          sseClients.delete(res);
+        }
+      }, 20000);
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      });
       return;
+    }
+
+    if (pathname === '/api/task/status' && req.method === 'GET') {
+      return sendJson(res, 200, getMonitorSnapshot());
+    }
+
+    if (pathname === '/api/task/confirm' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (body.alwaysAllowScreen) {
+        grantScreenPermission({ persist: true });
+      }
+      const resConfirm = await resolveConfirmation(body.id || '', Boolean(body.approved));
+      return sendJson(res, 200, resConfirm);
+    }
+
+    if (pathname === '/api/status' && req.method === 'POST') {
+      const body = await readBody(req);
+      setOverlayStatus(String(body.status || 'Idle'), String(body.currentAction || ''));
+      return sendJson(res, 200, { ok: true, ...getMonitorSnapshot() });
+    }
+
+    if (pathname === '/api/screen/observe' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (body.permissionGranted) {
+        grantScreenPermission({ persist: Boolean(body.persistPermission) });
+      }
+      const task = createTask(body.prompt || `Observe ${body.scope === 'active' ? 'active window' : 'screen'}`, 'overlay');
+      try {
+        const result = await observeScreenWithContext({
+          scope: body.scope === 'active' ? 'active' : 'full',
+          prompt: body.prompt || '',
+          taskId: task.id
+        });
+        completeTask(task.id, {
+          reply: result.reply,
+          verified: true,
+          currentAction: `Observed ${result.activeWindow?.processName || 'screen'}`
+        });
+        return sendJson(res, 200, { ...result, taskId: task.id });
+      } catch (err) {
+        completeTask(task.id, {
+          reply: `Screen observation failed: ${err.message}`,
+          verified: false,
+          error: err.message
+        });
+        return sendJson(res, 500, { error: err.message, taskId: task.id });
+      }
     }
 
     if (pathname === '/api/play' && req.method === 'GET') {
@@ -379,6 +468,9 @@ async function handleRequest(req, res) {
         patch.geminiModel = body.geminiModel.trim();
       }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
+      if (typeof body.screenPermissionGranted === 'boolean') {
+        patch.screenPermissionGranted = body.screenPermissionGranted;
+      }
       if (typeof body.voiceName === 'string') {
         const cleanedVoice = body.voiceName.trim().slice(0, 80);
         patch.voiceName = /^(normal|default|reset|none)$/i.test(cleanedVoice) ? '' : cleanedVoice;
@@ -452,12 +544,17 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/command' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = await processAssistantInput(body.input, { source: body.source || 'orb', mode: body.mode || '' });
+      const result = await processAssistantInput(body.input, {
+        source: body.source || 'orb',
+        mode: body.mode || '',
+        screenAuthorized: Boolean(body.screenAuthorized)
+      });
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
       sendJson(res, 200, {
         ...result,
-        hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId)
+        hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId),
+        screenPermissionGranted: Boolean(cur.screenPermissionGranted)
       });
       if (result.shutdownSigma) triggerSigmaShutdown();
       return;

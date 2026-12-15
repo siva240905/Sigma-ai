@@ -4,6 +4,18 @@ import { cancelSpeech, initVoices, speakWithVoice } from '/tts-voice.js';
 const orbCanvas = document.getElementById('orbCanvas');
 const orbTriggerBtn = document.getElementById('orbTriggerBtn');
 const orbLabel = document.getElementById('orbLabel');
+const hudCard = document.getElementById('hudCard');
+const statusDot = document.getElementById('statusDot');
+const liveStatusPill = document.getElementById('liveStatusPill');
+const taskActionText = document.getElementById('taskActionText');
+const taskBadge = document.getElementById('taskBadge');
+const taskProgressBar = document.getElementById('taskProgressBar');
+const replyBox = document.getElementById('replyBox');
+const compactToggleBtn = document.getElementById('compactToggleBtn');
+const voiceBtn = document.getElementById('voiceBtn');
+const screenBtn = document.getElementById('screenBtn');
+const cmdForm = document.getElementById('cmdForm');
+const cmdInput = document.getElementById('cmdInput');
 
 const orb = mountHoloOrb(orbCanvas);
 
@@ -21,10 +33,10 @@ function idleLabel() {
   return screenShareActive ? 'SHARING' : 'SIGMA';
 }
 
-// Position Orb window cleanly in bottom-right corner above Windows taskbar
+// Position HUD window cleanly in bottom-right corner above Windows taskbar
 try {
-  const w = 260;
-  const h = 260;
+  const w = 360;
+  const h = 480;
   window.resizeTo(w, h);
   window.moveTo(Math.max(0, screen.availWidth - w - 12), Math.max(0, screen.availHeight - h - 12));
 } catch {}
@@ -39,8 +51,18 @@ function setOrbState(state, text) {
   orb.setState(state);
   orbTriggerBtn.classList.remove('listening', 'thinking', 'speaking');
   if (state !== 'idle') orbTriggerBtn.classList.add(state);
-  orbLabel.textContent = text || 'SIGMA';
+  orbLabel.textContent = text || idleLabel();
   orbTriggerBtn.title = `SIGMA • ${text || 'ONLINE'}`;
+  if (liveStatusPill && text) liveStatusPill.textContent = text;
+  if (statusDot) {
+    const colors = {
+      listening: '#38d9ff',
+      thinking: '#f5f5f5',
+      speaking: '#34d399',
+      idle: '#d4d4d4'
+    };
+    statusDot.style.background = colors[state] || '#d4d4d4';
+  }
 }
 
 function playChime() {
@@ -106,11 +128,16 @@ async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
   setOrbState('thinking', 'THINKING');
+  if (taskActionText) taskActionText.textContent = `Running: ${cmd}`;
+  if (taskProgressBar) taskProgressBar.style.width = '25%';
   try {
     const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
     if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
+    if (replyBox && res.reply) replyBox.textContent = res.reply;
+    if (taskProgressBar) taskProgressBar.style.width = '100%';
+    if (taskBadge) taskBadge.textContent = res.verified === false ? 'ERROR' : 'VERIFIED';
     if (res.shutdownSigma) {
       speak(res.reply, () => setTimeout(closeOrbWindow, 250));
       setTimeout(closeOrbWindow, 1400);
@@ -119,6 +146,7 @@ async function runCommand(text) {
     speak(res.reply);
   } catch {
     setOrbState('idle', 'OFFLINE');
+    if (replyBox) replyBox.textContent = 'Sigma server is offline. Please start Sigma.';
     speak('Sigma server is offline. Please start Sigma.');
   }
 }
@@ -216,6 +244,19 @@ async function startClap() {
 }
 
 orbTriggerBtn.addEventListener('click', activateVoice);
+voiceBtn?.addEventListener('click', activateVoice);
+screenBtn?.addEventListener('click', () => runCommand('see my screen and reply'));
+compactToggleBtn?.addEventListener('click', () => {
+  const isCompact = hudCard.classList.toggle('compact');
+  compactToggleBtn.textContent = isCompact ? 'Expand' : 'Compact';
+});
+cmdForm?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const val = cmdInput.value.trim();
+  if (!val) return;
+  cmdInput.value = '';
+  runCommand(val);
+});
 document.addEventListener('visibilitychange', () => document.body.classList.toggle('is-hidden', document.hidden));
 
 (async function boot() {
@@ -239,8 +280,22 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     startClap();
   }
   try {
-    const events = new EventSource('/api/events');
+    const events = new EventSource('/api/events?role=orb');
     events.addEventListener('ready', () => setOrbState('idle', 'SIGMA'));
+    events.addEventListener('status', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        if (liveStatusPill && d.status) liveStatusPill.textContent = d.status;
+        if (taskActionText && d.currentAction) taskActionText.textContent = d.currentAction;
+      } catch {}
+    });
+    events.addEventListener('task', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        if (taskProgressBar && typeof d.progress === 'number') taskProgressBar.style.width = `${d.progress}%`;
+        if (taskActionText && d.currentAction) taskActionText.textContent = d.currentAction;
+      } catch {}
+    });
     events.addEventListener('replaced', () => {
       events.close();
       orbChannel?.close();

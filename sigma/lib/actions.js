@@ -22,6 +22,15 @@ import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js
 import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
 import { listPlugins, loadPlugins, runPluginMatch, setPluginEnabled } from './plugins.js';
 import { formatTelemetrySummary, getTelemetry } from './telemetry.js';
+import { captureScreenContext } from './screen.js';
+import {
+  completeTask,
+  createConfirmation,
+  createTask,
+  getLatestPendingConfirmation,
+  resolveConfirmation,
+  updateTask
+} from './task-monitor.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -215,7 +224,18 @@ export async function openSafeUrl(rawUrl) {
   await shellExecute(parsed.toString());
 }
 
-export async function openHudInDesktopBrowser(port = 4242, mode = 'orb') {
+export async function openHudInDesktopBrowser(port = 4242, mode = 'overlay') {
+  const overlayScript = path.resolve(path.dirname(DATA_DIR), 'scripts', 'sigma-overlay.ps1');
+  if (mode !== 'tab' && mode !== 'web' && fs.existsSync(overlayScript)) {
+    const ps = spawn(
+      'powershell.exe',
+      ['-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', overlayScript],
+      { detached: true, stdio: 'ignore', windowsHide: true }
+    );
+    ps.unref();
+    return 'sigma-overlay';
+  }
+
   const url = `http://127.0.0.1:${port}/`;
   if (mode !== 'tab') {
     await execFileAsync(
@@ -234,7 +254,7 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb') {
     const args =
       mode === 'tab'
         ? [url]
-        : [`--app=${url}`, '--window-size=260,260'];
+        : [`--app=${url}`, '--window-size=360,480'];
     await shellExecute(browser, args);
     return browser;
   }
@@ -330,7 +350,11 @@ export async function resolveAndOpenApp(rawName) {
   const mapped = APP_MAP[cleaned];
   if (mapped) {
     await launchTarget(mapped.target || '', mapped.appId || null, mapped.args || []);
-    return { label: mapped.label, kind: 'app' };
+    return {
+      label: mapped.label,
+      kind: 'app',
+      procHint: mapped.proc || mapped.target?.replace(/\.exe$/i, '') || cleaned
+    };
   }
 
   const startApps = await getInstalledStartApps();
@@ -342,10 +366,19 @@ export async function resolveAndOpenApp(rawName) {
 
   if (match) {
     await launchTarget('', match.AppID);
-    return { label: match.Name, kind: 'app' };
+    return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, '') };
   }
 
   return null;
+}
+
+export async function isProcessRunning(procHint) {
+  const safe = String(procHint || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safe) return false;
+  const res = await runShellCommand(
+    `$p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ieq '${safe}' -or $_.ProcessName -like '*${safe}*' }; if ($p) { Write-Output 'RUNNING' }`
+  );
+  return Boolean(res.ok && res.stdout.includes('RUNNING'));
 }
 
 export async function closeAppByName(rawName) {
@@ -731,54 +764,27 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
 }
 
 let screenShareActive = false;
+let sessionScreenAuthorized = false;
 
-export async function capturePcScreenBase64() {
-  const pyCode = [
-    'import io, base64',
-    'from PIL import ImageGrab',
-    "img = ImageGrab.grab().convert('RGB')",
-    'img.thumbnail((1280, 1280))',
-    'buf = io.BytesIO()',
-    "img.save(buf, format='JPEG', quality=75, optimize=True)",
-    "print(base64.b64encode(buf.getvalue()).decode('ascii'))"
-  ].join('; ');
+export async function capturePcScreenBase64(scope = 'full') {
+  const ctx = await captureScreenContext({ scope, includeOcr: false });
+  return ctx.imageBase64;
+}
 
-  try {
-    const { stdout } = await execFileAsync('python', ['-c', pyCode], {
-      timeout: 8000,
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024
-    });
-    const b64 = String(stdout || '').trim();
-    if (b64.length > 500) return b64;
-  } catch {
-    // Fallback to clean Windows Forms JPEG capture if Pillow isn't installed
+export function grantScreenPermission({ persist = false } = {}) {
+  sessionScreenAuthorized = true;
+  if (persist) {
+    updateSettings({ screenPermissionGranted: true });
   }
+}
 
-  const tmpPath = path.join(os.tmpdir(), `sigma-cap-${Date.now()}.jpg`);
-  const safeTmp = tmpPath.replace(/'/g, "''");
-  const psScript = [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    'Add-Type -AssemblyName System.Drawing',
-    '$rect = [System.Windows.Forms.SystemInformation]::VirtualScreen',
-    '$bmp = New-Object System.Drawing.Bitmap($rect.Width, $rect.Height)',
-    '$gr = [System.Drawing.Graphics]::FromImage($bmp)',
-    '$gr.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)',
-    `$bmp.Save('${safeTmp}', [System.Drawing.Imaging.ImageFormat]::Jpeg)`,
-    '$gr.Dispose()',
-    '$bmp.Dispose()'
-  ].join('; ');
-
-  try {
-    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
-      timeout: 10000,
-      windowsHide: true
-    });
-    const b64 = fs.readFileSync(tmpPath).toString('base64');
-    return b64;
-  } finally {
-    try { fs.unlinkSync(tmpPath); } catch {}
-  }
+export function isScreenAuthorized(settings = getSettings(), context = {}) {
+  return Boolean(
+    context?.screenAuthorized ||
+      settings?.screenPermissionGranted ||
+      sessionScreenAuthorized ||
+      screenShareActive
+  );
 }
 
 export async function testElevenLabsVoice(settings = getSettings()) {
@@ -817,28 +823,43 @@ export async function testElevenLabsVoice(settings = getSettings()) {
   }
 }
 
-export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', prompt = '') {
+export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', prompt = '', extra = {}) {
   const settings = getSettings();
   const cleanPrompt =
     String(prompt || '').trim() ||
     'Describe what is on my screen concisely and point out anything helpful or actionable.';
+  const winLabel = extra?.activeWindow?.title
+    ? `${extra.activeWindow.processName ? `[${extra.activeWindow.processName}] ` : ''}${extra.activeWindow.title}`
+    : '';
+  const ocrSnippet = String(extra?.ocrText || '').trim().slice(0, 2500);
 
   if (!settings.geminiApiKey) {
     const shotsDir = path.join(DATA_DIR, 'screenshots');
     if (!fs.existsSync(shotsDir)) fs.mkdirSync(shotsDir, { recursive: true });
     const filePath = path.join(shotsDir, `screen-${Date.now()}.jpg`);
     fs.writeFileSync(filePath, Buffer.from(imageBase64, 'base64'));
+    const ocrPreview = ocrSnippet ? ` Detected OCR text: "${ocrSnippet.slice(0, 220)}"` : '';
     return {
-      reply: `Saved screen snapshot to ${filePath}, ${settings.userName}. Add a Gemini API key in Settings so I can read and analyze what's on your screen.`,
-      action: 'screen_snapshot'
+      reply: `${winLabel ? `Active window: ${winLabel}. ` : ''}Saved screen snapshot to ${filePath}.${ocrPreview}`,
+      action: 'screen_snapshot',
+      activeWindow: extra?.activeWindow || null,
+      ocrText: ocrSnippet
     };
   }
+
+  const contextText = [
+    winLabel ? `Active window: ${winLabel}` : '',
+    ocrSnippet ? `Extracted screen OCR text:\n${ocrSnippet}` : '',
+    `User request: ${cleanPrompt}`
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const payload = {
     systemInstruction: {
       parts: [
         {
-          text: `You are ${settings.assistantName}, a J.A.R.V.I.S.-style AI seeing the user's shared Windows screen. Address the user as "${settings.userName}". Read the visible screen carefully — including messages, emails, code, errors, or questions — and directly answer, explain, fix, or draft the exact reply the user asked for in 2-5 crisp sentences suitable for voice or chat.`
+          text: `You are ${settings.assistantName}, a J.A.R.V.I.S.-style AI seeing the user's shared Windows screen. Address the user as "${settings.userName}". Combine the screenshot image, active window title, and OCR text carefully — including messages, emails, buttons, code, errors, or questions — and directly answer, explain, fix, or draft the exact reply the user asked for in 2-5 crisp sentences suitable for voice or overlay display.`
         }
       ]
     },
@@ -846,23 +867,66 @@ export async function analyzeScreenFrame(imageBase64, mimeType = 'image/jpeg', p
       {
         role: 'user',
         parts: [
-          { text: cleanPrompt },
+          { text: contextText },
           { inlineData: { mimeType, data: imageBase64 } }
         ]
       }
     ]
   };
 
-  const res = await postGeminiWithFallback(settings, payload);
-  const data = await res.json();
-  const reply = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-  const finalReply = reply || `I inspected your screen, ${settings.userName}, but didn't detect clear text.`;
-  pushMemory('user', `[Screen] ${cleanPrompt}`);
-  pushMemory('model', finalReply);
-  appendHistory({ input: `[Screen] ${cleanPrompt}`, action: 'screen_vision', ok: true });
+  try {
+    const res = await postGeminiWithFallback(settings, payload);
+    const data = await res.json();
+    const reply = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    const finalReply = reply || `I inspected your screen${winLabel ? ` (${winLabel})` : ''}, ${settings.userName}, but didn't detect clear content.`;
+    pushMemory('user', `[Screen] ${cleanPrompt}`);
+    pushMemory('model', finalReply);
+    appendHistory({ input: `[Screen] ${cleanPrompt}`, action: 'screen_vision', ok: true });
+    return {
+      reply: finalReply,
+      action: 'screen_vision',
+      activeWindow: extra?.activeWindow || null,
+      ocrChars: ocrSnippet.length
+    };
+  } catch (err) {
+    if (ocrSnippet || winLabel) {
+      return {
+        reply: `${winLabel ? `Window: ${winLabel}. ` : ''}Cloud vision is busy (${err.message}). Local OCR text: "${ocrSnippet.slice(0, 260)}"`,
+        action: 'screen_ocr_fallback',
+        activeWindow: extra?.activeWindow || null,
+        ocrChars: ocrSnippet.length
+      };
+    }
+    throw err;
+  }
+}
+
+export async function observeScreenWithContext({ scope = 'full', prompt = '', taskId = '' } = {}) {
+  if (taskId) {
+    updateTask(taskId, {
+      status: 'Observing Screen',
+      progress: 40,
+      currentAction: `Capturing ${scope === 'active' ? 'active window' : 'screen'} + running OCR...`
+    });
+  }
+  const ctx = await captureScreenContext({ scope, includeOcr: true });
+  if (taskId) {
+    updateTask(taskId, {
+      status: 'Observing Screen',
+      progress: 75,
+      currentAction: `Analyzing ${ctx.activeWindow?.processName || 'screen'} (${ctx.ocrText?.length || 0} OCR chars)...`
+    });
+  }
+  const vision = await analyzeScreenFrame(ctx.imageBase64, 'image/jpeg', prompt, {
+    activeWindow: ctx.activeWindow,
+    ocrText: ctx.ocrText
+  });
   return {
-    reply: finalReply,
-    action: 'screen_vision'
+    ...vision,
+    scope: ctx.scope,
+    monitorCount: ctx.monitorCount,
+    resolution: `${ctx.width}x${ctx.height}`,
+    screenShareActive
   };
 }
 
@@ -1219,8 +1283,53 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
 }
 
 export async function processAssistantInput(rawInput, context = {}) {
+  const rawTrimmed = String(rawInput || '').trim();
+  const settings = getSettings();
+  if (!rawTrimmed) {
+    return { reply: `Ready when you are, ${settings.userName}.`, action: null };
+  }
+
+  const lowerRaw = rawTrimmed.toLowerCase().replace(/[.!?]+$/, '').trim();
+  const pendingConfirm = getLatestPendingConfirmation();
+  if (pendingConfirm && /^(?:yes|y|allow|allow once|always allow|confirm|proceed|ok|okay|do it)$/i.test(lowerRaw)) {
+    const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /always/i.test(lowerRaw);
+    if (pendingConfirm.kind === 'screen_permission') grantScreenPermission({ persist: alwaysScreen });
+    return resolveConfirmation(pendingConfirm.id, true);
+  }
+  if (pendingConfirm && /^(?:no|n|cancel|deny|abort|stop|don't|do not)$/i.test(lowerRaw)) {
+    return resolveConfirmation(pendingConfirm.id, false);
+  }
+
+  const task = createTask(rawTrimmed, context?.source || 'overlay');
+  try {
+    const result = await executeAssistantCommand(rawTrimmed, { ...context, taskId: task.id });
+    if (result?.action === 'awaiting_confirmation') {
+      return { ...result, taskId: task.id };
+    }
+    const isErr = result?.action === 'error' || result?.verified === false;
+    completeTask(task.id, {
+      reply: result?.reply || '',
+      verified: isErr ? false : result?.verified !== false,
+      error: isErr ? result?.reply || 'Action failed verification' : '',
+      recoveryAttempted: Boolean(result?.recoveryAttempted),
+      currentAction: isErr ? 'Action failed verification' : `Completed (${result?.action || 'ok'})`
+    });
+    return { ...result, taskId: task.id, verified: isErr ? false : result?.verified !== false };
+  } catch (err) {
+    completeTask(task.id, {
+      reply: `Task failed: ${err.message}`,
+      verified: false,
+      error: err.message,
+      currentAction: `Error: ${err.message}`
+    });
+    return { reply: `Error: ${err.message}`, action: 'error', taskId: task.id, verified: false };
+  }
+}
+
+async function executeAssistantCommand(rawInput, context = {}) {
   let input = String(rawInput || '').trim();
   const settings = getSettings();
+  const taskId = context?.taskId || '';
   if (!input) {
     return { reply: `Ready when you are, ${settings.userName}.`, action: null };
   }
@@ -1246,18 +1355,51 @@ export async function processAssistantInput(rawInput, context = {}) {
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
   }
 
+  if (/^(?:allow|grant|enable)\s+(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?$/i.test(lower)) {
+    grantScreenPermission({ persist: true });
+    return { reply: `Screen awareness permission granted, ${settings.userName}.`, action: 'screen_permission_granted', screenPermissionGranted: true };
+  }
+
+  if (/^(?:revoke|deny|disable)\s+(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?$/i.test(lower)) {
+    sessionScreenAuthorized = false;
+    screenShareActive = false;
+    updateSettings({ screenPermissionGranted: false });
+    return { reply: `Screen awareness permission revoked, ${settings.userName}.`, action: 'screen_permission_revoked', screenPermissionGranted: false, screenShareActive: false };
+  }
+
   if (lower.startsWith('/cmd ') || lower.startsWith('cmd ') || lower.startsWith('run command ')) {
     const cmd = lower.startsWith('/cmd ')
       ? input.slice(5)
       : lower.startsWith('cmd ')
         ? input.slice(4)
         : input.slice(12);
+    const isDestructive = /\b(remove-item|del|erase|rmdir|rd|format|taskkill\s+\/f|stop-process\s+-force|shutdown|reg\s+delete)\b/i.test(cmd);
+    if (isDestructive && !context?.confirmed) {
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'shell_confirm',
+        prompt: `Allow potentially destructive shell command: "${cmd.trim()}"?`,
+        execute: async () => {
+          const result = await runShellCommand(cmd);
+          const output = result.stdout || result.stderr || (result.ok ? 'Command completed with no output.' : 'Command failed.');
+          appendHistory({ input, action: 'shell', ok: result.ok });
+          return { reply: output, action: result.ok ? 'shell' : 'error', verified: result.ok, commandResult: result };
+        }
+      });
+      return {
+        reply: `Confirmation required before running: "${cmd.trim()}". Click Allow or reply "yes" / "cancel".`,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+      };
+    }
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 50, currentAction: `Running command: ${cmd.slice(0, 60)}` });
     const result = await runShellCommand(cmd);
     const output = result.stdout || result.stderr || (result.ok ? 'Command completed with no output.' : 'Command failed.');
     appendHistory({ input, action: 'shell', ok: result.ok });
     return {
       reply: output,
-      action: 'shell',
+      action: result.ok ? 'shell' : 'error',
+      verified: result.ok,
       commandResult: result
     };
   }
@@ -1483,27 +1625,65 @@ export async function processAssistantInput(rawInput, context = {}) {
   }
 
   if (/\b(shut\s*down|power off)\b/.test(lower)) {
-    await runShellCommand('shutdown /s /t 15');
-    appendHistory({ input, action: 'shutdown_15s', ok: true });
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'power_confirm',
+      prompt: 'Shut down your Windows PC in 15 seconds?',
+      execute: async () => {
+        await runShellCommand('shutdown /s /t 15');
+        appendHistory({ input, action: 'shutdown_15s', ok: true });
+        return {
+          reply: `Shutting down the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
+          action: 'shutdown_15s',
+          verified: true
+        };
+      }
+    });
     return {
-      reply: `Shutting down the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
-      action: 'shutdown_15s'
+      reply: `Permission needed: Shut down your PC in 15 seconds? Click Allow or reply "yes" / "cancel".`,
+      action: 'awaiting_confirmation',
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
     };
   }
 
   if (/\b(restart|reboot)\s+(the\s+)?(pc|laptop|computer|system)\b/.test(lower)) {
-    await runShellCommand('shutdown /r /t 15');
-    appendHistory({ input, action: 'restart_15s', ok: true });
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'power_confirm',
+      prompt: 'Restart your Windows PC in 15 seconds?',
+      execute: async () => {
+        await runShellCommand('shutdown /r /t 15');
+        appendHistory({ input, action: 'restart_15s', ok: true });
+        return {
+          reply: `Restarting the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
+          action: 'restart_15s',
+          verified: true
+        };
+      }
+    });
     return {
-      reply: `Restarting the PC in 15 seconds, ${settings.userName}. Say "cancel shutdown" to abort.`,
-      action: 'restart_15s'
+      reply: `Permission needed: Restart your PC in 15 seconds? Click Allow or reply "yes" / "cancel".`,
+      action: 'awaiting_confirmation',
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
     };
   }
 
   if (/\b(sleep|hibernate)\s+(the\s+)?(pc|laptop|computer|system)\b/.test(lower)) {
-    await execFileAsync('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']);
-    appendHistory({ input, action: 'sleep_pc', ok: true });
-    return { reply: `Putting your system to sleep, ${settings.userName}.`, action: 'sleep_pc' };
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'power_confirm',
+      prompt: 'Put your Windows PC to sleep?',
+      execute: async () => {
+        await execFileAsync('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']);
+        appendHistory({ input, action: 'sleep_pc', ok: true });
+        return { reply: `Putting your system to sleep, ${settings.userName}.`, action: 'sleep_pc', verified: true };
+      }
+    });
+    return {
+      reply: `Permission needed: Put your PC to sleep? Click Allow or reply "yes" / "cancel".`,
+      action: 'awaiting_confirmation',
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+    };
   }
 
   if (/\b(mute|unmute)\b/.test(lower)) {
@@ -1565,12 +1745,22 @@ export async function processAssistantInput(rawInput, context = {}) {
         action: 'close_guard'
       };
     }
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: `Closing ${closeMatch[1].trim()}...` });
     const closed = await closeAppByName(closeMatch[1]);
     if (closed) {
+      await new Promise((r) => setTimeout(r, 350));
+      const stillRunning = await isProcessRunning(closed);
+      if (stillRunning) {
+        return {
+          reply: `Attempted to close ${closed}, but the process is still active, ${settings.userName}.`,
+          action: 'error',
+          verified: false
+        };
+      }
       appendHistory({ input, action: `close:${closed}`, ok: true });
-      return { reply: `Closed ${closed}, ${settings.userName}.`, action: `close:${closed}` };
+      return { reply: `Closed ${closed} and verified exit, ${settings.userName}.`, action: `close:${closed}`, verified: true };
     }
-    return { reply: `No running app matched "${closeMatch[1].trim()}", ${settings.userName}.`, action: 'close_miss' };
+    return { reply: `No running app matched "${closeMatch[1].trim()}", ${settings.userName}.`, action: 'close_miss', verified: false };
   }
 
   const timerSpec = parseTimerCommand(input);
@@ -1610,42 +1800,84 @@ export async function processAssistantInput(rawInput, context = {}) {
     return { reply: `Stopped screen share, ${settings.userName}.`, action: 'screen_share_stop', screenAction: 'stop', screenShareActive: false };
   }
 
+  const wantsActiveWindow = /\b(active|current|focused|selected|this)\s+(app|application|window)\b/.test(lower);
+  const captureScope = wantsActiveWindow ? 'active' : 'full';
+
   if (/\b(share\s+(?:my\s+)?screen|start\s+(?:the\s+)?screen\s*shar(e|ing)|turn\s+on\s+screen\s*shar(e|ing))\b/.test(lower)) {
-    screenShareActive = true;
-    try {
-      const b64 = await capturePcScreenBase64();
-      const vision = await analyzeScreenFrame(
-        b64,
-        'image/jpeg',
-        `Screen share just started. User said: "${input}". Briefly describe what is currently on the screen and offer to help or reply to it.`
-      );
+    const startShare = async () => {
+      screenShareActive = true;
+      const vision = await observeScreenWithContext({
+        scope: captureScope,
+        prompt: `Screen share just started. User said: "${input}". Briefly describe what is currently on the screen and offer to help or reply to it.`,
+        taskId
+      });
       return {
         reply: `${vision.reply} (Screen share is active — ask any follow-up or say "stop screen share".)`,
         action: 'screen_share_start',
         screenAction: 'start',
-        screenShareActive: true
+        screenShareActive: true,
+        activeWindow: vision.activeWindow || null,
+        verified: true
       };
+    };
+
+    if (!isScreenAuthorized(settings, context)) {
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'screen_permission',
+        prompt: 'Allow SIGMA to observe your screen for live screen awareness?',
+        execute: async () => {
+          grantScreenPermission({ persist: false });
+          return startShare();
+        }
+      });
+      return {
+        reply: `Permission needed: Allow SIGMA to observe your screen? Click Allow in the overlay or reply "yes" / "always allow".`,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+      };
+    }
+
+    try {
+      return await startShare();
     } catch (err) {
       return {
         reply: `Screen share is active, ${settings.userName}, though initial capture had an error (${err.message}).`,
         action: 'screen_share_start',
         screenAction: 'start',
-        screenShareActive: true
+        screenShareActive: true,
+        verified: false
       };
     }
   }
 
   const isScreenInspect =
-    /\b(see|look at|watch|view|read|check|scan|inspect|analyze|explain|debug|solve|answer|reply(?:\s+(?:to|for))?|what(?:'?s| is)\s+on)\s+(?:the\s+|my\s+|current\s+)?(?:pc\s+)?(?:screen|share|display)\b/.test(lower) ||
+    /\b(see|look at|watch|view|read|check|scan|inspect|analyze|explain|debug|solve|answer|reply(?:\s+(?:to|for))?|what(?:'?s| is)\s+on)\s+(?:(?:the|my|current|this|active|focused|selected|open|pc)\s+)*(?:screen|share|display|window|app)\b/.test(lower) ||
     /\b(see|look at|read|check|analyze|reply(?:\s+(?:to|for))?)\s+(?:to\s+)?my\s+share\b/.test(lower) ||
     /\b(what(?:'?s| is)\s+(?:on\s+)?(?:my\s+)?screen)\b/.test(lower);
   if (isScreenInspect) {
+    if (!isScreenAuthorized(settings, context)) {
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'screen_permission',
+        prompt: `Allow SIGMA to capture and analyze your ${captureScope === 'active' ? 'active application window' : 'current screen'}?`,
+        execute: async () => {
+          grantScreenPermission({ persist: false });
+          const vision = await observeScreenWithContext({ scope: captureScope, prompt: input, taskId });
+          return { ...vision, screenShareActive, verified: true };
+        }
+      });
+      return {
+        reply: `Permission needed: Allow SIGMA to inspect your screen? Click Allow or reply "yes" / "always allow".`,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+      };
+    }
     try {
-      const b64 = await capturePcScreenBase64();
-      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
-      return { ...vision, screenShareActive };
+      const vision = await observeScreenWithContext({ scope: captureScope, prompt: input, taskId });
+      return { ...vision, screenShareActive, verified: true };
     } catch (err) {
-      return { reply: `Could not capture your screen (${err.message}), ${settings.userName}.`, action: 'error', screenShareActive };
+      return { reply: `Could not capture your screen (${err.message}), ${settings.userName}.`, action: 'error', screenShareActive, verified: false };
     }
   }
 
@@ -1920,19 +2152,39 @@ export async function processAssistantInput(rawInput, context = {}) {
       }
     }
     try {
+      if (taskId) updateTask(taskId, { status: 'Working', progress: 45, currentAction: `Launching ${targetRaw}...` });
       const opened = await resolveAndOpenApp(targetRaw);
       if (opened) {
-        appendHistory({ input, action: `${opened.kind}:${opened.label}`, ok: true });
+        let verified = true;
+        let recoveryAttempted = false;
+        if (opened.kind === 'app' && opened.procHint) {
+          if (taskId) updateTask(taskId, { status: 'Working', progress: 78, currentAction: `Verifying ${opened.label} is running...` });
+          await new Promise((r) => setTimeout(r, 450));
+          verified = await isProcessRunning(opened.procHint);
+          if (!verified) {
+            recoveryAttempted = true;
+            if (taskId) updateTask(taskId, { status: 'Working', progress: 88, currentAction: `Retrying launch for ${opened.label}...` });
+            await runShellCommand(`cmd /c start "" "${targetRaw.replace(/"/g, '')}"`).catch(() => {});
+            await new Promise((r) => setTimeout(r, 550));
+            verified = await isProcessRunning(opened.procHint);
+          }
+        }
+        appendHistory({ input, action: `${opened.kind}:${opened.label}`, ok: verified });
         return {
-          reply: `${opened.kind === 'url' ? 'Opening' : 'Launching'} ${opened.label}, ${settings.userName}.`,
-          action: `${opened.kind}:${opened.label}`
+          reply: verified
+            ? `${opened.kind === 'url' ? 'Opening' : 'Launched and verified'} ${opened.label}, ${settings.userName}.`
+            : `Attempted to launch ${opened.label}, but could not confirm its process is running, ${settings.userName}.`,
+          action: verified ? `${opened.kind}:${opened.label}` : 'error',
+          verified,
+          recoveryAttempted
         };
       }
     } catch (err) {
-      return { reply: `I couldn't launch that app: ${err.message}`, action: 'error' };
+      return { reply: `I couldn't launch that app: ${err.message}`, action: 'error', verified: false };
     }
   }
 
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: 'Checking Sigma plugins...' });
   const pluginHit = await runPluginMatch(input, {
     ...context,
     settings,
@@ -1946,8 +2198,7 @@ export async function processAssistantInput(rawInput, context = {}) {
 
   if (screenShareActive) {
     try {
-      const b64 = await capturePcScreenBase64();
-      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
+      const vision = await observeScreenWithContext({ scope: 'full', prompt: input, taskId });
       return { ...vision, screenShareActive: true };
     } catch {
       // Fall through to normal Gemini chat if live capture fails
@@ -1955,6 +2206,7 @@ export async function processAssistantInput(rawInput, context = {}) {
   }
 
   if (settings.geminiApiKey) {
+    if (taskId) updateTask(taskId, { status: 'Thinking', progress: 65, currentAction: 'Reasoning with Gemini AI...' });
     try {
       const telemetry = await getTelemetry();
       const state = getState();
