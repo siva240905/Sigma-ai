@@ -140,16 +140,9 @@ async function handleLine(rawLine) {
     return;
   }
 
-  if (lower === 'orb') {
+  if (lower === 'orb' || lower === 'overlay') {
     await openHudInDesktopBrowser(port, 'orb');
     console.log(`${C.green}[SIGMA] Opened bottom-right Orb.${C.reset}`);
-    redrawPrompt();
-    return;
-  }
-
-  if (lower === 'overlay') {
-    await openHudInDesktopBrowser(port, 'overlay');
-    console.log(`${C.green}[SIGMA] Opened WPF overlay.${C.reset}`);
     redrawPrompt();
     return;
   }

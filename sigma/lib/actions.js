@@ -237,17 +237,6 @@ export async function openSafeUrl(rawUrl) {
 }
 
 export async function openHudInDesktopBrowser(port = 4242, mode = 'orb') {
-  const overlayScript = path.resolve(path.dirname(DATA_DIR), 'scripts', 'sigma-overlay.ps1');
-  if (mode === 'overlay' && fs.existsSync(overlayScript)) {
-    const ps = spawn(
-      'powershell.exe',
-      ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', overlayScript],
-      { detached: true, stdio: 'ignore', windowsHide: true }
-    );
-    ps.unref();
-    return 'sigma-overlay';
-  }
-
   const url = `http://127.0.0.1:${port}/`;
   if (mode !== 'tab') {
     await execFileAsync(
