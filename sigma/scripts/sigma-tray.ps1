@@ -9,22 +9,14 @@ $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\SigmaTrayIconMutex', [ref]$createdNew)
 if (-not $createdNew) {
   if ($ActivateOnStart) {
-    $overlayScript = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'scripts\sigma-overlay.ps1'
-    if (Test-Path $overlayScript) {
-      $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-overlay.ps1*' }
-      $hasLive = $false
-      foreach ($pr in $procs) {
-        $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue
-        if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { $hasLive = $true } else { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue }
-      }
-      if ($hasLive) {
-        try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4242/api/overlay/activate' -TimeoutSec 2 | Out-Null } catch {}
-      } else {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', "-STA -NoProfile -ExecutionPolicy Bypass -File `"$overlayScript`"")
-        $psi.CreateNoWindow = $true
-        $psi.UseShellExecute = $false
-        [void][System.Diagnostics.Process]::Start($psi)
-      }
+    Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
+    $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
+    if ($browser) {
+      Start-Process -FilePath $browser -ArgumentList '--app=http://127.0.0.1:4242/', '--window-size=260,260'
+    } else {
+      Start-Process 'http://127.0.0.1:4242/'
     }
   }
   exit 0
@@ -67,30 +59,13 @@ function Stop-SigmaServer {
 
 function Open-SigmaOrb {
   Start-SigmaServer
-  $overlayScript = Join-Path $rootDir 'scripts\sigma-overlay.ps1'
-  if (Test-Path $overlayScript) {
-    $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-overlay.ps1*' }
-    $hasLive = $false
-    foreach ($pr in $procs) {
-      $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue
-      if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { $hasLive = $true } else { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue }
-    }
-    if ($hasLive) {
-      try { Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/overlay/activate" -TimeoutSec 2 | Out-Null } catch {}
-    } else {
-      $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', "-STA -NoProfile -ExecutionPolicy Bypass -File `"$overlayScript`"")
-      $psi.CreateNoWindow = $true
-      $psi.UseShellExecute = $false
-      [void][System.Diagnostics.Process]::Start($psi)
-    }
-    return
-  }
+  Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
   $url = "http://127.0.0.1:$port/"
   $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
   if ($browser) {
-    Start-Process -FilePath $browser -ArgumentList "--app=$url", '--window-size=360,480'
+    Start-Process -FilePath $browser -ArgumentList "--app=$url", '--window-size=260,260'
   } else {
     Start-Process $url
   }
@@ -113,7 +88,7 @@ $notifyIcon.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
-$orbItem = New-Object System.Windows.Forms.ToolStripMenuItem('Activate Floating Overlay')
+$orbItem = New-Object System.Windows.Forms.ToolStripMenuItem('Activate Bottom-Right Orb')
 $orbItem.Font = New-Object System.Drawing.Font($orbItem.Font, [System.Drawing.FontStyle]::Bold)
 $orbItem.Add_Click({ Open-SigmaOrb })
 

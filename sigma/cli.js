@@ -140,16 +140,16 @@ async function handleLine(rawLine) {
     return;
   }
 
-  if (lower === 'orb' || lower === 'overlay') {
-    await openHudInDesktopBrowser(port, 'overlay');
-    console.log(`${C.green}[SIGMA] Activated Always-On-Top Floating Overlay.${C.reset}`);
+  if (lower === 'orb') {
+    await openHudInDesktopBrowser(port, 'orb');
+    console.log(`${C.green}[SIGMA] Opened bottom-right Orb.${C.reset}`);
     redrawPrompt();
     return;
   }
 
-  if (lower === 'orb web') {
-    await openHudInDesktopBrowser(port, 'orb');
-    console.log(`${C.green}[SIGMA] Opened web HUD.${C.reset}`);
+  if (lower === 'overlay') {
+    await openHudInDesktopBrowser(port, 'overlay');
+    console.log(`${C.green}[SIGMA] Opened WPF overlay.${C.reset}`);
     redrawPrompt();
     return;
   }

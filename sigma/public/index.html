@@ -8,51 +8,14 @@
   <link rel="stylesheet" href="/orb.css" />
 </head>
 <body>
-  <main class="hud-card" id="hudCard">
-    <header class="hud-head">
-      <div class="hud-brand">
-        <span class="status-dot" id="statusDot"></span>
-        <strong>SIGMA</strong>
-        <span class="status-pill" id="liveStatusPill">Idle</span>
-      </div>
-      <div class="hud-actions">
-        <select id="chatSelect" class="hud-select" title="Saved conversations"></select>
-        <button id="newChatBtn" class="hud-btn" title="Start new conversation">New</button>
-        <button id="compactToggleBtn" class="hud-btn" title="Compact / Expand">Compact</button>
-      </div>
-    </header>
-
-    <section class="orb-stage">
-      <button id="orbTriggerBtn" class="orb-trigger" title="Click to activate Sigma voice command">
-        <span class="hud-ring hud-ring-1"></span>
-        <span class="hud-ring hud-ring-2"></span>
-        <span class="hud-ring hud-ring-3"></span>
-        <canvas id="orbCanvas" width="160" height="160"></canvas>
-        <span id="orbLabel" class="orb-label">SIGMA</span>
-      </button>
-    </section>
-
-    <section class="task-box" id="taskBox">
-      <div class="task-row">
-        <span id="taskActionText" class="task-action">Ready on matte black HUD</span>
-        <span id="taskBadge" class="task-badge"></span>
-      </div>
-      <div class="progress-track">
-        <div id="taskProgressBar" class="progress-fill"></div>
-      </div>
-    </section>
-
-    <section class="reply-box" id="replyBox">SIGMA online. Speak or type a command.</section>
-
-    <section class="quick-row" id="quickRow">
-      <button id="voiceBtn" class="hud-btn">Voice</button>
-      <button id="screenBtn" class="hud-btn">See Screen</button>
-    </section>
-
-    <form id="cmdForm" class="cmd-form">
-      <input id="cmdInput" type="text" placeholder="Ask Sigma or run a command..." autocomplete="off" />
-      <button type="submit" class="silver-btn">Send</button>
-    </form>
+  <main class="orb-stage">
+    <button id="orbTriggerBtn" class="orb-trigger" title="Click to activate Sigma voice command">
+      <span class="hud-ring hud-ring-1"></span>
+      <span class="hud-ring hud-ring-2"></span>
+      <span class="hud-ring hud-ring-3"></span>
+      <canvas id="orbCanvas" width="240" height="240"></canvas>
+      <span id="orbLabel" class="orb-label">SIGMA</span>
+    </button>
   </main>
 
   <script type="module" src="/orb.js"></script>
