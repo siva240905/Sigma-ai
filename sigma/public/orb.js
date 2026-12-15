@@ -12,6 +12,8 @@ const taskBadge = document.getElementById('taskBadge');
 const taskProgressBar = document.getElementById('taskProgressBar');
 const replyBox = document.getElementById('replyBox');
 const compactToggleBtn = document.getElementById('compactToggleBtn');
+const chatSelect = document.getElementById('chatSelect');
+const newChatBtn = document.getElementById('newChatBtn');
 const voiceBtn = document.getElementById('voiceBtn');
 const screenBtn = document.getElementById('screenBtn');
 const cmdForm = document.getElementById('cmdForm');
@@ -28,6 +30,7 @@ let clapTimer = null;
 let clapActive = false;
 let muteUntil = 0;
 let screenShareActive = false;
+let activeConversationId = '';
 
 function idleLabel() {
   return screenShareActive ? 'SHARING' : 'SIGMA';
@@ -124,6 +127,30 @@ function closeOrbWindow() {
   try { window.close(); } catch {}
 }
 
+async function refreshConversations() {
+  try {
+    const data = await api('/api/conversations');
+    if (chatSelect && Array.isArray(data.conversations)) {
+      chatSelect.innerHTML = '';
+      for (const c of data.conversations) {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = `${c.title} (${c.messageCount})`;
+        if (data.activeConversation && c.id === data.activeConversation.id) opt.selected = true;
+        chatSelect.appendChild(opt);
+      }
+    }
+    if (data.activeConversation) activeConversationId = data.activeConversation.id;
+    if (replyBox && Array.isArray(data.messages) && data.messages.length) {
+      replyBox.textContent = data.messages
+        .slice(-8)
+        .map((m) => `[${m.role === 'user' ? 'You' : 'SIGMA'}] ${m.content}`)
+        .join('\n\n');
+      replyBox.scrollTop = replyBox.scrollHeight;
+    }
+  } catch {}
+}
+
 async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
@@ -131,19 +158,27 @@ async function runCommand(text) {
   if (taskActionText) taskActionText.textContent = `Running: ${cmd}`;
   if (taskProgressBar) taskProgressBar.style.width = '25%';
   try {
-    const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
+    const res = await api('/api/command', {
+      method: 'POST',
+      body: JSON.stringify({ input: cmd, source: 'orb', conversationId: activeConversationId })
+    });
+    if (res.conversationId) activeConversationId = res.conversationId;
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
     if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
-    if (replyBox && res.reply) replyBox.textContent = res.reply;
+    if (replyBox && res.reply) {
+      const prev = replyBox.textContent && !replyBox.textContent.startsWith('SIGMA online.') ? `${replyBox.textContent}\n\n` : '';
+      replyBox.textContent = `${prev}[You] ${cmd}\n\n[SIGMA] ${res.reply}`.slice(-6000);
+      replyBox.scrollTop = replyBox.scrollHeight;
+    }
     if (taskProgressBar) taskProgressBar.style.width = '100%';
     if (taskBadge) taskBadge.textContent = res.verified === false ? 'ERROR' : 'VERIFIED';
     if (res.shutdownSigma) {
-      speak(res.reply, () => setTimeout(closeOrbWindow, 250));
+      speak(res.spokenReply || res.reply, () => setTimeout(closeOrbWindow, 250));
       setTimeout(closeOrbWindow, 1400);
       return;
     }
-    speak(res.reply);
+    speak(res.spokenReply || res.reply);
   } catch {
     setOrbState('idle', 'OFFLINE');
     if (replyBox) replyBox.textContent = 'Sigma server is offline. Please start Sigma.';
@@ -250,6 +285,19 @@ compactToggleBtn?.addEventListener('click', () => {
   const isCompact = hudCard.classList.toggle('compact');
   compactToggleBtn.textContent = isCompact ? 'Expand' : 'Compact';
 });
+newChatBtn?.addEventListener('click', async () => {
+  const d = await api('/api/conversations', { method: 'POST', body: JSON.stringify({ action: 'new' }) }).catch(() => null);
+  if (d?.activeConversation) {
+    activeConversationId = d.activeConversation.id;
+    if (replyBox) replyBox.textContent = 'New conversation started.';
+    refreshConversations();
+  }
+});
+chatSelect?.addEventListener('change', async () => {
+  if (!chatSelect.value) return;
+  await api('/api/conversations', { method: 'POST', body: JSON.stringify({ action: 'switch', id: chatSelect.value }) }).catch(() => null);
+  refreshConversations();
+});
 cmdForm?.addEventListener('submit', (e) => {
   e.preventDefault();
   const val = cmdInput.value.trim();
@@ -276,12 +324,14 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   initVoices();
   initVoice();
   settings = await api('/api/settings').catch(() => settings);
+  await refreshConversations();
   if (settings.clapWakeEnabled) {
     startClap();
   }
   try {
     const events = new EventSource('/api/events?role=orb');
     events.addEventListener('ready', () => setOrbState('idle', 'SIGMA'));
+    events.addEventListener('conversation', () => refreshConversations());
     events.addEventListener('status', (e) => {
       try {
         const d = JSON.parse(e.data);

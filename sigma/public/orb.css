@@ -65,6 +65,23 @@ body {
   color: var(--muted);
 }
 
+.hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-select {
+  max-width: 118px;
+  background: #171717;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 3px 6px;
+  font-size: 10.5px;
+  outline: none;
+}
+
 .hud-btn {
   background: #171717;
   color: var(--fg);

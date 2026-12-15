@@ -31,6 +31,18 @@ import {
   resolveConfirmation,
   updateTask
 } from './task-monitor.js';
+import {
+  buildContextForGemini,
+  buildSpokenSummary,
+  ensureMemoryInitialized,
+  getConversationOverview,
+  getMemoryStats,
+  listConversationRecords,
+  recordTurn,
+  searchLongTermMemories,
+  startNewConversationSession,
+  switchConversationSession
+} from './context-engine.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -539,12 +551,13 @@ function sendSmsToPhone(targetQuery, message = '', { returnDirectly = false } = 
 
 export function clearConversationMemory() {
   conversationMemory = [];
+  return startNewConversationSession('New Conversation');
 }
 
 function pushMemory(role, text) {
   conversationMemory.push({ role, parts: [{ text }] });
-  if (conversationMemory.length > 16) {
-    conversationMemory = conversationMemory.slice(-16);
+  if (conversationMemory.length > 24) {
+    conversationMemory = conversationMemory.slice(-24);
   }
 }
 
@@ -713,10 +726,15 @@ async function postGeminiWithFallback(settings, body) {
   throw new Error(`Gemini error (${lastStatus}): ${String(lastMessage).slice(0, 120)}`);
 }
 
-async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false } = {}) {
+async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false, preContext = null } = {}) {
   if (!settings.geminiApiKey) return null;
   const profile = getProfile();
   const profileLine = profile?.summaryText ? `User personal profile & preferences: ${profile.summaryText}` : '';
+  const isCodingOrFollowUp = Boolean(
+    preContext?.analysis?.isCodingFollowUp ||
+      preContext?.analysis?.isContinue ||
+      /\b(code|html|css|js|javascript|python|react|node|sql|page|component|script|function|api|bug|error|ui|animation|responsive|theme)\b/i.test(message)
+  );
 
   const systemPrompt = [
     isMobile
@@ -741,15 +759,21 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
       .slice(0, 8)
       .map((c) => `${c.name}${c.email ? `<${c.email}>` : ''}${c.phone ? `[${c.phone}]` : ''}`)
       .join('; ') || 'none'}.`,
-    `Respond in JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
-    `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep replies crisp (1-3 sentences) and suitable for voice synthesis.`
-  ].join('\n');
+    preContext?.workingMemoryText ? `=== CONTINUOUS CONVERSATION & LONG-TERM MEMORY ===\n${preContext.workingMemoryText}` : '',
+    preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
+    `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
+    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    isCodingOrFollowUp
+      ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
+      : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
+  ].filter(Boolean).join('\n');
 
+  const turns = preContext?.historyTurns?.length ? preContext.historyTurns : conversationMemory;
   const payload = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
-    contents: [...conversationMemory, { role: 'user', parts: [{ text: message }] }],
+    contents: [...turns, { role: 'user', parts: [{ text: message }] }],
     generationConfig: {
-      temperature: 0.6,
+      temperature: 0.55,
       responseMimeType: 'application/json'
     }
   };
@@ -1285,8 +1309,17 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
 export async function processAssistantInput(rawInput, context = {}) {
   const rawTrimmed = String(rawInput || '').trim();
   const settings = getSettings();
+  const activeConv = context?.conversationId
+    ? getConversationOverview(context.conversationId).conversation
+    : ensureMemoryInitialized();
+
   if (!rawTrimmed) {
-    return { reply: `Ready when you are, ${settings.userName}.`, action: null };
+    return {
+      reply: `Ready when you are, ${settings.userName}.`,
+      action: null,
+      conversationId: activeConv.id,
+      conversationTitle: activeConv.title
+    };
   }
 
   const lowerRaw = rawTrimmed.toLowerCase().replace(/[.!?]+$/, '').trim();
@@ -1294,18 +1327,50 @@ export async function processAssistantInput(rawInput, context = {}) {
   if (pendingConfirm && /^(?:yes|y|allow|allow once|always allow|confirm|proceed|ok|okay|do it)$/i.test(lowerRaw)) {
     const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /always/i.test(lowerRaw);
     if (pendingConfirm.kind === 'screen_permission') grantScreenPermission({ persist: alwaysScreen });
-    return resolveConfirmation(pendingConfirm.id, true);
+    const res = await resolveConfirmation(pendingConfirm.id, true);
+    if (res?.reply) {
+      recordTurn({
+        conversationId: activeConv.id,
+        userInput: rawTrimmed,
+        assistantReply: res.reply,
+        action: res.action || 'confirmed',
+        isFollowUp: true,
+        verified: res.verified !== false
+      });
+    }
+    return { ...res, conversationId: activeConv.id, conversationTitle: activeConv.title };
   }
   if (pendingConfirm && /^(?:no|n|cancel|deny|abort|stop|don't|do not)$/i.test(lowerRaw)) {
-    return resolveConfirmation(pendingConfirm.id, false);
+    const res = await resolveConfirmation(pendingConfirm.id, false);
+    return { ...res, conversationId: activeConv.id, conversationTitle: activeConv.title };
   }
 
+  const preContext = buildContextForGemini(rawTrimmed, activeConv.id);
   const task = createTask(rawTrimmed, context?.source || 'overlay');
   try {
-    const result = await executeAssistantCommand(rawTrimmed, { ...context, taskId: task.id });
-    if (result?.action === 'awaiting_confirmation') {
-      return { ...result, taskId: task.id };
+    let commandInput = rawTrimmed;
+    if (
+      preContext.analysis.isRepeatSame &&
+      preContext.analysis.referencedAction?.input &&
+      !preContext.analysis.hasPriorCode &&
+      !/^(?:do the same|same thing|repeat that|repeat it|run that again|try again|same again)$/i.test(
+        preContext.analysis.referencedAction.input
+      )
+    ) {
+      commandInput = preContext.analysis.referencedAction.input;
     }
+
+    const result = await executeAssistantCommand(commandInput, {
+      ...context,
+      taskId: task.id,
+      conversationId: activeConv.id,
+      preContext
+    });
+
+    if (result?.action === 'awaiting_confirmation') {
+      return { ...result, taskId: task.id, conversationId: activeConv.id, conversationTitle: activeConv.title };
+    }
+
     const isErr = result?.action === 'error' || result?.verified === false;
     completeTask(task.id, {
       reply: result?.reply || '',
@@ -1314,7 +1379,32 @@ export async function processAssistantInput(rawInput, context = {}) {
       recoveryAttempted: Boolean(result?.recoveryAttempted),
       currentAction: isErr ? 'Action failed verification' : `Completed (${result?.action || 'ok'})`
     });
-    return { ...result, taskId: task.id, verified: isErr ? false : result?.verified !== false };
+
+    let convAfter = activeConv;
+    if (!['new_chat', 'switch_chat'].includes(result?.action || '') && result?.reply) {
+      convAfter =
+        recordTurn({
+          conversationId: activeConv.id,
+          userInput: rawTrimmed,
+          assistantReply: result.reply,
+          action: result.action || '',
+          isFollowUp: preContext.analysis.isFollowUp,
+          verified: isErr ? false : result?.verified !== false,
+          error: isErr ? result?.reply : ''
+        }) || activeConv;
+    } else if (result?.conversationId) {
+      convAfter = { id: result.conversationId, title: result.conversationTitle || activeConv.title };
+    }
+
+    return {
+      ...result,
+      spokenReply: result?.spokenReply || buildSpokenSummary(result?.reply || ''),
+      taskId: task.id,
+      verified: isErr ? false : result?.verified !== false,
+      conversationId: convAfter.id,
+      conversationTitle: convAfter.title,
+      isFollowUp: preContext.analysis.isFollowUp
+    };
   } catch (err) {
     completeTask(task.id, {
       reply: `Task failed: ${err.message}`,
@@ -1322,7 +1412,23 @@ export async function processAssistantInput(rawInput, context = {}) {
       error: err.message,
       currentAction: `Error: ${err.message}`
     });
-    return { reply: `Error: ${err.message}`, action: 'error', taskId: task.id, verified: false };
+    recordTurn({
+      conversationId: activeConv.id,
+      userInput: rawTrimmed,
+      assistantReply: `Error: ${err.message}`,
+      action: 'error',
+      isFollowUp: preContext.analysis.isFollowUp,
+      verified: false,
+      error: err.message
+    });
+    return {
+      reply: `Error: ${err.message}`,
+      action: 'error',
+      taskId: task.id,
+      verified: false,
+      conversationId: activeConv.id,
+      conversationTitle: activeConv.title
+    };
   }
 }
 
@@ -1353,6 +1459,61 @@ async function executeAssistantCommand(rawInput, context = {}) {
   if (wakeStripped && wakeStripped !== input) {
     input = wakeStripped;
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+  }
+
+  if (/^(?:new\s+chat|new\s+conversation|start\s+(?:a\s+)?(?:new|fresh)\s+(?:chat|conversation))$/i.test(lower)) {
+    const nextConv = startNewConversationSession('New Conversation');
+    return {
+      reply: `Started a fresh conversation (${nextConv.title}), ${settings.userName}. Your previous conversations remain saved in SQLite memory.`,
+      action: 'new_chat',
+      conversationId: nextConv.id,
+      conversationTitle: nextConv.title
+    };
+  }
+
+  if (/^(?:list\s+chats|show\s+chats|chat\s+history|my\s+conversations|list\s+conversations|saved\s+chats)$/i.test(lower)) {
+    const list = listConversationRecords(10);
+    const reply = list.length
+      ? `Saved Conversations:\n${list.map((c, i) => `${i + 1}. ${c.isActive ? '[ACTIVE] ' : ''}${c.title} (${c.messageCount} msgs)`).join('\n')}\nSay "continue chat <number or name>" to restore one.`
+      : 'No saved conversations yet.';
+    return { reply, action: 'list_chats', conversations: list };
+  }
+
+  const switchChatMatch = input.match(/^(?:continue|resume|reopen|open|switch to)\s+(?:chat|conversation)\s+(.+)$/i);
+  if (switchChatMatch) {
+    const switched = switchConversationSession(switchChatMatch[1]);
+    if (!switched) {
+      return { reply: `Couldn't find a saved conversation matching "${switchChatMatch[1].trim()}".`, action: 'switch_chat_miss' };
+    }
+    const overview = getConversationOverview(switched.id);
+    const lastTurn = overview.messages.slice(-1)[0];
+    return {
+      reply: `Restored conversation "${switched.title}" (${overview.messages.length} msgs)${switched.projectName ? ` for project "${switched.projectName}"` : ''}.${switched.summary ? ` ${switched.summary}` : ''}${lastTurn ? '' : ' Ready to continue!'}`,
+      action: 'switch_chat',
+      conversationId: switched.id,
+      conversationTitle: switched.title
+    };
+  }
+
+  if (/^(?:what do you remember|memory status|show memory|my memory)$/i.test(lower)) {
+    const stats = getMemoryStats();
+    const conv = context?.preContext?.conversation || ensureMemoryInitialized();
+    const mems = searchLongTermMemories('', { limit: 5 });
+    return {
+      reply: `SQLite Memory: ${stats.conversations} chats, ${stats.messages} messages, ${stats.longTermMemories} long-term facts. Active chat: "${conv.title}"${conv.projectName ? ` (Project: ${conv.projectName})` : ''}. Recent facts: ${mems.map((m) => `[${m.category}] ${m.key_topic}`).join('; ') || 'none'}.`,
+      action: 'memory_status'
+    };
+  }
+
+  const searchMemMatch = input.match(/^(?:search memory|recall|remember about)\s+(.+)$/i);
+  if (searchMemMatch) {
+    const hits = searchLongTermMemories(searchMemMatch[1], { limit: 5 });
+    return {
+      reply: hits.length
+        ? `Memory matches for "${searchMemMatch[1].trim()}":\n${hits.map((h) => `- [${h.category}] ${h.key_topic}: ${h.content.slice(0, 140)}`).join('\n')}`
+        : `No long-term memory matched "${searchMemMatch[1].trim()}" yet.`,
+      action: 'memory_search'
+    };
   }
 
   if (/^(?:allow|grant|enable)\s+(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?$/i.test(lower)) {
@@ -2184,16 +2345,18 @@ async function executeAssistantCommand(rawInput, context = {}) {
     }
   }
 
-  if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: 'Checking Sigma plugins...' });
-  const pluginHit = await runPluginMatch(input, {
-    ...context,
-    settings,
-    isMobile,
-    askGemini: (prompt) => askGeminiText(prompt, settings)
-  });
-  if (pluginHit) {
-    appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
-    return pluginHit;
+  if (!context?.preContext?.analysis?.isCodingFollowUp) {
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: 'Checking Sigma plugins...' });
+    const pluginHit = await runPluginMatch(input, {
+      ...context,
+      settings,
+      isMobile,
+      askGemini: (prompt) => askGeminiText(prompt, settings)
+    });
+    if (pluginHit) {
+      appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
+      return pluginHit;
+    }
   }
 
   if (screenShareActive) {
@@ -2210,7 +2373,10 @@ async function executeAssistantCommand(rawInput, context = {}) {
     try {
       const telemetry = await getTelemetry();
       const state = getState();
-      const ai = await callGeminiIfConfigured(input, settings, telemetry, state, { isMobile });
+      const ai = await callGeminiIfConfigured(input, settings, telemetry, state, {
+        isMobile,
+        preContext: context?.preContext || null
+      });
       if (ai && ai.reply) {
         const execResult = await executeStructuredAction(ai.action, { isMobile });
         appendHistory({ input, action: execResult.tag || 'gemini', ok: true });

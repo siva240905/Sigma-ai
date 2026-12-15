@@ -124,6 +124,16 @@ $baseUrl = "http://127.0.0.1:$Port"
           </StackPanel>
         </Grid>
 
+        <!-- Conversation Session Bar -->
+        <Grid Margin="0,0,0,7">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <ComboBox x:Name="ChatPicker" Background="#151515" Foreground="#E5E5E5" BorderBrush="#2A2A2A" BorderThickness="1" FontSize="11" Height="25" Padding="6,2" ToolTip="Switch / Reopen saved conversation"/>
+          <Button x:Name="BtnNewChat" Grid.Column="1" Content="New Chat" Style="{StaticResource IconBtn}" Margin="6,0,0,0" ToolTip="Start isolated new conversation"/>
+        </Grid>
+
         <!-- Task Monitor Strip -->
         <Border Background="#121212" BorderBrush="#242424" BorderThickness="1" CornerRadius="9" Padding="9,7" Margin="0,0,0,8">
           <StackPanel>
@@ -139,11 +149,9 @@ $baseUrl = "http://127.0.0.1:$Port"
           </StackPanel>
         </Border>
 
-        <!-- Reply & Screen Awareness Output -->
-        <Border x:Name="ReplyPanel" Background="#121212" BorderBrush="#242424" BorderThickness="1" CornerRadius="9" Padding="9" Margin="0,0,0,8" MaxHeight="145">
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <TextBlock x:Name="ReplyText" Text="SIGMA online. Type or speak a command, or click See Screen." Foreground="#F5F5F5" FontSize="12" TextWrapping="Wrap" LineHeight="17"/>
-          </ScrollViewer>
+        <!-- Reply & Screen Awareness Output (Selectable for Code & Multi-Turn Context) -->
+        <Border x:Name="ReplyPanel" Background="#121212" BorderBrush="#242424" BorderThickness="1" CornerRadius="9" Padding="8" Margin="0,0,0,8" MaxHeight="165">
+          <TextBox x:Name="ReplyText" Text="SIGMA online. Type or speak a command, or click See Screen." IsReadOnly="True" Background="Transparent" Foreground="#F5F5F5" BorderThickness="0" FontSize="11.5" FontFamily="Segoe UI" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" AcceptsReturn="True"/>
         </Border>
 
         <!-- Extra Details Section (Expanded Only) -->
@@ -234,6 +242,8 @@ $BtnActiveWin = $win.FindName('BtnActiveWin')
 $BtnStatus = $win.FindName('BtnStatus')
 $BtnMiniVoice = $win.FindName('BtnMiniVoice')
 $BtnRestore = $win.FindName('BtnRestore')
+$ChatPicker = $win.FindName('ChatPicker')
+$BtnNewChat = $win.FindName('BtnNewChat')
 $InputBox = $win.FindName('InputBox')
 $BtnSend = $win.FindName('BtnSend')
 
@@ -243,6 +253,8 @@ $state = [hashtable]::Synchronized(@{
   isListening = $false
   ttsEnabled = $true
   hasElevenLabs = $false
+  activeConversationId = ''
+  suppressPickerEvent = $false
   pendingConfirmId = ''
   pendingConfirmKind = ''
   closingIntent = $false
@@ -397,6 +409,85 @@ function Show-ConfirmationPrompt([string]$id, [string]$kind, [string]$prompt) {
   })
 }
 
+function Sync-ConversationsUi($convs, $msgs, $activeConv) {
+  $win.Dispatcher.Invoke([Action]{
+    $state.suppressPickerEvent = $true
+    try {
+      $ChatPicker.Items.Clear()
+      $selIdx = 0
+      $i = 0
+      foreach ($cv in $convs) {
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = "$($cv.title) ($($cv.messageCount))"
+        $item.Tag = [string]$cv.id
+        [void]$ChatPicker.Items.Add($item)
+        if ($activeConv -and $cv.id -eq $activeConv.id) { $selIdx = $i }
+        $i++
+      }
+      if ($ChatPicker.Items.Count -gt 0) { $ChatPicker.SelectedIndex = $selIdx }
+      if ($activeConv) { $state.activeConversationId = [string]$activeConv.id }
+      if ($msgs -and $msgs.Count -gt 0) {
+        $lines = @()
+        foreach ($m in ($msgs | Select-Object -Last 8)) {
+          $who = if ($m.role -eq 'user') { 'You' } else { 'SIGMA' }
+          $lines += "[$who] $($m.content)"
+        }
+        $ReplyText.Text = ($lines -join "`n`n")
+        $ReplyText.ScrollToEnd()
+      } else {
+        $ReplyText.Text = 'New conversation ready. Ask SIGMA anything or start a coding task.'
+      }
+      if ($activeConv -and $activeConv.projectName) {
+        $ExpandedMetaText.Text = "Project: $($activeConv.projectName) [$($activeConv.projectTech)]`nFiles: $(($activeConv.projectFiles -join ', '))"
+      }
+    } finally {
+      $state.suppressPickerEvent = $false
+    }
+  })
+}
+
+function Load-ConversationsFromServer {
+  $null = Start-BgJob -Script {
+    param($win, $state, $baseUrl, $ChatPicker, $ReplyText, $ExpandedMetaText)
+    try {
+      $c = New-Object System.Net.Http.HttpClient
+      $data = ($c.GetStringAsync("$baseUrl/api/conversations").Result) | ConvertFrom-Json
+      $c.Dispose()
+      $win.Dispatcher.Invoke([Action]{
+        $state.suppressPickerEvent = $true
+        try {
+          $ChatPicker.Items.Clear()
+          $selIdx = 0; $i = 0
+          foreach ($cv in $data.conversations) {
+            $item = New-Object System.Windows.Controls.ComboBoxItem
+            $item.Content = "$($cv.title) ($($cv.messageCount))"
+            $item.Tag = [string]$cv.id
+            [void]$ChatPicker.Items.Add($item)
+            if ($data.activeConversation -and $cv.id -eq $data.activeConversation.id) { $selIdx = $i }
+            $i++
+          }
+          if ($ChatPicker.Items.Count -gt 0) { $ChatPicker.SelectedIndex = $selIdx }
+          if ($data.activeConversation) { $state.activeConversationId = [string]$data.activeConversation.id }
+          if ($data.messages -and $data.messages.Count -gt 0) {
+            $lines = @()
+            foreach ($m in ($data.messages | Select-Object -Last 8)) {
+              $who = if ($m.role -eq 'user') { 'You' } else { 'SIGMA' }
+              $lines += "[$who] $($m.content)"
+            }
+            $ReplyText.Text = ($lines -join "`n`n")
+            $ReplyText.ScrollToEnd()
+          }
+          if ($data.activeConversation -and $data.activeConversation.projectName) {
+            $ExpandedMetaText.Text = "Project: $($data.activeConversation.projectName) [$($data.activeConversation.projectTech)]`nFiles: $(($data.activeConversation.projectFiles -join ', '))"
+          }
+        } finally {
+          $state.suppressPickerEvent = $false
+        }
+      })
+    } catch {}
+  } -ArgsList @($win, $state, $baseUrl, $ChatPicker, $ReplyText, $ExpandedMetaText)
+}
+
 function Hide-ConfirmationPrompt {
   $win.Dispatcher.Invoke([Action]{
     $state.pendingConfirmId = ''
@@ -436,7 +527,7 @@ function Invoke-SigmaCommand([string]$cmdText, [bool]$screenAuth = $false) {
     try {
       $c = New-Object System.Net.Http.HttpClient
       $c.Timeout = [TimeSpan]::FromSeconds(45)
-      $body = (@{ input = $trimmed; source = 'overlay'; screenAuthorized = $screenAuth } | ConvertTo-Json -Compress)
+      $body = (@{ input = $trimmed; source = 'overlay'; screenAuthorized = $screenAuth; conversationId = $state.activeConversationId } | ConvertTo-Json -Compress)
       $content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
       $resp = $c.PostAsync("$baseUrl/api/command", $content).Result
       $raw = $resp.Content.ReadAsStringAsync().Result
@@ -446,7 +537,14 @@ function Invoke-SigmaCommand([string]$cmdText, [bool]$screenAuth = $false) {
       if ($null -ne $json.hasElevenLabsVoice) { $state.hasElevenLabs = [bool]$json.hasElevenLabsVoice }
 
       $win.Dispatcher.Invoke([Action]{
-        if ($json.reply) { $ReplyText.Text = [string]$json.reply }
+        if ($json.conversationId) { $state.activeConversationId = [string]$json.conversationId }
+        if ($json.reply) {
+          $prev = if ($ReplyText.Text -and $ReplyText.Text -notlike 'SIGMA online.*' -and $ReplyText.Text -notlike 'New conversation ready.*') { $ReplyText.Text + "`n`n" } else { '' }
+          $updated = "$prev[You] $trimmed`n`n[SIGMA] $($json.reply)"
+          if ($updated.Length -gt 8000) { $updated = $updated.Substring($updated.Length - 8000) }
+          $ReplyText.Text = $updated
+          $ReplyText.ScrollToEnd()
+        }
         if ($json.action -eq 'awaiting_confirmation' -and $json.pendingConfirmation) {
           $state.pendingConfirmId = [string]$json.pendingConfirmation.id
           $state.pendingConfirmKind = [string]$json.pendingConfirmation.kind
@@ -477,7 +575,8 @@ function Invoke-SigmaCommand([string]$cmdText, [bool]$screenAuth = $false) {
       })
 
       if ($state.ttsEnabled -and $json.reply) {
-        $spoken = ([string]$json.reply -replace 'https?://\S+', 'link' -replace '[*_`#]', '').Trim()
+        $voiceText = if ($json.spokenReply) { [string]$json.spokenReply } else { [string]$json.reply }
+        $spoken = ($voiceText -replace 'https?://\S+', 'link' -replace '[*_`#]', '').Trim()
         if ($spoken.Length -gt 600) { $spoken = $spoken.Substring(0, 600) }
         $playedEl = $false
         if ($state.hasElevenLabs -and $spoken) {
@@ -535,7 +634,14 @@ function Send-ConfirmationChoice([bool]$approved, [bool]$alwaysAllow = $false) {
       $json = $resp.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       $c.Dispose()
       $win.Dispatcher.Invoke([Action]{
-        if ($json.reply) { $ReplyText.Text = [string]$json.reply }
+        if ($json.conversationId) { $state.activeConversationId = [string]$json.conversationId }
+        if ($json.reply) {
+          $prev = if ($ReplyText.Text -and $ReplyText.Text -notlike 'SIGMA online.*' -and $ReplyText.Text -notlike 'New conversation ready.*') { $ReplyText.Text + "`n`n" } else { '' }
+          $updated = "$prev[You] $trimmed`n`n[SIGMA] $($json.reply)"
+          if ($updated.Length -gt 8000) { $updated = $updated.Substring($updated.Length - 8000) }
+          $ReplyText.Text = $updated
+          $ReplyText.ScrollToEnd()
+        }
         $TaskProgress.Value = 100
         if ($approved -and $json.verified -ne $false) {
           $StatusText.Text = 'Task Completed'; $MiniText.Text = 'SIGMA - Task Completed'
@@ -568,7 +674,14 @@ function Observe-ScreenNow([string]$scope) {
       $json = $resp.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       $c.Dispose()
       $win.Dispatcher.Invoke([Action]{
-        if ($json.reply) { $ReplyText.Text = [string]$json.reply }
+        if ($json.conversationId) { $state.activeConversationId = [string]$json.conversationId }
+        if ($json.reply) {
+          $prev = if ($ReplyText.Text -and $ReplyText.Text -notlike 'SIGMA online.*' -and $ReplyText.Text -notlike 'New conversation ready.*') { $ReplyText.Text + "`n`n" } else { '' }
+          $updated = "$prev[You] $trimmed`n`n[SIGMA] $($json.reply)"
+          if ($updated.Length -gt 8000) { $updated = $updated.Substring($updated.Length - 8000) }
+          $ReplyText.Text = $updated
+          $ReplyText.ScrollToEnd()
+        }
         $TaskProgress.Value = 100
         $winTitle = if ($json.activeWindow -and $json.activeWindow.title) { "$($json.activeWindow.processName): $($json.activeWindow.title)" } else { 'Screen inspected' }
         $StatusText.Text = 'Task Completed'; $MiniText.Text = 'SIGMA - Task Completed'
@@ -728,6 +841,74 @@ $BtnConfirmAllow.Add_Click({ Send-ConfirmationChoice $true $false })
 $BtnConfirmAlways.Add_Click({ Send-ConfirmationChoice $true $true })
 $BtnConfirmCancel.Add_Click({ Send-ConfirmationChoice $false $false })
 
+$BtnNewChat.Add_Click({
+  $null = Start-BgJob -Script {
+    param($win, $state, $baseUrl, $ChatPicker, $ReplyText, $ExpandedMetaText)
+    try {
+      $c = New-Object System.Net.Http.HttpClient
+      $content = New-Object System.Net.Http.StringContent('{"action":"new"}', [System.Text.Encoding]::UTF8, 'application/json')
+      $raw = ($c.PostAsync("$baseUrl/api/conversations", $content).Result).Content.ReadAsStringAsync().Result
+      $c.Dispose()
+      $data = $raw | ConvertFrom-Json
+      $win.Dispatcher.Invoke([Action]{
+        $state.suppressPickerEvent = $true
+        try {
+          $ChatPicker.Items.Clear()
+          $selIdx = 0; $i = 0
+          foreach ($cv in $data.conversations) {
+            $item = New-Object System.Windows.Controls.ComboBoxItem
+            $item.Content = "$($cv.title) ($($cv.messageCount))"
+            $item.Tag = [string]$cv.id
+            [void]$ChatPicker.Items.Add($item)
+            if ($data.activeConversation -and $cv.id -eq $data.activeConversation.id) { $selIdx = $i }
+            $i++
+          }
+          if ($ChatPicker.Items.Count -gt 0) { $ChatPicker.SelectedIndex = $selIdx }
+          if ($data.activeConversation) { $state.activeConversationId = [string]$data.activeConversation.id }
+          $ReplyText.Text = 'New conversation started. Context is clean and isolated.'
+          $ExpandedMetaText.Text = 'New session.'
+        } finally { $state.suppressPickerEvent = $false }
+      })
+    } catch {}
+  } -ArgsList @($win, $state, $baseUrl, $ChatPicker, $ReplyText, $ExpandedMetaText)
+})
+
+$ChatPicker.Add_SelectionChanged({
+  if ($state.suppressPickerEvent) { return }
+  $sel = $ChatPicker.SelectedItem
+  if (-not $sel -or -not $sel.Tag) { return }
+  $targetId = [string]$sel.Tag
+  if ($targetId -eq $state.activeConversationId) { return }
+  $null = Start-BgJob -Script {
+    param($win, $state, $baseUrl, $targetId, $ReplyText, $ExpandedMetaText)
+    try {
+      $c = New-Object System.Net.Http.HttpClient
+      $body = (@{ action = 'switch'; id = $targetId } | ConvertTo-Json -Compress)
+      $content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
+      $raw = ($c.PostAsync("$baseUrl/api/conversations", $content).Result).Content.ReadAsStringAsync().Result
+      $c.Dispose()
+      $data = $raw | ConvertFrom-Json
+      $win.Dispatcher.Invoke([Action]{
+        if ($data.activeConversation) { $state.activeConversationId = [string]$data.activeConversation.id }
+        if ($data.messages -and $data.messages.Count -gt 0) {
+          $lines = @()
+          foreach ($m in ($data.messages | Select-Object -Last 8)) {
+            $who = if ($m.role -eq 'user') { 'You' } else { 'SIGMA' }
+            $lines += "[$who] $($m.content)"
+          }
+          $ReplyText.Text = ($lines -join "`n`n")
+          $ReplyText.ScrollToEnd()
+        } else {
+          $ReplyText.Text = "Restored empty conversation."
+        }
+        if ($data.activeConversation -and $data.activeConversation.projectName) {
+          $ExpandedMetaText.Text = "Project: $($data.activeConversation.projectName) [$($data.activeConversation.projectTech)]`nFiles: $(($data.activeConversation.projectFiles -join ', '))"
+        }
+      })
+    } catch {}
+  } -ArgsList @($win, $state, $baseUrl, $targetId, $ReplyText, $ExpandedMetaText)
+})
+
 # Never allow OS minimization or dropping behind windows
 $win.Add_StateChanged({
   if ($win.WindowState -eq [System.Windows.WindowState]::Minimized) {
@@ -765,6 +946,7 @@ $win.Add_Loaded({
       $state.hasElevenLabs = [bool]$s.hasElevenLabsVoice
     } catch {}
   } -ArgsList @($state, $baseUrl)
+  Load-ConversationsFromServer
 
   # Background SSE listener for real-time task & status updates
   $null = Start-BgJob -Script {

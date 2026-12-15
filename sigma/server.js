@@ -56,6 +56,15 @@ import {
   setOverlayStatus,
   taskEvents
 } from './lib/task-monitor.js';
+import {
+  deleteConversationRecord,
+  ensureMemoryInitialized,
+  getConversationOverview,
+  listConversationRecords,
+  searchLongTermMemories,
+  startNewConversationSession,
+  switchConversationSession
+} from './lib/context-engine.js';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
@@ -547,7 +556,8 @@ async function handleRequest(req, res) {
       const result = await processAssistantInput(body.input, {
         source: body.source || 'orb',
         mode: body.mode || '',
-        screenAuthorized: Boolean(body.screenAuthorized)
+        screenAuthorized: Boolean(body.screenAuthorized),
+        conversationId: body.conversationId || ''
       });
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
@@ -556,6 +566,12 @@ async function handleRequest(req, res) {
         hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId),
         screenPermissionGranted: Boolean(cur.screenPermissionGranted)
       });
+      if (result.conversationId) {
+        broadcastSse('conversation', {
+          id: result.conversationId,
+          title: result.conversationTitle || ''
+        });
+      }
       if (result.shutdownSigma) triggerSigmaShutdown();
       return;
     }
@@ -617,8 +633,68 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/memory/clear' && req.method === 'POST') {
-      clearConversationMemory();
-      return sendJson(res, 200, { ok: true });
+      const nextConv = clearConversationMemory();
+      broadcastSse('conversation', { id: nextConv.id, title: nextConv.title });
+      return sendJson(res, 200, { ok: true, conversation: nextConv });
+    }
+
+    if (pathname === '/api/conversations' && req.method === 'GET') {
+      ensureMemoryInitialized();
+      const overview = getConversationOverview();
+      return sendJson(res, 200, {
+        activeConversation: overview.conversation,
+        messages: overview.messages,
+        conversations: listConversationRecords(25),
+        stats: overview.stats
+      });
+    }
+
+    if (pathname === '/api/conversations' && req.method === 'POST') {
+      const body = await readBody(req);
+      const act = String(body.action || 'new').toLowerCase();
+      if (act === 'switch' && body.id) {
+        const switched = switchConversationSession(body.id);
+        if (!switched) return sendJson(res, 404, { error: 'Conversation not found' });
+        const ov = getConversationOverview(switched.id);
+        broadcastSse('conversation', { id: switched.id, title: switched.title });
+        return sendJson(res, 200, {
+          ok: true,
+          activeConversation: ov.conversation,
+          messages: ov.messages,
+          conversations: listConversationRecords(25)
+        });
+      }
+      if (act === 'delete' && body.id) {
+        const deleted = deleteConversationRecord(body.id);
+        const ov = getConversationOverview();
+        broadcastSse('conversation', { id: ov.conversation.id, title: ov.conversation.title });
+        return sendJson(res, 200, {
+          ok: deleted,
+          activeConversation: ov.conversation,
+          messages: ov.messages,
+          conversations: listConversationRecords(25)
+        });
+      }
+      const created = startNewConversationSession(body.title || 'New Conversation');
+      broadcastSse('conversation', { id: created.id, title: created.title });
+      return sendJson(res, 201, {
+        ok: true,
+        activeConversation: created,
+        messages: [],
+        conversations: listConversationRecords(25)
+      });
+    }
+
+    if (pathname.startsWith('/api/conversations/') && req.method === 'GET') {
+      const id = decodeURIComponent(pathname.slice('/api/conversations/'.length));
+      const ov = getConversationOverview(id);
+      if (!ov.conversation) return sendJson(res, 404, { error: 'Conversation not found' });
+      return sendJson(res, 200, ov);
+    }
+
+    if (pathname === '/api/memory/search' && req.method === 'GET') {
+      const q = url.searchParams.get('q') || '';
+      return sendJson(res, 200, { memories: searchLongTermMemories(q, { limit: 15 }) });
     }
 
     if (pathname === '/api/screen/analyze' && req.method === 'POST') {

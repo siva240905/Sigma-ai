@@ -51,7 +51,7 @@ function printBanner() {
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
   console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : type any command, or: orb | phone | plugins | brain setup | setup | exit${C.reset}\n`);
+  console.log(`  Commands : overlay | orb web | new chat | chats | continue chat <n> | plugins | setup | exit${C.reset}\n`);
 }
 
 function redrawPrompt() {
