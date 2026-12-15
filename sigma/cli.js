@@ -76,7 +76,7 @@ async function bootServerOrAttach() {
     if (err.code === 'EADDRINUSE') {
       try {
         const health = await fetch(`http://127.0.0.1:${port}/api/health`).then((r) => r.json());
-        if (!Array.isArray(health?.capabilities) || !health.capabilities.includes('tts')) {
+        if (!Array.isArray(health?.capabilities) || !health.capabilities.includes('sqlite_memory')) {
           await fetch(`http://127.0.0.1:${port}/api/command`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

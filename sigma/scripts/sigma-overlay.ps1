@@ -35,12 +35,24 @@ namespace SigmaNative {
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+
     [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
     public static extern int MciSendString(string command, StringBuilder buffer, int bufferSize, IntPtr hwndCallback);
   }
 }
 '@
 }
+
+# Hide only the PowerShell console window (never the WPF overlay window)
+try {
+  $conHwnd = [SigmaNative.OverlayWin32]::GetConsoleWindow()
+  if ($conHwnd -ne [IntPtr]::Zero) { [void][SigmaNative.OverlayWin32]::ShowWindow($conHwnd, 0) }
+} catch {}
 
 $baseUrl = "http://127.0.0.1:$Port"
 
@@ -338,11 +350,12 @@ function Assert-TopMost {
   try {
     $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
     if ($hwnd -ne [IntPtr]::Zero) {
+      [void][SigmaNative.OverlayWin32]::ShowWindow($hwnd, 5)
       [void][SigmaNative.OverlayWin32]::SetWindowPos(
         $hwnd,
         [SigmaNative.OverlayWin32]::HWND_TOPMOST,
         0, 0, 0, 0,
-        [SigmaNative.OverlayWin32]::SWP_NOMOVE -bor [SigmaNative.OverlayWin32]::SWP_NOSIZE -bor [SigmaNative.OverlayWin32]::SWP_NOACTIVATE
+        [SigmaNative.OverlayWin32]::SWP_NOMOVE -bor [SigmaNative.OverlayWin32]::SWP_NOSIZE -bor [SigmaNative.OverlayWin32]::SWP_NOACTIVATE -bor [SigmaNative.OverlayWin32]::SWP_SHOWWINDOW
       )
     }
   } catch {}
@@ -972,6 +985,20 @@ $win.Add_Loaded({
             if ($evName -eq 'shutdown') {
               $win.Dispatcher.Invoke([Action]{ $state.closingIntent = $true; $win.Close() })
               break
+            } elseif ($evName -eq 'activate') {
+              $win.Dispatcher.Invoke([Action]{
+                $state.isMinimized = $false
+                $MiniPill.Visibility = [System.Windows.Visibility]::Collapsed
+                $MainCard.Visibility = [System.Windows.Visibility]::Visible
+                $win.Width = if ($state.isExpanded) { 400 } else { 372 }
+                $win.Show()
+                $win.Activate()
+                $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+                if ($hwnd -ne [IntPtr]::Zero) {
+                  [void][SigmaNative.OverlayWin32]::ShowWindow($hwnd, 5)
+                  [void][SigmaNative.OverlayWin32]::SetWindowPos($hwnd, [SigmaNative.OverlayWin32]::HWND_TOPMOST, 0, 0, 0, 0, [SigmaNative.OverlayWin32]::SWP_NOMOVE -bor [SigmaNative.OverlayWin32]::SWP_NOSIZE -bor [SigmaNative.OverlayWin32]::SWP_SHOWWINDOW)
+                }
+              })
             } elseif ($evName -eq 'status') {
               $st = [string]$payload.status
               $act = [string]$payload.currentAction
@@ -1053,9 +1080,9 @@ $win.Add_Closing({
   try { $sapiSynth.Dispose() } catch {}
   try { $mediaPlayer.Close() } catch {}
   try { $http.Dispose() } catch {}
-  try { $pool.Dispose() } catch {}
 })
 
 [void]$win.ShowDialog()
-$mutex.ReleaseMutex()
-$mutex.Dispose()
+try { $mutex.ReleaseMutex() } catch {}
+try { $mutex.Dispose() } catch {}
+[Environment]::Exit(0)

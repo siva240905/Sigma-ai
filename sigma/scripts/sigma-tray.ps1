@@ -11,7 +11,20 @@ if (-not $createdNew) {
   if ($ActivateOnStart) {
     $overlayScript = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'scripts\sigma-overlay.ps1'
     if (Test-Path $overlayScript) {
-      Start-Process -FilePath 'powershell.exe' -ArgumentList '-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $overlayScript -WindowStyle Hidden
+      $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-overlay.ps1*' }
+      $hasLive = $false
+      foreach ($pr in $procs) {
+        $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue
+        if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { $hasLive = $true } else { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue }
+      }
+      if ($hasLive) {
+        try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4242/api/overlay/activate' -TimeoutSec 2 | Out-Null } catch {}
+      } else {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', "-STA -NoProfile -ExecutionPolicy Bypass -File `"$overlayScript`"")
+        $psi.CreateNoWindow = $true
+        $psi.UseShellExecute = $false
+        [void][System.Diagnostics.Process]::Start($psi)
+      }
     }
   }
   exit 0
@@ -56,7 +69,20 @@ function Open-SigmaOrb {
   Start-SigmaServer
   $overlayScript = Join-Path $rootDir 'scripts\sigma-overlay.ps1'
   if (Test-Path $overlayScript) {
-    Start-Process -FilePath 'powershell.exe' -ArgumentList '-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $overlayScript -WindowStyle Hidden
+    $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-overlay.ps1*' }
+    $hasLive = $false
+    foreach ($pr in $procs) {
+      $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue
+      if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { $hasLive = $true } else { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    if ($hasLive) {
+      try { Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/overlay/activate" -TimeoutSec 2 | Out-Null } catch {}
+    } else {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', "-STA -NoProfile -ExecutionPolicy Bypass -File `"$overlayScript`"")
+      $psi.CreateNoWindow = $true
+      $psi.UseShellExecute = $false
+      [void][System.Diagnostics.Process]::Start($psi)
+    }
     return
   }
   $url = "http://127.0.0.1:$port/"

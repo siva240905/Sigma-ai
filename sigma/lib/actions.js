@@ -239,9 +239,23 @@ export async function openSafeUrl(rawUrl) {
 export async function openHudInDesktopBrowser(port = 4242, mode = 'overlay') {
   const overlayScript = path.resolve(path.dirname(DATA_DIR), 'scripts', 'sigma-overlay.ps1');
   if (mode !== 'tab' && mode !== 'web' && fs.existsSync(overlayScript)) {
+    const checkPs = [
+      "$procs = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-overlay.ps1*' }",
+      '$hasLive = $false',
+      'foreach ($pr in $procs) {',
+      '  $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue',
+      '  if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { $hasLive = $true } else { Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue }',
+      '}',
+      'if ($hasLive) { Write-Output "LIVE" }'
+    ].join('; ');
+    const chk = await runShellCommand(checkPs).catch(() => ({ stdout: '' }));
+    if (String(chk.stdout || '').includes('LIVE')) {
+      await fetch(`http://127.0.0.1:${port}/api/overlay/activate`, { method: 'POST' }).catch(() => {});
+      return 'sigma-overlay-activated';
+    }
     const ps = spawn(
       'powershell.exe',
-      ['-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', overlayScript],
+      ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', overlayScript],
       { detached: true, stdio: 'ignore', windowsHide: true }
     );
     ps.unref();

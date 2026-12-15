@@ -269,8 +269,13 @@ async function handleRequest(req, res) {
         assistant: 'Sigma',
         time: new Date().toISOString(),
         httpsPort: activeHttpsPort,
-        capabilities: ['tts', 'screen_capture', 'plugins']
+        capabilities: ['tts', 'screen_capture', 'plugins', 'sqlite_memory', 'overlay']
       });
+    }
+
+    if (pathname === '/api/overlay/activate' && req.method === 'POST') {
+      broadcastSse('activate', { timestamp: Date.now() });
+      return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/shutdown' && req.method === 'POST' && isLocalRequest(req)) {
