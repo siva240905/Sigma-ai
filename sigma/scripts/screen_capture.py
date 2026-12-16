@@ -144,6 +144,12 @@ def main():
         'scope': scope,
         'width': orig_w,
         'height': orig_h,
+        'captureBounds': {
+            'left': cap_bbox[0],
+            'top': cap_bbox[1],
+            'width': cap_bbox[2] - cap_bbox[0],
+            'height': cap_bbox[3] - cap_bbox[1]
+        },
         'monitorCount': len(monitors),
         'activeWindow': {
             'title': win_title,

@@ -618,6 +618,32 @@ async function askGeminiText(prompt, settings = getSettings()) {
   return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
 }
 
+export async function askGeminiVisionJson({ imageBase64, mimeType = 'image/jpeg', prompt, systemText = '' }, settings = getSettings()) {
+  if (!settings?.geminiApiKey) {
+    throw new Error('Add a Gemini API key in Settings for visual UI grounding.');
+  }
+  const payload = {
+    ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType, data: imageBase64 } }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: 'application/json'
+    }
+  };
+  const res = await postGeminiWithFallback(settings, payload);
+  const data = await res.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  return JSON.parse(raw);
+}
+
 const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
 
 function normalizeSongQuery(raw) {
@@ -1889,28 +1915,31 @@ async function executeAssistantCommand(rawInput, context = {}) {
   const closeMatch = input.match(/^(?:please\s+|can you\s+)?(?:close|quit|exit|kill)\s+(.+)$/i);
   if (closeMatch) {
     const targetToClose = closeMatch[1].trim().replace(/[.!?]+$/, '').toLowerCase();
-    if (/^(all|all\s+apps?|all\s+applications?|everything)$/.test(targetToClose)) {
+    if (/^(?:the\s+|this\s+|current\s+)?tab$/i.test(targetToClose)) {
+      // Handled cleanly by Freefall browser hotkey plugin (ctrl+w)
+    } else if (/^(all|all\s+apps?|all\s+applications?|everything)$/.test(targetToClose)) {
       return {
         reply: `Please name a specific app to close (for example, "close chrome" or "close notepad"), ${settings.userName}.`,
         action: 'close_guard'
       };
-    }
-    if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: `Closing ${closeMatch[1].trim()}...` });
-    const closed = await closeAppByName(closeMatch[1]);
-    if (closed) {
-      await new Promise((r) => setTimeout(r, 350));
-      const stillRunning = await isProcessRunning(closed);
-      if (stillRunning) {
-        return {
-          reply: `Attempted to close ${closed}, but the process is still active, ${settings.userName}.`,
-          action: 'error',
-          verified: false
-        };
+    } else {
+      if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: `Closing ${closeMatch[1].trim()}...` });
+      const closed = await closeAppByName(closeMatch[1]);
+      if (closed) {
+        await new Promise((r) => setTimeout(r, 350));
+        const stillRunning = await isProcessRunning(closed);
+        if (stillRunning) {
+          return {
+            reply: `Attempted to close ${closed}, but the process is still active, ${settings.userName}.`,
+            action: 'error',
+            verified: false
+          };
+        }
+        appendHistory({ input, action: `close:${closed}`, ok: true });
+        return { reply: `Closed ${closed} and verified exit, ${settings.userName}.`, action: `close:${closed}`, verified: true };
       }
-      appendHistory({ input, action: `close:${closed}`, ok: true });
-      return { reply: `Closed ${closed} and verified exit, ${settings.userName}.`, action: `close:${closed}`, verified: true };
+      return { reply: `No running app matched "${closeMatch[1].trim()}", ${settings.userName}.`, action: 'close_miss', verified: false };
     }
-    return { reply: `No running app matched "${closeMatch[1].trim()}", ${settings.userName}.`, action: 'close_miss', verified: false };
   }
 
   const timerSpec = parseTimerCommand(input);
