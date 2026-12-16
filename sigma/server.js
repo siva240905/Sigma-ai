@@ -269,7 +269,7 @@ async function handleRequest(req, res) {
         assistant: 'Sigma',
         time: new Date().toISOString(),
         httpsPort: activeHttpsPort,
-        capabilities: ['tts', 'screen_capture', 'plugins', 'sqlite_memory', 'overlay']
+        capabilities: ['tts', 'screen_capture', 'plugins', 'sqlite_memory', 'overlay', 'freefall']
       });
     }
 

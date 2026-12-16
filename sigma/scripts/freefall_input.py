@@ -245,6 +245,79 @@ def press_combo(chord):
     send_inputs(downs + ups)
 
 
+def _get_title(hwnd):
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ''
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value.strip()
+
+
+def _get_rect(hwnd):
+    r = wt.RECT()
+    if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return r.left, r.top, r.right, r.bottom
+    return None
+
+
+def _is_sigma_or_shell(title):
+    u = title.upper()
+    return (not title) or ('SIGMA' in u) or title in ('Program Manager', 'Windows Input Experience', 'Task Switching')
+
+
+def find_target_app_window():
+    fg = user32.GetForegroundWindow()
+    fg_title = _get_title(fg) if fg else ''
+    if fg and not _is_sigma_or_shell(fg_title):
+        return fg, fg_title, _get_rect(fg)
+
+    found = [0, '', None]
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        t = _get_title(hwnd)
+        if _is_sigma_or_shell(t):
+            return True
+        rect = _get_rect(hwnd)
+        if not rect or (rect[2] - rect[0]) < 200 or (rect[3] - rect[1]) < 120:
+            return True
+        found[0], found[1], found[2] = hwnd, t, rect
+        return False
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    return found[0], found[1], found[2]
+
+
+def focus_target_app(move_pointer_if_outside=False):
+    hwnd, title, rect = find_target_app_window()
+    if hwnd and hwnd != user32.GetForegroundWindow():
+        # Briefly tap Alt/AttachThreadInput trick cleanly so Windows allows focus handoff from Orb/CLI
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+        if tgt_tid and tgt_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, tgt_tid, True)
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            if tgt_tid and tgt_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        time.sleep(0.06)
+    if move_pointer_if_outside and rect:
+        px, py = get_pointer()
+        if not (rect[0] <= px <= rect[2] and rect[1] <= py <= rect[3]):
+            move_mouse((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    return title
+
+
 def main():
     raw = sys.argv[1] if len(sys.argv) > 1 else '{}'
     cmd = json.loads(raw)
@@ -256,19 +329,24 @@ def main():
         move_mouse(int(cmd['x']), int(cmd['y']))
         print(json.dumps({'ok': True, 'x': int(cmd['x']), 'y': int(cmd['y'])}))
     elif act == 'click':
+        if cmd.get('x') is None or cmd.get('y') is None:
+            focus_target_app(move_pointer_if_outside=False)
         cx, cy = click_mouse(cmd.get('x'), cmd.get('y'), cmd.get('button', 'left'), int(cmd.get('count', 1)))
         print(json.dumps({'ok': True, 'x': cx, 'y': cy, 'button': cmd.get('button', 'left'), 'count': int(cmd.get('count', 1))}))
     elif act == 'scroll':
+        target_title = focus_target_app(move_pointer_if_outside=(cmd.get('x') is None))
         scroll_mouse(int(cmd.get('dy', 0)), int(cmd.get('dx', 0)), cmd.get('x'), cmd.get('y'))
-        print(json.dumps({'ok': True, 'dy': int(cmd.get('dy', 0)), 'dx': int(cmd.get('dx', 0))}))
+        print(json.dumps({'ok': True, 'dy': int(cmd.get('dy', 0)), 'dx': int(cmd.get('dx', 0)), 'target': target_title}))
     elif act == 'type':
+        target_title = focus_target_app(move_pointer_if_outside=False)
         txt = str(cmd.get('text', ''))
         type_text(txt)
-        print(json.dumps({'ok': True, 'chars': len(txt)}))
+        print(json.dumps({'ok': True, 'chars': len(txt), 'target': target_title}))
     elif act == 'press':
+        target_title = focus_target_app(move_pointer_if_outside=False)
         chord = str(cmd.get('chord', ''))
         press_combo(chord)
-        print(json.dumps({'ok': True, 'chord': chord}))
+        print(json.dumps({'ok': True, 'chord': chord, 'target': target_title}))
     else:
         raise ValueError(f'Unknown action: {act}')
 
