@@ -63,6 +63,8 @@ const APP_MAP = {
   terminal: { label: 'Terminal', appId: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe!App', target: 'wt.exe', proc: 'WindowsTerminal' },
   chrome: { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
   'google chrome': { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
+  brave: { label: 'Brave', target: 'brave.exe', proc: 'brave', args: ['--new-window'] },
+  'brave browser': { label: 'Brave', target: 'brave.exe', proc: 'brave', args: ['--new-window'] },
   edge: { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
   'microsoft edge': { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
   vscode: { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
@@ -182,6 +184,46 @@ const BROWSER_PATHS = [
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
 ];
 
+const BRAVE_PATHS = [
+  'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+  'C:\\Program Files (x86)\\BraveSoftware\\Brave-Browser\\Application\\brave.exe'
+];
+
+function getBrowserProfiles(browserProc) {
+  const localApp = process.env.LOCALAPPDATA || '';
+  const map = {
+    brave: path.join(localApp, 'BraveSoftware', 'Brave-Browser', 'User Data', 'Local State'),
+    chrome: path.join(localApp, 'Google', 'Chrome', 'User Data', 'Local State'),
+    msedge: path.join(localApp, 'Microsoft', 'Edge', 'User Data', 'Local State')
+  };
+  const filePath = map[String(browserProc || '').toLowerCase()];
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const cache = parsed?.profile?.info_cache || {};
+    return Object.entries(cache).map(([dir, info]) => ({
+      dir,
+      name: String(info?.name || dir),
+      gaiaName: String(info?.gaia_name || '')
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function findBrowserProfile(browserProc, query) {
+  const q = String(query || '').trim().toLowerCase().replace(/\s+profile$/i, '');
+  if (!q) return null;
+  const profiles = getBrowserProfiles(browserProc);
+  if (!profiles.length) return null;
+  return (
+    profiles.find((p) => p.name.toLowerCase() === q || p.dir.toLowerCase() === q) ||
+    profiles.find((p) => p.name.toLowerCase().startsWith(q) || p.gaiaName.toLowerCase().startsWith(q)) ||
+    profiles.find((p) => p.name.toLowerCase().includes(q) || p.gaiaName.toLowerCase().includes(q)) ||
+    null
+  );
+}
+
 function findDesktopBrowser() {
   return BROWSER_PATHS.find((p) => fs.existsSync(p)) || null;
 }
@@ -205,6 +247,16 @@ export async function launchTarget(target, appId = null, extraArgs = []) {
   if (appId) {
     await shellExecute(`shell:AppsFolder\\${appId}`);
     return;
+  }
+  if (target === 'brave.exe') {
+    const brave = [
+      ...BRAVE_PATHS,
+      path.join(process.env.LOCALAPPDATA || '', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+    ].find((p) => p && fs.existsSync(p));
+    if (brave) {
+      await shellExecute(brave, extraArgs);
+      return;
+    }
   }
   if (target === 'chrome.exe') {
     const chrome = BROWSER_PATHS.find((p) => p.endsWith('chrome.exe') && fs.existsSync(p));
@@ -342,6 +394,32 @@ export async function resolveAndOpenApp(rawName) {
     .toLowerCase();
 
   if (!cleaned) return null;
+
+  const browserProfileMatch = cleaned.match(
+    /^(brave(?:\s+browser)?|chrome|google chrome|edge|microsoft edge)(?:\s+(?:in\s+(?:my\s+)?|with\s+|on\s+|profile\s+)?(.*))?$/i
+  );
+  if (browserProfileMatch) {
+    const baseKey = browserProfileMatch[1].toLowerCase();
+    const mappedBrowser = APP_MAP[baseKey];
+    const restProfile = String(browserProfileMatch[2] || '')
+      .replace(/^(?:my|the)\s+/i, '')
+      .replace(/\s+profile$/i, '')
+      .trim();
+    if (mappedBrowser) {
+      const matchedProfile = restProfile ? findBrowserProfile(mappedBrowser.proc, restProfile) : null;
+      const launchArgs = [...(mappedBrowser.args || [])];
+      if (matchedProfile) {
+        launchArgs.push(`--profile-directory=${matchedProfile.dir}`);
+      }
+      await launchTarget(mappedBrowser.target || '', null, launchArgs);
+      return {
+        label: matchedProfile ? `${mappedBrowser.label} (${matchedProfile.name})` : mappedBrowser.label,
+        kind: 'app',
+        procHint: mappedBrowser.proc,
+        profileMatched: matchedProfile?.name || null
+      };
+    }
+  }
 
   if (SITE_MAP[cleaned]) {
     await openSafeUrl(SITE_MAP[cleaned]);
