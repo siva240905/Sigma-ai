@@ -36,6 +36,7 @@ const execFileAsync = promisify(execFile);
 import { getTelemetry } from './lib/telemetry.js';
 import {
   analyzeScreenFrame,
+  bringOrbToFront,
   clearConversationMemory,
   findYouTubeVideo,
   grantScreenPermission,
@@ -43,6 +44,7 @@ import {
   openHudInDesktopBrowser,
   processAssistantInput,
   runShellCommand,
+  setOrbTopmost,
   setPhoneDispatcher,
   transcribeAudioWithGemini
 } from './lib/actions.js';
@@ -539,6 +541,13 @@ async function handleRequest(req, res) {
         patch.gistToken = body.gistToken.trim();
       }
       const updated = updateSettings(patch);
+      broadcastSse('settings', {
+        wakeWordEnabled: Boolean(updated.wakeWordEnabled),
+        clapWakeEnabled: Boolean(updated.clapWakeEnabled),
+        ttsEnabled: Boolean(updated.ttsEnabled),
+        voiceName: updated.voiceName || '',
+        hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
+      });
       return sendJson(res, 200, {
         ...updated,
         hasGeminiKey: Boolean(updated.geminiApiKey),
@@ -571,6 +580,9 @@ async function handleRequest(req, res) {
         hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId),
         screenPermissionGranted: Boolean(cur.screenPermissionGranted)
       });
+      if (result.settingsChanged) {
+        broadcastSse('settings', result.settingsChanged);
+      }
       if (result.conversationId) {
         broadcastSse('conversation', {
           id: result.conversationId,
@@ -633,8 +645,24 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/open-browser' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
-      const launched = await openHudInDesktopBrowser(port, body.mode || 'tab');
+      const launched = await openHudInDesktopBrowser(port, body.mode || 'tab', { forceReopen: Boolean(body.forceReopen) });
       return sendJson(res, 200, { ok: true, launched });
+    }
+
+    if (pathname === '/api/orb/front' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const resOrb = await bringOrbToFront({
+        activate: body.activate !== false,
+        topmost: body.topmost !== false,
+        ensureOpen: body.ensureOpen !== false,
+        port
+      });
+      return sendJson(res, 200, { ok: true, ...resOrb });
+    }
+
+    if (pathname === '/api/orb/back' && req.method === 'POST') {
+      const resOrb = await setOrbTopmost(false);
+      return sendJson(res, 200, { ok: true, ...resOrb });
     }
 
     if (pathname === '/api/memory/clear' && req.method === 'POST') {

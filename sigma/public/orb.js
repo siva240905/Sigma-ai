@@ -12,18 +12,32 @@ let settings = {
   ttsEnabled: true,
   voiceName: '',
   hasElevenLabsVoice: false,
+  wakeWordEnabled: false,
   clapWakeEnabled: false,
   clapCount: 1,
   clapSensitivity: 'medium'
 };
 let recognition = null;
 let isListening = false;
+let listenMode = 'idle'; // 'idle' | 'command' | 'wake'
+let isSpeaking = false;
+let wakeTimer = null;
+let wakeBlocked = false;
+let lastRecognitionError = '';
 let clapCtx = null;
 let clapStream = null;
 let clapTimer = null;
 let clapActive = false;
 let muteUntil = 0;
 let screenShareActive = false;
+
+function bringOrbFront(activate = true) {
+  fetch('/api/orb/front', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate, topmost: true, ensureOpen: false })
+  }).catch(() => {});
+}
 
 function idleLabel() {
   return screenShareActive ? 'SHARING' : 'SIGMA';
@@ -76,6 +90,7 @@ function playChime() {
 function speak(text, onDone = null) {
   if (!settings.ttsEnabled || (!settings.hasElevenLabsVoice && !('speechSynthesis' in window))) {
     if (onDone) onDone();
+    else scheduleWakeStandby(300);
     return;
   }
   speakWithVoice({
@@ -84,18 +99,27 @@ function speak(text, onDone = null) {
     useElevenLabs: Boolean(settings.hasElevenLabsVoice),
     rate: 1.03,
     onStart: () => {
+      isSpeaking = true;
       muteUntil = Date.now() + 9000;
+      if (recognition && isListening) {
+        listenMode = 'idle';
+        try { recognition.abort(); } catch {}
+      }
       setOrbState('speaking', 'SPEAKING');
     },
     onEnd: () => {
+      isSpeaking = false;
       muteUntil = Date.now() + 500;
       setOrbState('idle', idleLabel());
       if (onDone) onDone();
+      else scheduleWakeStandby(450);
     },
     onError: () => {
+      isSpeaking = false;
       muteUntil = Date.now() + 300;
       setOrbState('idle', idleLabel());
       if (onDone) onDone();
+      else scheduleWakeStandby(650);
     }
   });
 }
@@ -103,6 +127,9 @@ function speak(text, onDone = null) {
 function closeOrbWindow() {
   cancelSpeech();
   stopClap();
+  if (wakeTimer) clearTimeout(wakeTimer);
+  wakeTimer = null;
+  listenMode = 'idle';
   if (isListening && recognition) {
     try { recognition.stop(); } catch {}
   }
@@ -113,12 +140,16 @@ function closeOrbWindow() {
 async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
+  bringOrbFront(false);
   setOrbState('thinking', 'THINKING');
   try {
     const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
     if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
+    if (res.settingsChanged && typeof res.settingsChanged === 'object') {
+      Object.assign(settings, res.settingsChanged);
+    }
     const spoken = res.spokenReply || res.reply;
     if (res.shutdownSigma) {
       speak(spoken, () => setTimeout(closeOrbWindow, 250));
@@ -132,6 +163,28 @@ async function runCommand(text) {
   }
 }
 
+function scheduleWakeStandby(delayMs = 700) {
+  if (wakeTimer) clearTimeout(wakeTimer);
+  wakeTimer = setTimeout(() => {
+    wakeTimer = null;
+    if (!settings.wakeWordEnabled || wakeBlocked || isSpeaking || isListening || listenMode === 'command' || !recognition) {
+      return;
+    }
+    if (Date.now() < muteUntil) {
+      scheduleWakeStandby(Math.max(300, muteUntil - Date.now() + 80));
+      return;
+    }
+    try {
+      listenMode = 'wake';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.start();
+    } catch {
+      listenMode = 'idle';
+    }
+  }, delayMs);
+}
+
 function initVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) return;
@@ -140,34 +193,99 @@ function initVoice() {
   recognition.interimResults = true;
   recognition.onstart = () => {
     isListening = true;
-    setOrbState('listening', 'LISTENING');
-  };
-  recognition.onresult = (e) => {
-    if (window.speechSynthesis?.speaking || Date.now() < muteUntil) return;
-    let t = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) t += e.results[i][0].transcript;
-    if (e.results[e.results.length - 1].isFinal && t.trim()) {
-      runCommand(t.trim());
+    lastRecognitionError = '';
+    if (listenMode === 'command') {
+      setOrbState('listening', 'LISTENING');
     }
   };
-  recognition.onerror = () => setOrbState('idle', idleLabel());
+  recognition.onresult = (e) => {
+    if (isSpeaking || window.speechSynthesis?.speaking || Date.now() < muteUntil) return;
+    let t = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) t += e.results[i][0].transcript;
+    const trimmed = t.trim();
+    const isFinal = Boolean(e.results[e.results.length - 1]?.isFinal);
+    if (!isFinal || !trimmed) return;
+
+    if (listenMode === 'wake') {
+      const hasWake = /\b(?:hey|hi|ok|okay|yo|hello)?\s*sigma\b|\bcome\s+(?:to\s+)?(?:the\s+)?front\b/i.test(trimmed);
+      if (!hasWake) return;
+      bringOrbFront(true);
+      const afterWake = trimmed
+        .replace(/^(?:hey|hi|ok|okay|yo|hello)?\s*sigma[\s,.:-]*/i, '')
+        .trim();
+      listenMode = 'idle';
+      try { recognition.abort(); } catch {}
+      if (!afterWake || /^(?:wake\s+up|are\s+you\s+there)$/i.test(afterWake)) {
+        playChime();
+        muteUntil = Date.now() + 1800;
+        speak(`Yes, ${settings.userName}?`, () => startCommandListening());
+      } else {
+        runCommand(afterWake);
+      }
+      return;
+    }
+
+    listenMode = 'idle';
+    runCommand(trimmed);
+  };
+  recognition.onerror = (e) => {
+    lastRecognitionError = String(e?.error || '');
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
+      wakeBlocked = true;
+    }
+    if (listenMode === 'command') {
+      setOrbState('idle', idleLabel());
+    }
+  };
   recognition.onend = () => {
     isListening = false;
-    if (orbTriggerBtn.classList.contains('listening')) {
+    const prevMode = listenMode;
+    listenMode = 'idle';
+    if (prevMode === 'command' || orbTriggerBtn.classList.contains('listening')) {
       setOrbState('idle', idleLabel());
+    }
+    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking) {
+      const backoff = lastRecognitionError === 'network' ? 2500 : 750;
+      scheduleWakeStandby(backoff);
     }
   };
 }
 
+function startCommandListening() {
+  if (!recognition) return;
+  if (wakeTimer) clearTimeout(wakeTimer);
+  wakeTimer = null;
+  listenMode = 'command';
+  if (isListening) {
+    try { recognition.abort(); } catch {}
+    setTimeout(() => {
+      if (listenMode === 'command' && !isListening) {
+        try {
+          recognition.continuous = false;
+          recognition.start();
+        } catch {}
+      }
+    }, 180);
+    return;
+  }
+  try {
+    recognition.continuous = false;
+    recognition.start();
+  } catch {}
+}
+
 function activateVoice() {
+  bringOrbFront(true);
   playChime();
   if (settings.clapWakeEnabled && !clapActive) {
     startClap();
   }
   if (!recognition) return;
-  if (isListening) recognition.stop();
-  else {
-    try { recognition.start(); } catch {}
+  if (isListening && listenMode === 'command') {
+    listenMode = 'idle';
+    try { recognition.stop(); } catch {}
+  } else {
+    startCommandListening();
   }
 }
 
@@ -212,6 +330,7 @@ async function startClap() {
       if (peak >= 0.28 && peak / Math.max(0.012, base) >= 3.6 && now - lastAt > 350) {
         lastAt = now;
         muteUntil = now + 2200;
+        bringOrbFront(true);
         speak(`Yes, ${settings.userName}?`, activateVoice);
       } else {
         base = base * 0.9 + avg * 0.1;
@@ -244,12 +363,29 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   initVoices();
   initVoice();
   settings = await api('/api/settings').catch(() => settings);
+  bringOrbFront(false);
   if (settings.clapWakeEnabled) {
     startClap();
+  }
+  if (settings.wakeWordEnabled) {
+    scheduleWakeStandby(500);
   }
   try {
     const events = new EventSource('/api/events?role=orb');
     events.addEventListener('ready', () => setOrbState('idle', idleLabel()));
+    events.addEventListener('settings', (ev) => {
+      try {
+        const patch = JSON.parse(ev.data || '{}');
+        Object.assign(settings, patch);
+        if (settings.clapWakeEnabled && !clapActive) startClap();
+        if (!settings.clapWakeEnabled && clapActive) stopClap();
+        if (settings.wakeWordEnabled && !wakeBlocked) scheduleWakeStandby(400);
+        if (!settings.wakeWordEnabled && listenMode === 'wake' && recognition) {
+          listenMode = 'idle';
+          try { recognition.abort(); } catch {}
+        }
+      } catch {}
+    });
     events.addEventListener('replaced', () => {
       events.close();
       orbChannel?.close();

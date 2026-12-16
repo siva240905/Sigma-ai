@@ -9,14 +9,24 @@ $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\SigmaTrayIconMutex', [ref]$createdNew)
 if (-not $createdNew) {
   if ($ActivateOnStart) {
-    Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
-    $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
-    if ($browser) {
-      Start-Process -FilePath $browser -ArgumentList '--app=http://127.0.0.1:4242/', '--window-size=260,260'
-    } else {
-      Start-Process 'http://127.0.0.1:4242/'
+    $scriptDir2 = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $rootDir2 = Split-Path -Parent $scriptDir2
+    $orbProfile2 = Join-Path $rootDir2 'data\orb-profile'
+    $brought = $false
+    try {
+      $r = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4242/api/orb/front' -ContentType 'application/json' -Body '{"activate":true,"topmost":true,"ensureOpen":true}' -TimeoutSec 3
+      if ($r.ok) { $brought = $true }
+    } catch {}
+    if (-not $brought) {
+      New-Item -ItemType Directory -Path (Join-Path $orbProfile2 'Default') -Force | Out-Null
+      $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+      $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+      $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
+      if ($browser) {
+        Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile2", '--app=http://127.0.0.1:4242/', '--window-size=260,260', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
+      } else {
+        Start-Process 'http://127.0.0.1:4242/'
+      }
     }
   }
   exit 0
@@ -59,13 +69,18 @@ function Stop-SigmaServer {
 
 function Open-SigmaOrb {
   Start-SigmaServer
-  Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }
+  try {
+    $res = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/orb/front" -ContentType 'application/json' -Body '{"activate":true,"topmost":true,"ensureOpen":true}' -TimeoutSec 4
+    if ($res.ok) { return }
+  } catch {}
+  $orbProfile = Join-Path $rootDir 'data\orb-profile'
+  New-Item -ItemType Directory -Path (Join-Path $orbProfile 'Default') -Force | Out-Null
   $url = "http://127.0.0.1:$port/"
   $chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
   if ($browser) {
-    Start-Process -FilePath $browser -ArgumentList "--app=$url", '--window-size=260,260'
+    Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile", "--app=$url", '--window-size=260,260', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
   } else {
     Start-Process $url
   }

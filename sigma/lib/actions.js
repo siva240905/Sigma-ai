@@ -15,6 +15,7 @@ import {
   getProfile,
   getSettings,
   getState,
+  ROOT_DIR,
   toggleTask,
   updateSettings
 } from './storage.js';
@@ -288,27 +289,109 @@ export async function openSafeUrl(rawUrl) {
   await shellExecute(parsed.toString());
 }
 
-export async function openHudInDesktopBrowser(port = 4242, mode = 'orb') {
-  const url = `http://127.0.0.1:${port}/`;
-  if (mode !== 'tab') {
-    await execFileAsync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }"
-      ],
-      { windowsHide: true }
-    ).catch(() => {});
+const ORB_PROFILE_DIR = path.join(DATA_DIR, 'orb-profile');
+const ORB_INPUT_SCRIPT = path.join(ROOT_DIR, 'scripts', 'freefall_input.py');
+
+export function ensureOrbBrowserProfile(port = 4242) {
+  const defaultDir = path.join(ORB_PROFILE_DIR, 'Default');
+  fs.mkdirSync(defaultDir, { recursive: true });
+  const firstRunMarker = path.join(ORB_PROFILE_DIR, 'First Run');
+  if (!fs.existsSync(firstRunMarker)) {
+    try { fs.writeFileSync(firstRunMarker, '', 'utf8'); } catch {}
   }
+  const prefsFile = path.join(defaultDir, 'Preferences');
+  let prefs = {};
+  if (fs.existsSync(prefsFile)) {
+    try { prefs = JSON.parse(fs.readFileSync(prefsFile, 'utf8')); } catch { prefs = {}; }
+  }
+  prefs.profile = prefs.profile || {};
+  prefs.profile.content_settings = prefs.profile.content_settings || {};
+  prefs.profile.content_settings.exceptions = prefs.profile.content_settings.exceptions || {};
+  const micMap = prefs.profile.content_settings.exceptions.media_stream_mic || {};
+  const soundMap = prefs.profile.content_settings.exceptions.sound || {};
+  const nowWinFileTime = String((BigInt(Date.now()) + 11644473600000n) * 10000n);
+  for (const origin of [`http://127.0.0.1:${port},*`, `http://localhost:${port},*`]) {
+    if (!micMap[origin] || micMap[origin].setting !== 1) {
+      micMap[origin] = { last_modified: nowWinFileTime, setting: 1 };
+    }
+    if (!soundMap[origin] || soundMap[origin].setting !== 1) {
+      soundMap[origin] = { last_modified: nowWinFileTime, setting: 1 };
+    }
+  }
+  prefs.profile.content_settings.exceptions.media_stream_mic = micMap;
+  prefs.profile.content_settings.exceptions.sound = soundMap;
+  try {
+    fs.writeFileSync(prefsFile, JSON.stringify(prefs), 'utf8');
+  } catch {}
+  return ORB_PROFILE_DIR;
+}
+
+export async function runOrbWindowAction(action = 'orb_front', { activate = true, topmost = true } = {}) {
+  try {
+    const { stdout } = await execFileAsync(
+      'python',
+      [ORB_INPUT_SCRIPT, JSON.stringify({ action, activate, topmost })],
+      { timeout: 5000, windowsHide: true }
+    );
+    return JSON.parse(String(stdout || '{}').trim() || '{}');
+  } catch {
+    return { ok: false, found: false, hwnd: 0 };
+  }
+}
+
+export async function bringOrbToFront({ activate = true, topmost = true, ensureOpen = true, port } = {}) {
+  const activePort = Number(port || getSettings().port || 4242);
+  let res = await runOrbWindowAction('orb_front', { activate, topmost });
+  if (res.found) {
+    return { ...res, launched: false };
+  }
+  if (!ensureOpen) {
+    return { ...res, launched: false };
+  }
+  await openHudInDesktopBrowser(activePort, 'orb', { forceReopen: true });
+  for (let i = 0; i < 8; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    res = await runOrbWindowAction('orb_front', { activate, topmost });
+    if (res.found) {
+      return { ...res, launched: true };
+    }
+  }
+  return { ...res, launched: true };
+}
+
+export async function setOrbTopmost(topmost = true) {
+  return runOrbWindowAction(topmost ? 'orb_front' : 'orb_back', { activate: false, topmost });
+}
+
+export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { forceReopen = false } = {}) {
+  const url = `http://127.0.0.1:${port}/`;
   const browser = findDesktopBrowser();
-  if (browser) {
-    const args =
-      mode === 'tab'
-        ? [url]
-        : [`--app=${url}`, '--window-size=260,260'];
-    await shellExecute(browser, args);
+  if (mode !== 'tab') {
+    if (!forceReopen) {
+      const existing = await runOrbWindowAction('orb_front', { activate: true, topmost: true });
+      if (existing.found) {
+        return browser || 'existing-orb';
+      }
+    }
+    const profileDir = ensureOrbBrowserProfile(port);
+    if (browser) {
+      const args = [
+        `--user-data-dir=${profileDir}`,
+        `--app=${url}`,
+        '--window-size=260,260',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--class=SigmaOrb'
+      ];
+      await shellExecute(browser, args);
+      // Pin the newly spawned Orb window on top cleanly without failing launch
+      setTimeout(() => {
+        runOrbWindowAction('orb_front', { activate: false, topmost: true }).catch(() => {});
+      }, 900);
+      return browser;
+    }
+  } else if (browser) {
+    await shellExecute(browser, [url]);
     return browser;
   }
   await shellExecute(url);
@@ -451,11 +534,21 @@ export async function resolveAndOpenApp(rawName) {
   return null;
 }
 
+function buildExcludeOrbTreePs() {
+  return [
+    "$allWmi = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue",
+    "$orbPids = [System.Collections.Generic.HashSet[int]]::new()",
+    "foreach ($w in $allWmi) { if ($w.CommandLine -like '*orb-profile*') { [void]$orbPids.Add([int]$w.ProcessId) } }",
+    "$changed = $true; while ($changed) { $changed = $false; foreach ($w in $allWmi) { if ($orbPids.Contains([int]$w.ParentProcessId) -and $orbPids.Add([int]$w.ProcessId)) { $changed = $true } } }"
+  ].join('; ');
+}
+
 export async function isProcessRunning(procHint) {
   const safe = String(procHint || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safe) return false;
+  const excludePs = buildExcludeOrbTreePs();
   const res = await runShellCommand(
-    `$p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ieq '${safe}' -or $_.ProcessName -like '*${safe}*' }; if ($p) { Write-Output 'RUNNING' }`
+    `${excludePs}; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $orbPids.Contains([int]$_.Id) -and ($_.ProcessName -ieq '${safe}' -or $_.ProcessName -like '*${safe}*') }; if ($p) { Write-Output 'RUNNING' }`
   );
   return Boolean(res.ok && res.stdout.includes('RUNNING'));
 }
@@ -476,7 +569,8 @@ export async function closeAppByName(rawName) {
   const safeName = procCandidate.replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safeName) return null;
 
-  const psScript = `$p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ieq '${safeName}' -or $_.ProcessName -like '*${safeName}*' }; if ($p) { $p | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output ($p[0].ProcessName) }`;
+  const excludePs = buildExcludeOrbTreePs();
+  const psScript = `${excludePs}; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $orbPids.Contains([int]$_.Id) -and ($_.ProcessName -ieq '${safeName}' -or $_.ProcessName -like '*${safeName}*') }; if ($p) { $name = $p[0].ProcessName; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $name }`;
   const res = await runShellCommand(psScript);
   if (res.ok && res.stdout) {
     return mapped?.label || res.stdout.split(/\r?\n/)[0].trim();
@@ -1402,9 +1496,9 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
 export async function processAssistantInput(rawInput, context = {}) {
   const rawTrimmed = String(rawInput || '').trim();
   const settings = getSettings();
-  const activeConv = context?.conversationId
-    ? getConversationOverview(context.conversationId).conversation
-    : ensureMemoryInitialized();
+  const activeConv =
+    (context?.conversationId ? getConversationOverview(context.conversationId)?.conversation : null) ||
+    ensureMemoryInitialized();
 
   if (!rawTrimmed) {
     return {
@@ -1673,6 +1767,44 @@ async function executeAssistantCommand(rawInput, context = {}) {
       reply: `ElevenLabs API key saved, ${settings.userName}. ${statusNote}`,
       action: 'set_voice_key',
       hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId && (!check || check.ok))
+    };
+  }
+
+  if (
+    /^(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma(?:\s+(?:come\s+(?:to\s+)?(?:the\s+)?front|come\s+in\s+front(?:\s+of\s+(?:the\s+)?task)?|stay\s+on\s+top|always\s+on\s+top|wake\s+up|are\s+you\s+there))?$/i.test(lower) ||
+    /^(?:come\s+(?:to\s+)?(?:the\s+)?front|come\s+in\s+front(?:\s+of\s+(?:the\s+)?task)?|bring\s+(?:sigma|orb)\s+(?:to\s+)?front|show\s+(?:sigma|orb)|focus\s+(?:sigma|orb)|pin\s+(?:sigma|orb)|stay\s+on\s+top|always\s+on\s+top)$/i.test(lower)
+  ) {
+    const front = await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: settings.port || 4242 });
+    const reply = /^(?:hey\s+|hi\s+|ok\s+|okay\s+|yo\s+|hello\s+)?sigma$/i.test(lower)
+      ? `Yes, ${settings.userName}? I'm right in front and listening.`
+      : `Sigma Orb is now in front of your current task and pinned on top, ${settings.userName}.`;
+    appendHistory({ input, action: 'orb_front', ok: true });
+    return { reply, action: 'orb_front', verified: Boolean(front.found || front.launched) };
+  }
+
+  if (/^(?:unpin\s+(?:sigma|orb)|send\s+(?:sigma|orb)\s+back|sigma\s+go\s+back)$/i.test(lower)) {
+    await setOrbTopmost(false);
+    appendHistory({ input, action: 'orb_back', ok: true });
+    return { reply: `Unpinned Sigma Orb from always-on-top, ${settings.userName}.`, action: 'orb_back', verified: true };
+  }
+
+  if (/^(?:wake(?:\s+word)?\s+on|enable\s+wake(?:\s+word)?|turn\s+on\s+wake(?:\s+word)?|listen\s+for\s+sigma)$/i.test(lower)) {
+    updateSettings({ wakeWordEnabled: true });
+    appendHistory({ input, action: 'wake_word_on', ok: true });
+    return {
+      reply: `Wake word enabled, ${settings.userName}. Say "Sigma" anytime and the Orb will come in front.`,
+      action: 'wake_word_on',
+      settingsChanged: { wakeWordEnabled: true }
+    };
+  }
+
+  if (/^(?:wake(?:\s+word)?\s+off|disable\s+wake(?:\s+word)?|turn\s+off\s+wake(?:\s+word)?|stop\s+listening\s+for\s+sigma)$/i.test(lower)) {
+    updateSettings({ wakeWordEnabled: false });
+    appendHistory({ input, action: 'wake_word_off', ok: true });
+    return {
+      reply: `Wake word disabled, ${settings.userName}.`,
+      action: 'wake_word_off',
+      settingsChanged: { wakeWordEnabled: false }
     };
   }
 

@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { getSettings, getState, ROOT_DIR, updateSettings } from './lib/storage.js';
-import { openHudInDesktopBrowser, processAssistantInput, testElevenLabsVoice } from './lib/actions.js';
+import { bringOrbToFront, openHudInDesktopBrowser, processAssistantInput, testElevenLabsVoice } from './lib/actions.js';
 import { getPhoneClientCount, startServer, triggerSigmaShutdown } from './server.js';
 import { importContactsFromFile, syncGoogleContacts } from './lib/google-contacts.js';
 import { pushPcDataToCloudBrain, setupCloudBrain, syncCloudBrainOnce } from './lib/cloud-brain.js';
@@ -140,9 +140,17 @@ async function handleLine(rawLine) {
     return;
   }
 
-  if (lower === 'orb' || lower === 'overlay') {
-    await openHudInDesktopBrowser(port, 'orb');
-    console.log(`${C.green}[SIGMA] Opened bottom-right Orb.${C.reset}`);
+  if (lower === 'orb' || lower === 'overlay' || lower === 'come front') {
+    await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port });
+    console.log(`${C.green}[SIGMA] Sigma Orb is in front (Always-On-Top).${C.reset}`);
+    redrawPrompt();
+    return;
+  }
+
+  if (lower === 'wake on' || lower === 'wake off') {
+    const enabled = lower === 'wake on';
+    updateSettings({ wakeWordEnabled: enabled });
+    console.log(`${C.green}[SIGMA] Wake word ("Sigma") ${enabled ? 'enabled' : 'disabled'}.${C.reset}`);
     redrawPrompt();
     return;
   }

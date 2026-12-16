@@ -34,7 +34,19 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
+SW_SHOW = 5
+SW_RESTORE = 9
+SW_SHOWNA = 8
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+
 user32 = ctypes.WinDLL('user32', use_last_error=True)
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.SetWindowPos.restype = wt.BOOL
 
 try:
     set_ctx = getattr(user32, 'SetProcessDpiAwarenessContext', None)
@@ -261,6 +273,70 @@ def _get_rect(hwnd):
     return None
 
 
+def _get_class(hwnd):
+    buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, buf, 128)
+    return buf.value.strip()
+
+
+def find_orb_windows():
+    matches = []
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(hwnd, lparam):
+        t = _get_title(hwnd)
+        if t.upper() != 'SIGMA':
+            return True
+        cls = _get_class(hwnd)
+        if 'Chrome_WidgetWin' in cls or 'Edge' in cls or 'ApplicationFrameWindow' in cls:
+            matches.append(hwnd)
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    return matches
+
+
+def force_foreground_hwnd(hwnd):
+    if not hwnd:
+        return
+    fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        return
+    cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    if fg_tid and fg_tid != cur_tid:
+        user32.AttachThreadInput(cur_tid, fg_tid, True)
+    if tgt_tid and tgt_tid != cur_tid:
+        user32.AttachThreadInput(cur_tid, tgt_tid, True)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        if tgt_tid and tgt_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+
+
+def bring_orb_front(activate=True, topmost=True):
+    hwnds = find_orb_windows()
+    if not hwnds:
+        return {'found': False, 'hwnd': 0, 'topmost': bool(topmost)}
+    hwnd = hwnds[0]
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    else:
+        user32.ShowWindow(hwnd, SW_SHOW if activate else SW_SHOWNA)
+
+    z_hwnd = wt.HWND(HWND_TOPMOST if topmost else HWND_NOTOPMOST)
+    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (0 if activate else SWP_NOACTIVATE)
+    user32.SetWindowPos(hwnd, z_hwnd, 0, 0, 0, 0, flags)
+    if activate:
+        force_foreground_hwnd(hwnd)
+    return {'found': True, 'hwnd': int(hwnd), 'topmost': bool(topmost)}
+
+
 def _is_sigma_or_shell(title):
     u = title.upper()
     return (not title) or ('SIGMA' in u) or title in ('Program Manager', 'Windows Input Experience', 'Task Switching')
@@ -342,6 +418,12 @@ def main():
         txt = str(cmd.get('text', ''))
         type_text(txt)
         print(json.dumps({'ok': True, 'chars': len(txt), 'target': target_title}))
+    elif act == 'orb_front':
+        res = bring_orb_front(activate=bool(cmd.get('activate', True)), topmost=bool(cmd.get('topmost', True)))
+        print(json.dumps({'ok': True, **res}))
+    elif act == 'orb_back':
+        res = bring_orb_front(activate=False, topmost=False)
+        print(json.dumps({'ok': True, **res}))
     elif act == 'press':
         target_title = focus_target_app(move_pointer_if_outside=False)
         chord = str(cmd.get('chord', ''))
