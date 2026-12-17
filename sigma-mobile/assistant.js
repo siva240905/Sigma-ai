@@ -181,7 +181,8 @@ function resolveMobileTarget(rawTarget) {
     return { type: 'open_url', label: cleaned, url: `https://${cleaned}` };
   }
   return {
-    type: 'open_url',
+    type: 'open_app_or_url',
+    appName: cleaned,
     label: cleaned,
     url: `https://www.google.com/search?q=${encodeURIComponent(cleaned)}`
   };
@@ -228,6 +229,31 @@ function parseTimerCommand(input) {
   const unit = m[2].toLowerCase();
   const mult = unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1;
   return { seconds: Math.round(num * mult), label: (m[3] || 'Mobile Timer').trim() };
+}
+
+function parseAlarmCommand(input) {
+  const clean = String(input || '').trim().replace(/[.!?]+$/, '');
+  const m =
+    clean.match(/^(?:please\s+|can you\s+)?(?:set|create|add|put)\s+(?:an?\s+)?alarm\s+(?:for|at|on|to)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|morning|evening|night|afternoon)?(?:\s+(?:for|to|called|named|label)\s+(.+))?$/i) ||
+    clean.match(/^(?:please\s+|can you\s+)?wake\s+me\s+up\s+(?:at|around)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|morning|evening|night|afternoon)?(?:\s+(?:for|to)\s+(.+))?$/i) ||
+    clean.match(/^alarm\s+(?:for|at)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|morning|evening|night|afternoon)?(?:\s+(?:for|to|called)\s+(.+))?$/i);
+  if (!m) return null;
+  let hour = Number(m[1]);
+  const minute = Number(m[2] || 0);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
+
+  const mer = (m[3] || '').replace(/\./g, '').toLowerCase();
+  if ((mer === 'pm' || mer === 'evening' || mer === 'night' || mer === 'afternoon') && hour < 12) {
+    hour += 12;
+  } else if ((mer === 'am' || mer === 'morning') && hour === 12) {
+    hour = 0;
+  }
+
+  const label = (m[4] || '').trim() || 'Sigma Alarm';
+  const h12 = hour % 12 || 12;
+  const ampm = hour < 12 ? 'AM' : 'PM';
+  const displayTime = `${h12}:${String(minute).padStart(2, '0')} ${ampm}`;
+  return { hour, minute, label, displayTime };
 }
 
 async function fetchWeather(cityQuery, settings) {
@@ -360,6 +386,13 @@ export async function processMobileCommand(rawInput) {
     };
   }
 
+  if (!/\bsettings\b/i.test(lower) && /\b(?:battery|battery\s+(?:level|status|percent|percentage))\b/i.test(lower)) {
+    return {
+      reply: `Checking phone battery, ${settings.userName}...`,
+      phoneAction: { type: 'battery_status' }
+    };
+  }
+
   if (/\b(briefing|summary|daily summary|status)\b/.test(lower)) {
     const tasks = readList(TASKS_KEY).filter((t) => !t.done);
     const notes = readList(NOTES_KEY);
@@ -378,6 +411,79 @@ export async function processMobileCommand(rawInput) {
   if (taskMatch) {
     const task = addTask(taskMatch[1]);
     return { reply: `Added task "${task.title}", ${settings.userName}.` };
+  }
+
+  const alarm = parseAlarmCommand(input);
+  if (alarm) {
+    return {
+      reply: `Setting alarm for ${alarm.displayTime}${alarm.label !== 'Sigma Alarm' ? ` (${alarm.label})` : ''}, ${settings.userName}.`,
+      phoneAction: { type: 'set_alarm', ...alarm }
+    };
+  }
+
+  if (/^(?:show|open|check|list|my)\s+(?:all\s+)?alarms?$/i.test(lower)) {
+    return {
+      reply: `Opening your alarms, ${settings.userName}.`,
+      phoneAction: { type: 'show_alarms' }
+    };
+  }
+
+  const flashMatch = lower.match(/^(?:turn\s+)?(on|off)\s+(?:the\s+)?(?:flashlight|torch|flash)|^(?:flashlight|torch|flash)\s+(on|off)$/i);
+  if (flashMatch) {
+    const turnOn = (flashMatch[1] || flashMatch[2] || '').toLowerCase() === 'on';
+    return {
+      reply: `Turning flashlight ${turnOn ? 'ON' : 'OFF'}, ${settings.userName}.`,
+      phoneAction: { type: 'flashlight', on: turnOn }
+    };
+  }
+
+  if (/^(?:increase|raise|turn up)\s+(?:the\s+)?volume$|^volume\s+up$/i.test(lower)) {
+    return { reply: `Increasing volume, ${settings.userName}.`, phoneAction: { type: 'volume', op: 'up' } };
+  }
+  if (/^(?:decrease|lower|turn down)\s+(?:the\s+)?volume$|^volume\s+down$/i.test(lower)) {
+    return { reply: `Lowering volume, ${settings.userName}.`, phoneAction: { type: 'volume', op: 'down' } };
+  }
+  if (/^(?:max|full)\s+volume$/i.test(lower)) {
+    return { reply: `Setting volume to maximum, ${settings.userName}.`, phoneAction: { type: 'volume', op: 'max' } };
+  }
+  if (/^(?:mute(?:\s+phone|\s+volume)?|unmute(?:\s+phone|\s+volume)?)$/i.test(lower)) {
+    const op = lower.startsWith('unmute') ? 'unmute' : 'mute';
+    return { reply: `${op === 'mute' ? 'Muted' : 'Unmuted'} media volume, ${settings.userName}.`, phoneAction: { type: 'volume', op } };
+  }
+  if (/^(?:silent|vibrate|normal|ring)\s*(?:mode)?$/i.test(lower)) {
+    const mode = lower.startsWith('silent') ? 'silent' : lower.startsWith('vibrate') ? 'vibrate' : 'normal';
+    return { reply: `Switching phone ringer to ${mode} mode, ${settings.userName}.`, phoneAction: { type: 'ringer', mode } };
+  }
+
+  if (/^(?:next|skip)\s+(?:the\s+)?(?:song|music|track)$/i.test(lower)) {
+    return { reply: `Skipping to next track, ${settings.userName}.`, phoneAction: { type: 'media_key', action: 'next' } };
+  }
+  if (/^(?:previous|prev|back)\s+(?:the\s+)?(?:song|music|track)$/i.test(lower)) {
+    return { reply: `Switching to previous track, ${settings.userName}.`, phoneAction: { type: 'media_key', action: 'prev' } };
+  }
+  if (/^(?:pause|resume)\s*(?:the\s+)?(?:song|music|track|playback)?$/i.test(lower)) {
+    return { reply: `Toggling playback, ${settings.userName}.`, phoneAction: { type: 'media_key', action: 'play_pause' } };
+  }
+
+  const settingsMatch = lower.match(/^(?:open\s+)?(wifi|wi-fi|bluetooth|battery|display|sound)\s+settings$|^open\s+(wifi|wi-fi|bluetooth|settings)$/i);
+  if (settingsMatch) {
+    const rawTarget = (settingsMatch[1] || settingsMatch[2] || 'settings').replace('-', '');
+    const target = rawTarget === 'wifi' || rawTarget === 'bluetooth' || rawTarget === 'battery' || rawTarget === 'display' || rawTarget === 'sound' ? rawTarget : 'settings';
+    return {
+      reply: `Opening ${target} settings, ${settings.userName}.`,
+      phoneAction: { type: 'open_settings', target }
+    };
+  }
+
+  const calMatch = input.match(/^(?:add\s+(?:a\s+)?(?:calendar\s+)?event|remind\s+me\s+(?:tomorrow|today)?\s*(?:to|about)?)\s+(.+)$/i);
+  if (calMatch && !parseTimerCommand(input)) {
+    const title = calMatch[1].trim();
+    const isTomorrow = /\btomorrow\b/i.test(input);
+    const startMs = isTomorrow ? Date.now() + 86400000 : Date.now() + 3600000;
+    return {
+      reply: `Opening calendar event for "${title}", ${settings.userName}.`,
+      phoneAction: { type: 'calendar_event', title, startMs }
+    };
   }
 
   const timer = parseTimerCommand(input);
@@ -564,8 +670,8 @@ export async function processMobileCommand(rawInput) {
         `You are ${settings.assistantName} Mobile, a concise, helpful J.A.R.V.I.S.-style AI assistant running directly on the user's phone.`,
         `User name: "${settings.userName}". Saved contacts sample: ${contactsHint || 'none'}.`,
         settings.profileText ? `User personal profile & study preferences: ${settings.profileText}` : '',
-        `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"play_song"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer", "value": string}}.`,
-        `Keep voice replies crisp (1-3 sentences, unless answering a study/concept question).`
+        `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"play_song"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer"|"set_alarm"|"flashlight", "value": string}}.`,
+        `For set_alarm set value as "<HH:MM 24h>|<label>". For flashlight set value as "on" or "off". Keep voice replies crisp (1-3 sentences, unless answering a study/concept question).`
       ].filter(Boolean).join('\n');
       const data = await postGeminiDirect(settings, {
         systemInstruction: { parts: [{ text: sys }] },
@@ -601,6 +707,14 @@ export async function processMobileCommand(rawInput) {
       else if (a?.type === 'set_timer' && a.value) {
         const [sec, ...lbl] = String(a.value).split('|');
         if (Number(sec) > 0) timerOut = { seconds: Number(sec), label: lbl.join('|') || 'Timer' };
+      } else if (a?.type === 'set_alarm' && a.value) {
+        const [hhmm, ...lbl] = String(a.value).split('|');
+        const [hh, mm] = hhmm.split(':').map(Number);
+        if (Number.isInteger(hh) && Number.isInteger(mm)) {
+          phoneAction = { type: 'set_alarm', hour: hh, minute: mm, label: lbl.join('|') || 'Sigma Alarm' };
+        }
+      } else if (a?.type === 'flashlight' && a.value) {
+        phoneAction = { type: 'flashlight', on: String(a.value).toLowerCase() === 'on' };
       }
 
       return { reply: parsed.reply || 'Done.', phoneAction, timer: timerOut };

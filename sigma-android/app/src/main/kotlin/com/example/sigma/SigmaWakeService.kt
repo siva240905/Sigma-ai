@@ -31,6 +31,8 @@ class SigmaWakeService : Service() {
         const val WAKE_ALERT_NOTIF_ID = 4243
         const val ACTION_STOP = "com.example.sigma.ACTION_STOP_BG"
         const val ACTION_WAKE_NOW = "com.example.sigma.ACTION_WAKE_NOW"
+        const val ACTION_PAUSE_MIC = "com.example.sigma.ACTION_PAUSE_MIC"
+        const val ACTION_RESUME_MIC = "com.example.sigma.ACTION_RESUME_MIC"
         const val PREFS = "sigma_native_prefs"
         const val KEY_BG_ENABLED = "bg_enabled"
         const val KEY_CLAP_ENABLED = "clap_enabled"
@@ -38,6 +40,7 @@ class SigmaWakeService : Service() {
     }
 
     @Volatile private var listeningLoopActive = false
+    @Volatile private var micPausedForSpeech = false
     private var workerThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -56,6 +59,23 @@ class SigmaWakeService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_PAUSE_MIC) {
+            micPausedForSpeech = true
+            listeningLoopActive = false
+            workerThread?.interrupt()
+            workerThread = null
+            return START_STICKY
+        }
+
+        if (intent?.action == ACTION_RESUME_MIC) {
+            micPausedForSpeech = false
+            val hasMicNow = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (hasMicNow && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_CLAP_ENABLED, true)) {
+                startClapMonitor()
+            }
+            return START_STICKY
+        }
+
         if (intent?.action == ACTION_WAKE_NOW) {
             launchSigmaListening()
         }
@@ -69,7 +89,7 @@ class SigmaWakeService : Service() {
             startForeground(NOTIF_ID, notif)
         }
 
-        if (hasMic && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_CLAP_ENABLED, true)) {
+        if (hasMic && !micPausedForSpeech && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_CLAP_ENABLED, true)) {
             startClapMonitor()
         }
         return START_STICKY

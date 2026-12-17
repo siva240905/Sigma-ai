@@ -138,9 +138,40 @@ function resumeMobileWake() {
   }
 }
 
+function hasNativeBridge() {
+  return Boolean(window.SigmaNative && typeof window.SigmaNative.isNativeApp === 'function' && window.SigmaNative.isNativeApp());
+}
+
+let pendingNativeTtsDone = null;
+
 function speak(text, onDone = null) {
   const s = getMobileSettings();
-  if (!s.ttsEnabled || !('speechSynthesis' in window)) {
+  if (!s.ttsEnabled) {
+    muteUntil = 0;
+    setOrb('idle', 'SIGMA');
+    if (onDone) onDone();
+    else resumeMobileWake();
+    return;
+  }
+  if (hasNativeBridge() && typeof window.SigmaNative.speak === 'function') {
+    isSpeaking = true;
+    muteUntil = Date.now() + 9000;
+    setOrb('speaking', 'SPEAKING');
+    pendingNativeTtsDone = () => {
+      pendingNativeTtsDone = null;
+      isSpeaking = false;
+      muteUntil = Date.now() + 350;
+      setOrb('idle', 'SIGMA');
+      if (onDone) onDone();
+      else resumeMobileWake();
+    };
+    window.__onNativeTtsEnd = () => {
+      if (pendingNativeTtsDone) pendingNativeTtsDone();
+    };
+    window.SigmaNative.speak(String(text || ''));
+    return;
+  }
+  if (!('speechSynthesis' in window)) {
     muteUntil = 0;
     setOrb('idle', 'SIGMA');
     if (onDone) onDone();
@@ -291,7 +322,71 @@ function executePhoneAction(payload) {
     actionLink.textContent = `TAP TO SMS ${payload.name || payload.phone}`;
     actionBanner.classList.remove('hidden');
     window.location.href = href;
+  } else if (payload.type === 'set_alarm') {
+    if (hasNativeBridge() && window.SigmaNative.setAlarm(Number(payload.hour), Number(payload.minute), String(payload.label || 'Sigma Alarm'))) {
+      return;
+    }
+    replyBox.textContent = `System Clock alarm needs the Sigma Android APK. Install Sigma APK or set ${payload.displayTime || 'alarm'} in Clock.`;
+  } else if (payload.type === 'show_alarms') {
+    if (hasNativeBridge() && window.SigmaNative.showAlarms()) return;
+    replyBox.textContent = 'Opening phone alarms requires the Sigma Android APK.';
+  } else if (payload.type === 'flashlight') {
+    if (hasNativeBridge() && window.SigmaNative.setFlashlight(Boolean(payload.on))) return;
+    replyBox.textContent = 'Flashlight control requires the Sigma Android APK.';
+  } else if (payload.type === 'volume') {
+    if (hasNativeBridge() && window.SigmaNative.adjustVolume(String(payload.op || 'up'))) return;
+    replyBox.textContent = 'Hardware volume control requires the Sigma Android APK.';
+  } else if (payload.type === 'ringer') {
+    if (hasNativeBridge()) {
+      const st = window.SigmaNative.setRingerMode(String(payload.mode || 'normal'));
+      if (st === 'permission') {
+        replyBox.textContent = 'Grant Do Not Disturb access for Sigma to switch Silent mode (opening settings).';
+        window.SigmaNative.openSystemSettings('dnd');
+      }
+      return;
+    }
+    replyBox.textContent = 'Ringer mode control requires the Sigma Android APK.';
+  } else if (payload.type === 'media_key') {
+    if (hasNativeBridge() && window.SigmaNative.sendMediaKey(String(payload.action || 'play_pause'))) return;
+  } else if (payload.type === 'battery_status') {
+    if (hasNativeBridge()) {
+      const info = String(window.SigmaNative.getBatteryStatus() || '');
+      if (info) {
+        const [pct, state] = info.split('|');
+        const msg = `Phone battery is at ${pct} (${state || 'ready'}).`;
+        replyBox.textContent = msg;
+        speak(msg);
+      }
+      return;
+    }
+    if (navigator.getBattery) {
+      navigator.getBattery().then((b) => {
+        const msg = `Phone battery is at ${Math.round(b.level * 100)}% (${b.charging ? 'charging' : 'discharging'}).`;
+        replyBox.textContent = msg;
+        speak(msg);
+      }).catch(() => {});
+    }
+  } else if (payload.type === 'open_settings') {
+    if (hasNativeBridge() && window.SigmaNative.openSystemSettings(String(payload.target || 'settings'))) return;
+    replyBox.textContent = 'Opening phone settings directly requires the Sigma Android APK.';
+  } else if (payload.type === 'calendar_event') {
+    if (hasNativeBridge() && window.SigmaNative.addCalendarEvent(String(payload.title || 'Sigma Event'), Number(payload.startMs || 0))) return;
+  } else if (payload.type === 'open_app_or_url') {
+    if (hasNativeBridge()) {
+      window.SigmaNative.openAppByName(String(payload.appName || payload.label || ''), String(payload.url || ''));
+      return;
+    }
+    const href = buildMobileHref(payload);
+    actionLink.href = href;
+    actionLink.target = '_blank';
+    actionBanner.classList.remove('hidden');
+    actionLink.textContent = `TAP TO OPEN ${payload.label || payload.url}`;
+    window.open(href, '_blank');
   } else if (payload.type === 'open_url' && payload.url) {
+    if (hasNativeBridge() && payload.label) {
+      const opened = window.SigmaNative.openAppByName(String(payload.label), '');
+      if (opened) return;
+    }
     const href = buildMobileHref(payload);
     actionLink.href = href;
     if (href.startsWith('intent:') || href.startsWith('tel:') || href.startsWith('sms:') || href.startsWith('mailto:')) {
@@ -659,11 +754,19 @@ async function runCommand(text) {
     syncWakeLock();
   }
   updateHeaderUi();
-  replyBox.textContent = res.reply;
-  if (res.timer) startTimer(res.timer);
+  if (res.phoneAction?.type !== 'battery_status') {
+    replyBox.textContent = res.reply;
+  }
+  if (res.timer) {
+    if (hasNativeBridge() && typeof window.SigmaNative.setSystemTimer === 'function') {
+      window.SigmaNative.setSystemTimer(Number(res.timer.seconds), String(res.timer.label || 'Sigma Timer'));
+    } else {
+      startTimer(res.timer);
+    }
+  }
   if (res.phoneAction) executePhoneAction(res.phoneAction);
-  if (res.phoneAction?.type === 'play_song') {
-    setOrb('idle', 'SIGMA');
+  if (res.phoneAction?.type === 'play_song' || res.phoneAction?.type === 'battery_status') {
+    if (res.phoneAction?.type === 'play_song') setOrb('idle', 'SIGMA');
     return;
   }
   if (res.continueListening) {
@@ -781,7 +884,49 @@ function scheduleModeTransition(delayMs = 150) {
   }, delayMs);
 }
 
+function startNativeVoice() {
+  isListening = true;
+  activeMode = 'command';
+  desiredMode = 'command';
+  setOrb('listening', 'LISTENING');
+  replyBox.textContent = 'Listening...';
+  window.__onNativeSpeechReady = () => {
+    setOrb('listening', 'LISTENING');
+  };
+  window.__onNativeSpeechResult = (text, isFinal) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    replyBox.textContent = clean;
+    if (isFinal) {
+      isListening = false;
+      activeMode = 'idle';
+      desiredMode = 'idle';
+      runCommand(clean);
+    }
+  };
+  window.__onNativeSpeechError = (msg) => {
+    isListening = false;
+    activeMode = 'idle';
+    desiredMode = 'idle';
+    setOrb('idle', 'SIGMA');
+    replyBox.textContent = `Voice: ${msg || 'Try again'}`;
+  };
+  window.__onNativeSpeechEnd = () => {
+    isListening = false;
+    activeMode = 'idle';
+    desiredMode = 'idle';
+    if (orbBtn.classList.contains('listening')) {
+      setOrb('idle', 'SIGMA');
+    }
+  };
+  window.SigmaNative.startListening();
+}
+
 function startCommandListening() {
+  if (hasNativeBridge()) {
+    startNativeVoice();
+    return;
+  }
   if (!recognition || preferAudioRecorder) {
     startAudioRecording();
     return;
@@ -889,6 +1034,18 @@ function initVoice() {
 }
 
 function triggerMic() {
+  if (hasNativeBridge()) {
+    if (isListening) {
+      isListening = false;
+      activeMode = 'idle';
+      desiredMode = 'idle';
+      setOrb('idle', 'SIGMA');
+      window.SigmaNative.stopListening();
+    } else {
+      startNativeVoice();
+    }
+    return;
+  }
   if (mediaRecorder && mediaRecorder.state === 'recording') { stopAudioRecording(); return; }
   if (preferAudioRecorder || !recognition) { startAudioRecording(); return; }
   if (isListening && activeMode === 'command') {
@@ -927,6 +1084,7 @@ async function importViaAndroidPicker() {
   }
 }
 
+window.__sigmaTriggerNativeMic = triggerMic;
 orbBtn.addEventListener('click', triggerMic);
 micBtn.addEventListener('click', triggerMic);
 dismissActionBtn.addEventListener('click', () => actionBanner.classList.add('hidden'));
