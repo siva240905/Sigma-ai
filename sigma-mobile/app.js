@@ -20,6 +20,7 @@ const timerPill = document.getElementById('timerPill');
 const cmdForm = document.getElementById('cmdForm');
 const cmdInput = document.getElementById('cmdInput');
 const micBtn = document.getElementById('micBtn');
+const wakeBtn = document.getElementById('wakeBtn');
 const ttsBtn = document.getElementById('ttsBtn');
 const modeBtn = document.getElementById('modeBtn');
 const syncBtn = document.getElementById('syncBtn');
@@ -50,6 +51,14 @@ const clearContactsBtn = document.getElementById('clearContactsBtn');
 
 let recognition = null;
 let isListening = false;
+let desiredMode = 'idle'; // 'idle' | 'command' | 'wake'
+let activeMode = 'idle';  // 'idle' | 'command' | 'wake'
+let isSpeaking = false;
+let transitionTimer = null;
+let wakeBlocked = false;
+let lastRecognitionError = '';
+let muteUntil = 0;
+let screenWakeLock = null;
 let preferAudioRecorder = false;
 let mediaRecorder = null;
 let audioStream = null;
@@ -74,6 +83,10 @@ function updateHeaderUi() {
   const s = getMobileSettings();
   const isPcMode = s.mode === 'pc';
   ttsBtn.textContent = `TTS: ${s.ttsEnabled ? 'ON' : 'OFF'}`;
+  if (wakeBtn) {
+    wakeBtn.textContent = `WAKE: ${s.wakeWordEnabled ? 'ON' : 'OFF'}`;
+    wakeBtn.classList.toggle('accent', Boolean(s.wakeWordEnabled));
+  }
   modeBtn.textContent = isPcMode ? 'PC' : 'PHONE';
   cmdInput.placeholder = isPcMode ? 'Send command to your PC...' : 'Ask Sigma Mobile...';
   netBadge.textContent = pcLinked
@@ -100,16 +113,67 @@ function updateHeaderUi() {
   });
 }
 
-function speak(text) {
+async function syncWakeLock() {
   const s = getMobileSettings();
-  if (!s.ttsEnabled || !('speechSynthesis' in window)) return;
+  if (s.wakeWordEnabled && !document.hidden && 'wakeLock' in navigator) {
+    if (!screenWakeLock) {
+      try {
+        screenWakeLock = await navigator.wakeLock.request('screen');
+        screenWakeLock.addEventListener?.('release', () => {
+          screenWakeLock = null;
+        });
+      } catch {}
+    }
+  } else if (screenWakeLock) {
+    try { await screenWakeLock.release(); } catch {}
+    screenWakeLock = null;
+  }
+}
+
+function resumeMobileWake() {
+  const s = getMobileSettings();
+  if (s.wakeWordEnabled && !wakeBlocked && !isSpeaking && desiredMode !== 'command') {
+    desiredMode = 'wake';
+    scheduleModeTransition(450);
+  }
+}
+
+function speak(text, onDone = null) {
+  const s = getMobileSettings();
+  if (!s.ttsEnabled || !('speechSynthesis' in window)) {
+    muteUntil = 0;
+    setOrb('idle', 'SIGMA');
+    if (onDone) onDone();
+    else resumeMobileWake();
+    return;
+  }
   speakWithVoice({
     text,
     voiceName: s.voiceName || '',
     rate: 1.03,
-    onStart: () => setOrb('speaking', 'SPEAKING'),
-    onEnd: () => setOrb('idle', 'SIGMA'),
-    onError: () => setOrb('idle', 'SIGMA')
+    onStart: () => {
+      isSpeaking = true;
+      muteUntil = Date.now() + 9000;
+      if (recognition && isListening) {
+        activeMode = 'idle';
+        try { recognition.abort(); } catch {}
+      }
+      setOrb('speaking', 'SPEAKING');
+    },
+    onEnd: () => {
+      isSpeaking = false;
+      muteUntil = Date.now() + 450;
+      setOrb('idle', 'SIGMA');
+      if (onDone) onDone();
+      else resumeMobileWake();
+    },
+    onError: () => {
+      isSpeaking = false;
+      muteUntil = Date.now() + 250;
+      setOrb('idle', 'SIGMA');
+      if (onDone) onDone();
+      else resumeMobileWake();
+    }
   });
 }
 
@@ -590,14 +654,23 @@ async function runCommand(text) {
     res = await processMobileCommand(cmd);
   }
 
+  if (res.settingsChanged && typeof res.settingsChanged === 'object') {
+    saveMobileSettings(res.settingsChanged);
+    syncWakeLock();
+  }
   updateHeaderUi();
   replyBox.textContent = res.reply;
-  if (res.phoneAction?.type !== 'play_song') {
-    speak(res.reply);
-  }
   if (res.timer) startTimer(res.timer);
   if (res.phoneAction) executePhoneAction(res.phoneAction);
-  if (!getMobileSettings().ttsEnabled || res.phoneAction?.type === 'play_song') setOrb('idle', 'SIGMA');
+  if (res.phoneAction?.type === 'play_song') {
+    setOrb('idle', 'SIGMA');
+    return;
+  }
+  if (res.continueListening) {
+    speak(res.reply, () => startCommandListening());
+    return;
+  }
+  speak(res.reply);
 }
 
 function stopAudioRecording() {
@@ -668,33 +741,149 @@ async function startAudioRecording() {
   }
 }
 
+function scheduleModeTransition(delayMs = 150) {
+  if (transitionTimer) clearTimeout(transitionTimer);
+  transitionTimer = setTimeout(() => {
+    transitionTimer = null;
+    if (!recognition || isSpeaking || isListening || document.hidden) return;
+    if (desiredMode === 'idle') return;
+    if (desiredMode === 'wake') {
+      if (!getMobileSettings().wakeWordEnabled || wakeBlocked) {
+        desiredMode = 'idle';
+        return;
+      }
+      if (Date.now() < muteUntil) {
+        scheduleModeTransition(Math.max(150, muteUntil - Date.now() + 60));
+        return;
+      }
+      try {
+        activeMode = 'wake';
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.start();
+      } catch {
+        activeMode = 'idle';
+      }
+      return;
+    }
+    if (desiredMode === 'command') {
+      try {
+        activeMode = 'command';
+        recognition.continuous = false;
+        recognition.interimResults = true;
+        recognition.start();
+      } catch {
+        activeMode = 'idle';
+        preferAudioRecorder = true;
+        startAudioRecording();
+      }
+    }
+  }, delayMs);
+}
+
+function startCommandListening() {
+  if (!recognition || preferAudioRecorder) {
+    startAudioRecording();
+    return;
+  }
+  muteUntil = 0;
+  desiredMode = 'command';
+  setOrb('listening', 'LISTENING');
+  if (isListening) {
+    if (activeMode === 'command') return;
+    try { recognition.abort(); } catch {}
+    scheduleModeTransition(220);
+    return;
+  }
+  scheduleModeTransition(10);
+}
+
 function initVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) return;
   recognition = new SR();
   recognition.lang = 'en-US';
   recognition.interimResults = true;
-  recognition.onstart = () => { isListening = true; setOrb('listening', 'LISTENING'); };
-  recognition.onresult = (e) => {
-    let t = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) t += e.results[i][0].transcript;
-    replyBox.textContent = t || '...';
-    if (e.results[e.results.length - 1].isFinal && t.trim()) runCommand(t.trim());
+  recognition.onstart = () => {
+    isListening = true;
+    lastRecognitionError = '';
+    activeMode = desiredMode === 'command' ? 'command' : 'wake';
+    if (activeMode === 'command') setOrb('listening', 'LISTENING');
   };
-  recognition.onerror = (e) => {
-    isListening = false;
-    if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture'].includes(e.error) && navigator.mediaDevices?.getUserMedia) {
-      preferAudioRecorder = true;
-      startAudioRecording();
+  recognition.onresult = (e) => {
+    if (isSpeaking || window.speechSynthesis?.speaking) return;
+    if (activeMode !== 'command' && Date.now() < muteUntil) return;
+
+    let full = '';
+    let hasFinal = false;
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      full += e.results[i][0].transcript;
+      if (e.results[i].isFinal) hasFinal = true;
+    }
+    const trimmed = full.trim();
+    if (activeMode === 'command') {
+      replyBox.textContent = trimmed || '...';
+    }
+    if (!hasFinal || !trimmed) return;
+
+    if (activeMode === 'wake') {
+      const hasWake = /\b(?:hey|hi|ok|okay|yo|hello)?\s*sigma\b/i.test(trimmed);
+      if (!hasWake) return;
+      if (navigator.vibrate) navigator.vibrate([80]);
+      const afterWake = trimmed.replace(/^(?:hey|hi|ok|okay|yo|hello)?\s*sigma[\s,.:-]*/i, '').trim();
+      if (!afterWake || /^(?:wake\s+up|are\s+you\s+there)$/i.test(afterWake)) {
+        speak(`Yes, ${getMobileSettings().userName || 'Sir'}?`, () => startCommandListening());
+      } else {
+        desiredMode = 'idle';
+        activeMode = 'idle';
+        try { recognition.abort(); } catch {}
+        runCommand(afterWake);
+      }
       return;
     }
-    replyBox.textContent = `Voice unavailable (${e.error}). Add your Gemini key in SETUP or use keyboard mic.`;
-    setOrb('idle', 'SIGMA');
+
+    desiredMode = 'idle';
+    activeMode = 'idle';
+    try { recognition.stop(); } catch {}
+    runCommand(trimmed);
+  };
+  recognition.onerror = (e) => {
+    lastRecognitionError = String(e.error || '');
+    const wasCommand = activeMode === 'command' || desiredMode === 'command';
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
+      wakeBlocked = true;
+      desiredMode = 'idle';
+    }
+    if (wasCommand) {
+      isListening = false;
+      activeMode = 'idle';
+      desiredMode = 'idle';
+      if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture'].includes(lastRecognitionError) && navigator.mediaDevices?.getUserMedia) {
+        preferAudioRecorder = true;
+        startAudioRecording();
+        return;
+      }
+      replyBox.textContent = `Voice unavailable (${lastRecognitionError}). Add your Gemini key in SETUP or use keyboard mic.`;
+      setOrb('idle', 'SIGMA');
+    }
   };
   recognition.onend = () => {
     isListening = false;
-    if (orbBtn.classList.contains('listening') && (!mediaRecorder || mediaRecorder.state !== 'recording')) {
+    const endedMode = activeMode;
+    activeMode = 'idle';
+    if (desiredMode === 'command' && !isSpeaking) {
+      setOrb('listening', 'LISTENING');
+      scheduleModeTransition(60);
+      return;
+    }
+    if (endedMode === 'command' || (orbBtn.classList.contains('listening') && (!mediaRecorder || mediaRecorder.state !== 'recording'))) {
       setOrb('idle', 'SIGMA');
+    }
+    if (getMobileSettings().wakeWordEnabled && !wakeBlocked && !isSpeaking && !document.hidden) {
+      desiredMode = 'wake';
+      scheduleModeTransition(lastRecognitionError === 'network' ? 2500 : 750);
+    } else {
+      desiredMode = 'idle';
     }
   };
 }
@@ -702,9 +891,13 @@ function initVoice() {
 function triggerMic() {
   if (mediaRecorder && mediaRecorder.state === 'recording') { stopAudioRecording(); return; }
   if (preferAudioRecorder || !recognition) { startAudioRecording(); return; }
-  if (isListening) recognition.stop();
-  else {
-    try { recognition.start(); } catch { preferAudioRecorder = true; startAudioRecording(); }
+  if (isListening && activeMode === 'command') {
+    desiredMode = getMobileSettings().wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
+    activeMode = 'idle';
+    setOrb('idle', 'SIGMA');
+    try { recognition.stop(); } catch {}
+  } else {
+    startCommandListening();
   }
 }
 
@@ -770,6 +963,31 @@ ttsBtn.addEventListener('click', () => {
   const cur = getMobileSettings();
   saveMobileSettings({ ttsEnabled: !cur.ttsEnabled });
   updateHeaderUi();
+});
+
+wakeBtn?.addEventListener('click', async () => {
+  const cur = getMobileSettings();
+  const next = !cur.wakeWordEnabled;
+  saveMobileSettings({ wakeWordEnabled: next });
+  wakeBlocked = false;
+  updateHeaderUi();
+  await syncWakeLock();
+  if (next) {
+    if (!recognition) {
+      replyBox.textContent = 'Continuous "Sigma" wake word requires Chrome SpeechRecognition support; tap Orb/MIC to speak.';
+    } else {
+      desiredMode = 'wake';
+      scheduleModeTransition(150);
+      replyBox.textContent = 'Hands-free WAKE ON: Say "Sigma" anytime while Sigma Mobile is on screen (screen kept awake). Android/iOS OS stops web apps in background.';
+    }
+  } else {
+    if (activeMode === 'wake' && recognition) {
+      desiredMode = 'idle';
+      activeMode = 'idle';
+      try { recognition.abort(); } catch {}
+    }
+    replyBox.textContent = 'Hands-free wake turned OFF. Tap the Orb or MIC anytime.';
+  }
 });
 
 syncBtn.addEventListener('click', async () => {
@@ -930,11 +1148,19 @@ window.addEventListener('offline', () => {
   updateHeaderUi();
 });
 document.addEventListener('visibilitychange', () => {
+  syncWakeLock();
   if (!document.hidden && getMobileSettings().pcUrl && (!pcEvents || pcEvents.readyState === EventSource.CLOSED)) {
     connectPcBridge();
   }
   if (!document.hidden && cloudBrainReady) {
     pollCloudPhoneActions();
+  }
+  if (!document.hidden && getMobileSettings().wakeWordEnabled && !wakeBlocked && desiredMode !== 'command') {
+    desiredMode = 'wake';
+    scheduleModeTransition(300);
+  } else if (document.hidden && activeMode === 'wake' && recognition) {
+    activeMode = 'idle';
+    try { recognition.abort(); } catch {}
   }
 });
 
@@ -947,3 +1173,20 @@ initVoice();
 updateHeaderUi();
 initCloudBrain({ pullFull: true });
 connectPcBridge();
+
+const launchParams = new URLSearchParams(window.location.search);
+if (launchParams.get('handsfree') === '1') {
+  saveMobileSettings({ wakeWordEnabled: true });
+  updateHeaderUi();
+  syncWakeLock();
+  if (recognition) {
+    desiredMode = 'wake';
+    scheduleModeTransition(400);
+  }
+} else if (launchParams.get('wake') === '1') {
+  setTimeout(() => triggerMic(), 350);
+} else if (getMobileSettings().wakeWordEnabled && recognition) {
+  syncWakeLock();
+  desiredMode = 'wake';
+  scheduleModeTransition(500);
+}

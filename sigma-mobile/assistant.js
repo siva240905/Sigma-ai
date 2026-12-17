@@ -67,6 +67,7 @@ export function getMobileSettings() {
     gistId: '',
     gistToken: '',
     mode: 'phone',
+    wakeWordEnabled: false,
     profileText: ''
   };
   try {
@@ -315,8 +316,28 @@ export async function processMobileCommand(rawInput) {
   const settings = getMobileSettings();
   if (!input) return { reply: `Ready when you are, ${settings.userName}.` };
 
+  if (/^(?:hey\s+|hi\s+|ok\s+|okay\s+|yo\s+)?sigma(?:\s+(?:wake\s+up|are\s+you\s+there))?$/i.test(input.replace(/[.!?]+$/, '').trim())) {
+    return { reply: `Yes, ${settings.userName}? I'm listening.`, continueListening: true };
+  }
+
   input = input.replace(/^(?:hey\s+|ok\s+|hi\s+)?sigma[,:\s]+(?=\S)/i, '').trim();
   const lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+
+  if (/^(?:wake(?:\s+word)?\s+on|enable\s+wake(?:\s+word)?|turn\s+on\s+wake(?:\s+word)?)$/i.test(lower)) {
+    saveMobileSettings({ wakeWordEnabled: true });
+    return {
+      reply: `Hands-free wake enabled while Sigma Mobile is on screen, ${settings.userName}. Say "Sigma" anytime.`,
+      settingsChanged: { wakeWordEnabled: true }
+    };
+  }
+
+  if (/^(?:wake(?:\s+word)?\s+off|disable\s+wake(?:\s+word)?|turn\s+off\s+wake(?:\s+word)?)$/i.test(lower)) {
+    saveMobileSettings({ wakeWordEnabled: false });
+    return {
+      reply: `Hands-free wake disabled, ${settings.userName}.`,
+      settingsChanged: { wakeWordEnabled: false }
+    };
+  }
 
   const voiceMatch = input.match(/^(?:set|change|switch|reset)\s+(?:sigma(?:'s)?\s+)?voice(?:\s+(?:to|back to)\s+(.+))?$|^use\s+(.+?)\s+voice$/i);
   if (voiceMatch) {

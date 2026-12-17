@@ -15,5 +15,19 @@
       "type": "image/svg+xml",
       "purpose": "any maskable"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "Speak to Sigma",
+      "short_name": "Voice",
+      "description": "Open Sigma Mobile and start listening immediately",
+      "url": "./?wake=1"
+    },
+    {
+      "name": "Hands-Free Wake",
+      "short_name": "Hands-Free",
+      "description": "Open Sigma Mobile listening for 'Sigma' with screen awake",
+      "url": "./?handsfree=1"
+    }
   ]
 }
