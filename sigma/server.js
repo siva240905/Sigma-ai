@@ -299,6 +299,20 @@ async function handleRequest(req, res) {
       return;
     }
 
+    if (pathname === '/sigma.apk' && req.method === 'GET') {
+      const apkPath = path.resolve(ROOT_DIR, '..', 'sigma-android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+      if (!fs.existsSync(apkPath)) return sendJson(res, 404, { error: 'Sigma Android APK not built yet' });
+      const stat = fs.statSync(apkPath);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': stat.size,
+        'Content-Disposition': 'attachment; filename="sigma-mobile.apk"',
+        'Cache-Control': 'no-store'
+      });
+      fs.createReadStream(apkPath).pipe(res);
+      return;
+    }
+
     if (pathname === '/api/phone/auth' && req.method === 'POST') {
       const body = await readBody(req);
       const s = getSettings();
