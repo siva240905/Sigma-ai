@@ -1222,28 +1222,7 @@ async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', ex
   let body = explicitBody;
 
   if (!subject || !body) {
-    const pluginHit = await runPluginMatch(input, {
-    ...context,
-    settings,
-    isMobile,
-    askGemini: (prompt) => askGeminiText(prompt, settings)
-  });
-  if (pluginHit) {
-    appendHistory({ input, action: pluginHit.action || `plugin:${pluginHit.plugin}`, ok: true });
-    return pluginHit;
-  }
-
-  if (screenShareActive) {
-    try {
-      const b64 = await capturePcScreenBase64();
-      const vision = await analyzeScreenFrame(b64, 'image/jpeg', input);
-      return { ...vision, screenShareActive: true };
-    } catch {
-      // Fall through to normal Gemini chat if live capture fails
-    }
-  }
-
-  if (settings.geminiApiKey) {
+    if (settings.geminiApiKey) {
       try {
         const res = await postGeminiWithFallback(settings, {
           contents: [
@@ -1775,11 +1754,12 @@ async function executeAssistantCommand(rawInput, context = {}) {
     /^(?:come\s+(?:to\s+)?(?:the\s+)?front|come\s+in\s+front(?:\s+of\s+(?:the\s+)?task)?|bring\s+(?:sigma|orb)\s+(?:to\s+)?front|show\s+(?:sigma|orb)|focus\s+(?:sigma|orb)|pin\s+(?:sigma|orb)|stay\s+on\s+top|always\s+on\s+top)$/i.test(lower)
   ) {
     const front = await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: settings.port || 4242 });
-    const reply = /^(?:hey\s+|hi\s+|ok\s+|okay\s+|yo\s+|hello\s+)?sigma$/i.test(lower)
+    const isBareWake = /^(?:hey\s+|hi\s+|ok\s+|okay\s+|yo\s+|hello\s+)?sigma(?:\s+(?:wake\s+up|are\s+you\s+there))?$/i.test(lower);
+    const reply = isBareWake
       ? `Yes, ${settings.userName}? I'm right in front and listening.`
       : `Sigma Orb is now in front of your current task and pinned on top, ${settings.userName}.`;
     appendHistory({ input, action: 'orb_front', ok: true });
-    return { reply, action: 'orb_front', verified: Boolean(front.found || front.launched) };
+    return { reply, action: 'orb_front', continueListening: isBareWake, verified: Boolean(front.found || front.launched) };
   }
 
   if (/^(?:unpin\s+(?:sigma|orb)|send\s+(?:sigma|orb)\s+back|sigma\s+go\s+back)$/i.test(lower)) {
