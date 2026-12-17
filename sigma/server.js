@@ -197,6 +197,7 @@ export function triggerSigmaShutdown() {
 }
 
 let httpsServer = null;
+let activeHttpPort = Number(process.env.SIGMA_PORT || getSettings().port || 4242);
 let activeHttpsPort = null;
 
 function getCurrentLanIps() {
@@ -645,7 +646,7 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/open-browser' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
-      const launched = await openHudInDesktopBrowser(port, body.mode || 'tab', { forceReopen: Boolean(body.forceReopen) });
+      const launched = await openHudInDesktopBrowser(activeHttpPort, body.mode || 'tab', { forceReopen: Boolean(body.forceReopen) });
       return sendJson(res, 200, { ok: true, launched });
     }
 
@@ -655,7 +656,7 @@ async function handleRequest(req, res) {
         activate: body.activate !== false,
         topmost: body.topmost !== false,
         ensureOpen: body.ensureOpen !== false,
-        port
+        port: activeHttpPort
       });
       return sendJson(res, 200, { ok: true, ...resOrb });
     }
@@ -927,6 +928,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
   commandListener = onCommand;
   const settings = getSettings();
   const listenPort = Number(customPort || process.env.SIGMA_PORT || settings.port || 4242);
+  activeHttpPort = listenPort;
   const listenHttpsPort = Number(customHttpsPort || process.env.SIGMA_HTTPS_PORT || settings.httpsPort || 4443);
   const listenHost = process.env.SIGMA_HOST || settings.bindHost || '0.0.0.0';
 
