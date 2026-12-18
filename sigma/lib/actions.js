@@ -33,6 +33,12 @@ import {
   translateMultilingualCommand
 } from './jiwa.js';
 import {
+  buildLiveAnswerFallback,
+  fetchLiveContextForQuery,
+  isCurrentOrNewsQuery,
+  isNewsHeadlineRequest
+} from './live-news.js';
+import {
   completeTask,
   createConfirmation,
   createTask,
@@ -942,7 +948,7 @@ async function postGeminiWithFallback(settings, body) {
   throw new Error(`Gemini error (${lastStatus}): ${String(lastMessage).slice(0, 120)}`);
 }
 
-async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false, preContext = null } = {}) {
+async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '' } = {}) {
   if (!settings.geminiApiKey) return null;
   const profile = getProfile();
   const profileLine = profile?.summaryText ? `User personal profile & preferences: ${profile.summaryText}` : '';
@@ -975,6 +981,10 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
       .slice(0, 8)
       .map((c) => `${c.name}${c.email ? `<${c.email}>` : ''}${c.phone ? `[${c.phone}]` : ''}`)
       .join('; ') || 'none'}.`,
+    `Current real-world date & time: ${new Date().toString()}.`,
+    liveContextText
+      ? `=== LIVE WEB & NEWS CONTEXT (AUTHORITATIVE OVER TRAINING KNOWLEDGE & PRIOR TURNS) ===\n${liveContextText}\nUse ONLY these retrieved live facts for current officeholders, recent events, and news. Attribute statements explicitly to their named sources (e.g., Wikipedia, The Hindu, ANI News) early in your reply, and present political/current-affairs information neutrally without rankings or bias.`
+      : '',
     preContext?.workingMemoryText ? `=== CONTINUOUS CONVERSATION & LONG-TERM MEMORY ===\n${preContext.workingMemoryText}` : '',
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
@@ -2693,6 +2703,17 @@ async function executeAssistantCommand(rawInput, context = {}) {
     }
   }
 
+  const wantsLiveLookup = isCurrentOrNewsQuery(input);
+  let liveCtx = null;
+  if (wantsLiveLookup) {
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 58, currentAction: 'Fetching live news & facts...' });
+    try {
+      liveCtx = await fetchLiveContextForQuery(input, settings);
+    } catch {
+      liveCtx = null;
+    }
+  }
+
   if (settings.geminiApiKey) {
     if (taskId) updateTask(taskId, { status: 'Thinking', progress: 65, currentAction: 'Reasoning with Gemini AI...' });
     try {
@@ -2700,7 +2721,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
       const state = getState();
       const ai = await callGeminiIfConfigured(input, settings, telemetry, state, {
         isMobile,
-        preContext: context?.preContext || null
+        preContext: context?.preContext || null,
+        liveContextText: liveCtx?.contextText || ''
       });
       if (ai && ai.reply) {
         const execResult = await executeStructuredAction(ai.action, { isMobile });
@@ -2716,6 +2738,11 @@ async function executeAssistantCommand(rawInput, context = {}) {
       }
     } catch (err) {
       appendHistory({ input, action: 'gemini_error', ok: false });
+      const liveFallback = buildLiveAnswerFallback(input, liveCtx);
+      if (liveFallback) {
+        appendHistory({ input, action: 'live_news', ok: true });
+        return { reply: liveFallback, action: 'live_news' };
+      }
       if (/^(hi|hello|hey|sigma|wake up|are you there)/.test(lower)) {
         return {
           reply: `At your service, ${settings.userName}. Local Sigma systems are online (cloud AI is currently busy).`,
@@ -2727,6 +2754,25 @@ async function executeAssistantCommand(rawInput, context = {}) {
         action: 'error'
       };
     }
+  }
+
+  if (liveCtx?.contextText) {
+    const liveFallback = buildLiveAnswerFallback(input, liveCtx);
+    if (liveFallback) {
+      appendHistory({ input, action: 'live_news', ok: true });
+      return { reply: liveFallback, action: 'live_news' };
+    }
+  }
+
+  if (isNewsHeadlineRequest(input) && !liveCtx) {
+    try {
+      const retryCtx = await fetchLiveContextForQuery(input, settings);
+      const fallback = buildLiveAnswerFallback(input, retryCtx);
+      if (fallback) {
+        appendHistory({ input, action: 'live_news', ok: true });
+        return { reply: fallback, action: 'live_news' };
+      }
+    } catch {}
   }
 
   const wikiMatch = input.match(/^(?:wiki|wikipedia|who is|what is|tell me about)\s+(.+)$/i);

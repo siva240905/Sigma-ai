@@ -44,6 +44,119 @@ const MOBILE_APP_MAP = {
 
 let memory = [];
 
+function isMobileNewsHeadlineRequest(text) {
+  const lower = String(text || '').toLowerCase().trim();
+  return /\b(latest\s+news|today'?s?\s+news|present\s+news|breaking\s+news|current\s+news|top\s+news|headlines|news\s+update|current\s+affairs|news\s+(?:about|on|in|for)\b)\b|^news$/i.test(lower);
+}
+
+function isMobileCurrentOrNewsQuery(text) {
+  const lower = String(text || '').toLowerCase().trim();
+  if (isMobileNewsHeadlineRequest(lower)) return true;
+  return /\b(current|currently|present|presently|incumbent|now|today|latest|recent|recently|newest|2026|2027|who\s+is\s+(?:the\s+)?(?:cm|chief\s+minister|pm|prime\s+minister|president|governor|vice\s+president|mayor|ceo|captain|coach|winner|champion)|election|sworn\s+in|won\s+the|score|standings|price\s+of|gold\s+rate|petrol\s+price)\b/i.test(lower);
+}
+
+function normalizeMobileLiveQuery(rawQuery, profileText = '') {
+  const regionHint = /india|delhi|mumbai|bengaluru|hyderabad/i.test(profileText) && !/tamil\s*nadu|coimbatore|tirupur|madurai|chennai/i.test(profileText)
+    ? 'India'
+    : 'Tamil Nadu';
+  let q = String(rawQuery || '')
+    .trim()
+    .replace(/[?!.]+$/g, '')
+    .replace(/^(?:hey\s+|hi\s+|ok\s+|okay\s+)?sigma[,:\s]+/i, '')
+    .replace(/^(?:can you tell me|tell me|what is|who is|who was|who are|give me|show me)\s+/i, '')
+    .replace(/\b(?:right now|at present|nowadays)\b/gi, '')
+    .replace(/\bcm\b/gi, 'Chief Minister')
+    .replace(/\bpm\b/gi, 'Prime Minister')
+    .replace(/\btn\b/gi, 'Tamil Nadu');
+
+  if (!isMobileNewsHeadlineRequest(rawQuery)) {
+    q = q
+      .replace(/^(?:the|a|an)\s+/i, '')
+      .replace(/\b(?:the\s+)?(?:current|currently|present|presently|incumbent)\b/gi, '');
+  }
+  q = q.replace(/\s+/g, ' ').trim();
+
+  if (/\bchief minister\b/i.test(q) && !/\b(tamil nadu|kerala|karnataka|andhra|telangana|delhi|maharashtra|uttar pradesh|west bengal|gujarat|bihar|odisha|india|of\s+[a-z]{3,})\b/i.test(q)) {
+    q = `${q} of ${regionHint}`;
+  } else if (/\bprime minister\b/i.test(q) && !/\bof\s+[a-z]{3,}\b/i.test(q)) {
+    q = `${q} of India`;
+  }
+  return q || 'India latest news';
+}
+
+async function fetchMobileLiveContext(rawQuery, settings = {}) {
+  const normalized = normalizeMobileLiveQuery(rawQuery, settings.profileText || '');
+  const wantsNews = isMobileNewsHeadlineRequest(rawQuery);
+  let data = null;
+
+  if (typeof window !== 'undefined' && /^https?:/.test(window.location?.protocol || '')) {
+    try {
+      const res = await fetch(`./api/live?q=${encodeURIComponent(normalized)}&news=${wantsNews ? '1' : '0'}`, {
+        signal: AbortSignal.timeout(5000)
+      });
+      if (res.ok) data = await res.json();
+    } catch {}
+  }
+
+  // Fallback directly to Wikipedia API with CORS if serverless /api/live is unreachable
+  if (!data && !wantsNews) {
+    try {
+      const srUrl = `https://en.wikipedia.org/w/api.php?origin=*&action=query&list=search&srsearch=${encodeURIComponent(normalized)}&format=json&srlimit=2`;
+      const srJson = await fetch(srUrl, { signal: AbortSignal.timeout(4000) }).then((r) => (r.ok ? r.json() : null));
+      const topTitle = srJson?.query?.search?.[0]?.title;
+      if (topTitle) {
+        const exUrl = `https://en.wikipedia.org/w/api.php?origin=*&action=query&prop=extracts&exintro=1&explaintext=1&titles=${encodeURIComponent(topTitle)}&format=json`;
+        const exJson = await fetch(exUrl, { signal: AbortSignal.timeout(4000) }).then((r) => (r.ok ? r.json() : null));
+        const page = Object.values(exJson?.query?.pages || {})[0];
+        const extract = String(page?.extract || '').trim();
+        if (extract) {
+          const sentences = extract.split(/(?<=[.!?])\s+/).filter(Boolean);
+          const current = sentences.filter((s) =>
+            /\b(incumbent|current|currently|present|since|2025|2026|2027|assumed office|sworn in|succeeded)\b/i.test(s)
+          );
+          data = {
+            news: [],
+            wiki: {
+              title: topTitle,
+              summary: (current.length ? current.slice(-2) : sentences.slice(0, 2)).join(' ').trim()
+            }
+          };
+        }
+      }
+    } catch {}
+  }
+
+  if (!data) return null;
+  const news = Array.isArray(data.news) ? data.news : [];
+  const wiki = data.wiki || null;
+  const lines = [];
+  if (wiki?.summary) lines.push(`[Wikipedia — ${wiki.title}]: ${wiki.summary}`);
+  if (news.length) {
+    lines.push('[Recent News Headlines]:');
+    for (const item of news.slice(0, 4)) {
+      lines.push(`- ${item.title} (${item.source}, ${item.pubDate})`);
+    }
+  }
+  return { query: normalized, wantsNews, wiki, news, contextText: lines.join('\n') };
+}
+
+function buildMobileLiveFallback(liveCtx) {
+  if (!liveCtx) return '';
+  if (liveCtx.wantsNews || (!liveCtx.wiki && liveCtx.news?.length)) {
+    if (!liveCtx.news?.length) return '';
+    const sources = [...new Set(liveCtx.news.slice(0, 4).map((n) => n.source))].join(', ');
+    const bullets = liveCtx.news.slice(0, 4).map((n, i) => `${i + 1}. ${n.title} (${n.source})`).join(' ');
+    return `Here are today's latest headlines according to ${sources}: ${bullets}`;
+  }
+  if (liveCtx.wiki?.summary) {
+    const newsHint = liveCtx.news?.[0]
+      ? ` Recent coverage from ${liveCtx.news[0].source} also reports: "${liveCtx.news[0].title}".`
+      : '';
+    return `According to Wikipedia (${liveCtx.wiki.title}): ${liveCtx.wiki.summary}${newsHint}`;
+  }
+  return '';
+}
+
 export function normalizePcUrl(raw) {
   let clean = String(raw || '').trim().replace(/\/+$/, '');
   if (!clean) return '';
@@ -663,13 +776,23 @@ export async function processMobileCommand(rawInput) {
     return { reply: `You're ${settings.userName}. Open SETUP to paste your profile or connect your PC to auto-sync your profile.` };
   }
 
+  const wantsLiveLookup = isMobileCurrentOrNewsQuery(input);
+  let liveCtx = null;
+  if (wantsLiveLookup) {
+    liveCtx = await fetchMobileLiveContext(input, settings).catch(() => null);
+  }
+
   if (settings.geminiApiKey) {
     try {
       const contactsHint = getContacts().slice(0, 15).map((c) => `${c.name}${c.phone ? `[${c.phone}]` : ''}`).join('; ');
       const sys = [
         `You are ${settings.assistantName} Mobile, a concise, helpful J.A.R.V.I.S.-style AI assistant running directly on the user's phone.`,
         `User name: "${settings.userName}". Saved contacts sample: ${contactsHint || 'none'}.`,
+        `Current real-world date & time: ${new Date().toString()}.`,
         settings.profileText ? `User personal profile & study preferences: ${settings.profileText}` : '',
+        liveCtx?.contextText
+          ? `=== LIVE WEB & NEWS CONTEXT (AUTHORITATIVE OVER TRAINING KNOWLEDGE & PRIOR TURNS) ===\n${liveCtx.contextText}\nUse ONLY these retrieved live facts for current officeholders, recent events, and news. Attribute statements explicitly to their named sources (e.g., Wikipedia, The Hindu, ANI News) early in your reply, and present political/current-affairs information neutrally without rankings or bias.`
+          : '',
         `Respond in JSON only: {"reply": string, "action": null | {"type": "open_app"|"open_url"|"play_song"|"web_search"|"maps_search"|"call_phone"|"send_sms"|"send_whatsapp"|"add_note"|"add_task"|"set_timer"|"set_alarm"|"flashlight", "value": string}}.`,
         `For set_alarm set value as "<HH:MM 24h>|<label>". For flashlight set value as "on" or "off". Keep voice replies crisp (1-3 sentences, unless answering a study/concept question).`
       ].filter(Boolean).join('\n');
@@ -719,8 +842,15 @@ export async function processMobileCommand(rawInput) {
 
       return { reply: parsed.reply || 'Done.', phoneAction, timer: timerOut };
     } catch (err) {
+      const liveFallback = buildMobileLiveFallback(liveCtx);
+      if (liveFallback) return { reply: liveFallback };
       return { reply: `AI error (${err.message}). Local phone commands remain ready.` };
     }
+  }
+
+  if (liveCtx?.contextText) {
+    const liveFallback = buildMobileLiveFallback(liveCtx);
+    if (liveFallback) return { reply: liveFallback };
   }
 
   const wikiMatch = input.match(/^(?:wiki|wikipedia|who is|what is|tell me about)\s+(.+)$/i);
