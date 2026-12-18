@@ -174,14 +174,14 @@ def move_mouse(x, y, human=True):
         time.sleep(0.03)
         return
 
-    # Jiwa human-like minimum-jerk curved pointer path with subtle overshoot on long moves
-    dur_ms = min(380.0, max(110.0, 120.0 + 48.0 * math.log2(1.0 + dist / 24.0)))
-    bend = (-1 if random.random() < 0.5 else 1) * min(65.0, dist * (0.04 + random.random() * 0.06))
-    steps = max(10, int(round(dur_ms / 10.0)))
+    # Jiwa human-like minimum-jerk curved pointer path with clear arc
+    dur_ms = min(520.0, max(220.0, 180.0 + 58.0 * math.log2(1.0 + dist / 24.0)))
+    bend = (-1 if random.random() < 0.5 else 1) * min(90.0, max(16.0, dist * (0.08 + random.random() * 0.06)))
+    steps = max(16, min(34, int(round(dur_ms / 15.0))))
     cx = (sx + tx) / 2.0 - (dy / dist) * bend
     cy = (sy + ty) / 2.0 + (dx / dist) * bend
     phase = random.random() * math.pi * 2.0
-    tremor = min(1.0, dist / 320.0)
+    tremor = min(1.2, dist / 280.0)
     step_sleep = (dur_ms / 1000.0) / steps
 
     for i in range(1, steps + 1):

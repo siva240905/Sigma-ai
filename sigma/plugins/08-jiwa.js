@@ -59,10 +59,10 @@ export default {
     }
 
     // 3. Task File Memory (select / choose / attach / current / clear)
-    if (/^(?:what(?:'s| is)\s+(?:the\s+)?current\s+file|remembered\s+file|active\s+file)$/i.test(lower)) {
+    if (/^(?:what(?:'s| is)\s+(?:the\s+)?current\s+file|remembered\s+file|active\s+file|screenshot\s+locat(?:ed|ion)|where\s+is\s+(?:the\s+)?screenshot)$/i.test(lower)) {
       const f = getRememberedFile();
       return {
-        reply: f ? `Remembered file: ${f.name} (${f.path}).` : 'No file remembered right now.',
+        reply: f ? `Remembered file: ${f.name} (${f.path}).` : 'No screenshot or file remembered in this session yet. Screenshots save to Pictures\\Sigma.',
         action: 'plugin_jiwa_file_info'
       };
     }

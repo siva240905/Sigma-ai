@@ -176,7 +176,48 @@ export default {
       };
     }
 
-    // 4. Direct Typing (when no target field specified)
+    // 4. Direct Curved Pointer Moves ("move mouse left/right/up/down", "move cursor to 500 300", "move mouse to center")
+    const dirMoveMatch = lower.match(
+      /^(?:please\s+)?(?:move|slide|glide)\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(left|right|up|down|center|middle)(?:\s+(\d+))?$/
+    );
+    if (dirMoveMatch) {
+      const dir = dirMoveMatch[1];
+      const delta = Math.max(40, Math.min(800, Number(dirMoveMatch[2] || 240)));
+      const cur = await runInput({ action: 'pointer' });
+      let tx = Number(cur.x || 960);
+      let ty = Number(cur.y || 540);
+      if (dir === 'left') tx = Math.max(5, tx - delta);
+      else if (dir === 'right') tx = tx + delta;
+      else if (dir === 'up') ty = Math.max(5, ty - delta);
+      else if (dir === 'down') ty = ty + delta;
+      else {
+        const ctx = await captureScreenContext({ scope: 'full', includeOcr: false }).catch(() => null);
+        tx = Math.round((ctx?.width || 1920) / 2);
+        ty = Math.round((ctx?.height || 1080) / 2);
+      }
+      await runInput({ action: 'move', x: tx, y: ty });
+      return {
+        reply: `Moved cursor smoothly to (${tx}, ${ty}).`,
+        action: 'plugin_freefall_move',
+        verified: true
+      };
+    }
+
+    const coordMoveMatch = lower.match(
+      /^(?:please\s+)?(?:move|point)\s+(?:the\s+)?(?:mouse|cursor|pointer)?\s*(?:to|at)?\s*(\d{1,4})[,\s]+(\d{1,4})$/
+    );
+    if (coordMoveMatch) {
+      const tx = Number(coordMoveMatch[1]);
+      const ty = Number(coordMoveMatch[2]);
+      await runInput({ action: 'move', x: tx, y: ty });
+      return {
+        reply: `Moved cursor smoothly to (${tx}, ${ty}).`,
+        action: 'plugin_freefall_move',
+        verified: true
+      };
+    }
+
+    // 5. Direct Typing (when no target field specified)
     const directTypeMatch = clean.match(/^(?:please\s+)?type\s+["']?(.+?)["']?$/i);
     if (directTypeMatch && !/\s+(?:in|into|on)\s+(?:the\s+|my\s+)?\S+/i.test(directTypeMatch[1])) {
       const textToType = directTypeMatch[1].trim();
@@ -186,8 +227,10 @@ export default {
       }
     }
 
-    // 5. Screen-Grounded Click / Type-in-Field / Guide Mode
-    const guideMatch = clean.match(/^(?:please\s+)?(?:guide me to|point(?: at| to)?|where is|highlight)\s+(.+)$/i);
+    // 6. Screen-Grounded Click / Type-in-Field / Guide Mode (Curved Human Pointer Motion)
+    const guideMatch = clean.match(
+      /^(?:please\s+)?(?:guide\s+me\s+to|point(?:\s+(?:at|to|on))?|pointer(?:\s+(?:at|to|on|over))?|(?:move\s+(?:the\s+)?)?(?:cursor|mouse|pointer|crusher|curser)\s+(?:at|to|on|tone|over)|hover(?:\s+(?:at|to|on|over))?|where\s+is|highlight)\s+(.+)$/i
+    );
     const clickTypeMatch = clean.match(
       /^(?:please\s+)?(?:(double|right)[\s-]+)?(?:click|tap|press\s+(?:the\s+)?(?:button\s+)?)\s+(.+?)(?:\s+and\s+type\s+(.+))?$/i
     );
