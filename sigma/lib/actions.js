@@ -24,6 +24,13 @@ import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
 import { listPlugins, loadPlugins, runPluginMatch, setPluginEnabled } from './plugins.js';
 import { formatTelemetrySummary, getTelemetry } from './telemetry.js';
 import { captureScreenContext } from './screen.js';
+import { isLocalWakeRunning, startLocalWakeEngine, stopLocalWakeEngine } from './local-wake.js';
+import {
+  resolveWorkflowSteps,
+  saveWorkflowDefinition,
+  splitChainedSteps,
+  translateMultilingualCommand
+} from './jiwa.js';
 import {
   completeTask,
   createConfirmation,
@@ -229,7 +236,7 @@ function findDesktopBrowser() {
   return BROWSER_PATHS.find((p) => fs.existsSync(p)) || null;
 }
 
-async function shellExecute(target, argumentList = []) {
+export async function shellExecute(target, argumentList = []) {
   const escapedTarget = target.replace(/'/g, "''");
   const psCmd =
     argumentList.length > 0
@@ -1627,6 +1634,87 @@ async function executeAssistantCommand(rawInput, context = {}) {
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
   }
 
+  // Jiwa multilingual Hinglish / Thanglish / alias translation
+  if (!isMobile) {
+    const translated = translateMultilingualCommand(input);
+    if (translated && translated !== input) {
+      input = translated;
+      lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+    }
+  }
+
+  // Jiwa workflow save / run
+  if (!isMobile && !context?.skipChain) {
+    const saveWfMatch = input.match(/^save\s+workflow\s+([^:]+):\s*(.+)$/i);
+    if (saveWfMatch) {
+      const wf = saveWorkflowDefinition(saveWfMatch[1], saveWfMatch[2]);
+      appendHistory({ input, action: 'jiwa_workflow_save', ok: true });
+      return {
+        reply: `Saved workflow "${wf.name}" (${wf.steps.length} steps${wf.fields.length ? `, inputs: ${wf.fields.join(', ')}` : ''}). Run it with: run workflow ${wf.name}`,
+        action: 'jiwa_workflow_save',
+        verified: true
+      };
+    }
+
+    const runWfMatch = input.match(/^run\s+workflow\s+(.+)$/i);
+    if (runWfMatch) {
+      const rawArg = runWfMatch[1].trim();
+      const parts = rawArg.split(/\s+/);
+      let wf = resolveWorkflowSteps(rawArg);
+      if (!wf && parts.length > 1) {
+        wf = resolveWorkflowSteps(parts[0], parts.slice(1).join(' '));
+      }
+      if (!wf) {
+        return { reply: `Workflow "${rawArg}" not found. Say "list workflows" to view saved workflows.`, action: 'jiwa_workflow_miss', verified: false };
+      }
+      const stepReplies = [];
+      for (let i = 0; i < wf.steps.length; i++) {
+        const res = await executeAssistantCommand(wf.steps[i], { ...context, skipChain: true });
+        if (res?.reply) stepReplies.push(res.reply);
+        if (i + 1 < wf.steps.length) await new Promise((r) => setTimeout(r, 320));
+      }
+      appendHistory({ input, action: `jiwa_workflow_run:${wf.name}`, ok: true });
+      return {
+        reply: `Ran workflow "${wf.name}": ${stepReplies.join(' -> ')}`,
+        action: `jiwa_workflow_run:${wf.name}`,
+        verified: true
+      };
+    }
+
+    // Jiwa multi-step command chaining (e.g. "open notepad and type hello", "snap chrome left and snap vscode right")
+    const chained = splitChainedSteps(input);
+    if (chained.length > 1) {
+      const replies = [];
+      for (let i = 0; i < chained.length; i++) {
+        const res = await executeAssistantCommand(chained[i], { ...context, skipChain: true });
+        if (res?.reply) replies.push(res.reply);
+        if (i + 1 < chained.length) await new Promise((r) => setTimeout(r, 380));
+      }
+      appendHistory({ input, action: 'jiwa_chain', ok: true });
+      return { reply: replies.join(' -> '), action: 'jiwa_chain', verified: true };
+    }
+  }
+
+  if (/^(?:local\s+wake\s+on|enable\s+local\s+wake|offline\s+wake\s+on)$/i.test(lower)) {
+    updateSettings({ localWakeEnabled: true });
+    startLocalWakeEngine({
+      onWakePhrase: async (heard) => {
+        await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: settings.port || 4242 });
+        const after = heard.replace(/^(?:hey\s+|hi\s+|hello\s+|okay\s+|ok\s+)?sigma\s*/i, '').trim();
+        if (after && !/^come\s+front$/i.test(after)) {
+          await processAssistantInput(after, { source: 'orb' });
+        }
+      }
+    });
+    return { reply: `Offline Windows "Hey Sigma" wake engine enabled, ${settings.userName}.`, action: 'local_wake_on', verified: isLocalWakeRunning() };
+  }
+
+  if (/^(?:local\s+wake\s+off|disable\s+local\s+wake|offline\s+wake\s+off)$/i.test(lower)) {
+    updateSettings({ localWakeEnabled: false });
+    stopLocalWakeEngine();
+    return { reply: `Offline Windows wake engine stopped, ${settings.userName}.`, action: 'local_wake_off', verified: true };
+  }
+
   if (/^(?:new\s+chat|new\s+conversation|start\s+(?:a\s+)?(?:new|fresh)\s+(?:chat|conversation))$/i.test(lower)) {
     const nextConv = startNewConversationSession('New Conversation');
     return {
@@ -2105,8 +2193,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
   const closeMatch = input.match(/^(?:please\s+|can you\s+)?(?:close|quit|exit|kill)\s+(.+)$/i);
   if (closeMatch) {
     const targetToClose = closeMatch[1].trim().replace(/[.!?]+$/, '').toLowerCase();
-    if (/^(?:the\s+|this\s+|current\s+)?tab$/i.test(targetToClose)) {
-      // Handled cleanly by Freefall browser hotkey plugin (ctrl+w)
+    if (/^(?:the\s+|this\s+|current\s+)?tab$/i.test(targetToClose) || /\bwindow$/i.test(targetToClose)) {
+      // Handled cleanly by Freefall browser hotkey (ctrl+w) or Jiwa respectful SC_CLOSE window control
     } else if (/^(all|all\s+apps?|all\s+applications?|everything)$/.test(targetToClose)) {
       return {
         reply: `Please name a specific app to close (for example, "close chrome" or "close notepad"), ${settings.userName}.`,
@@ -2509,6 +2597,9 @@ async function executeAssistantCommand(rawInput, context = {}) {
   const openMatch = input.match(/^(?:please\s+|can you\s+|could you\s+)?(?:open|launch|start)\s+(.+)$/i);
   if (openMatch) {
     const targetRaw = openMatch[1].replace(/\s+(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop|windows|phone|mobile)$/i, '').trim();
+    if (!isMobile && /^(?:my\s+)?(?:desktop|downloads|documents|pictures|videos)(?:\s+folder)?$/i.test(targetRaw)) {
+      // Let Jiwa plugin open user folders cleanly in Explorer
+    } else {
     if (isMobile) {
       const mobileTarget = resolveMobileTarget(targetRaw);
       if (mobileTarget) {
@@ -2550,6 +2641,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
       }
     } catch (err) {
       return { reply: `I couldn't launch that app: ${err.message}`, action: 'error', verified: false };
+    }
     }
   }
 

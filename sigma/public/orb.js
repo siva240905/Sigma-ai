@@ -427,6 +427,10 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   try {
     const events = new EventSource('/api/events?role=orb');
     events.addEventListener('ready', () => setOrbState('idle', idleLabel()));
+    events.addEventListener('activate', () => {
+      bringOrbFront(true);
+      if (activeMode !== 'command') startCommandListening();
+    });
     events.addEventListener('settings', (ev) => {
       try {
         const patch = JSON.parse(ev.data || '{}');

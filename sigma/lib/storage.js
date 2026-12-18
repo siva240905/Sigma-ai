@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   screenPermissionGranted: false,
   disabledPlugins: [],
   wakeWordEnabled: false,
+  localWakeEnabled: false,
   clapWakeEnabled: false,
   clapCount: 1,
   clapSensitivity: 'medium',

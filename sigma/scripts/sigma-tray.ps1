@@ -165,10 +165,37 @@ if ($ActivateOnStart) {
   Open-SigmaOrb
 } else {
   $notifyIcon.BalloonTipTitle = 'Sigma Online'
-  $notifyIcon.BalloonTipText = 'Click the Sigma tray icon anytime to activate the bottom-right Orb.'
+  $notifyIcon.BalloonTipText = 'Click the Sigma tray icon or press Ctrl+Space anytime to wake Sigma Orb.'
   $notifyIcon.ShowBalloonTip(3000)
 }
 
+# Register global Ctrl+Space hotkey (Jiwa-style quick wake from anywhere)
+$hotkeyCode = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class SigmaHotkeyWindow : NativeWindow {
+  public event Action HotkeyPressed;
+  [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+  [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+  public SigmaHotkeyWindow() { CreateHandle(new CreateParams()); }
+  protected override void WndProc(ref Message m) {
+    if (m.Msg == 0x0312 && m.WParam.ToInt32() == 9001 && HotkeyPressed != null) { HotkeyPressed(); }
+    base.WndProc(ref m);
+  }
+}
+'@
+try {
+  Add-Type -TypeDefinition $hotkeyCode -ReferencedAssemblies System.Windows.Forms -ErrorAction Stop
+  $hkWin = New-Object SigmaHotkeyWindow
+  [void][SigmaHotkeyWindow]::RegisterHotKey($hkWin.Handle, 9001, 0x0002, 0x20) # Ctrl + Space
+  $hkWin.add_HotkeyPressed({
+    Open-SigmaOrb
+    try { Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/overlay/activate" -TimeoutSec 2 | Out-Null } catch {}
+  })
+} catch {}
+
 [System.Windows.Forms.Application]::Run()
+try { if ($hkWin) { [void][SigmaHotkeyWindow]::UnregisterHotKey($hkWin.Handle, 9001); $hkWin.DestroyHandle() } } catch {}
 $mutex.ReleaseMutex()
 $mutex.Dispose()

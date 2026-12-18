@@ -1,0 +1,27 @@
+{
+  "wake": [
+    "hey sigma",
+    "hi sigma",
+    "hello sigma",
+    "okay sigma",
+    "ok sigma",
+    "sigma come front"
+  ],
+  "commands": [
+    "open chrome",
+    "open brave",
+    "open notepad",
+    "open calculator",
+    "open youtube",
+    "open vscode",
+    "scroll down",
+    "scroll up",
+    "next tab",
+    "previous tab",
+    "new tab",
+    "close tab",
+    "show desktop",
+    "take screenshot",
+    "come front"
+  ]
+}

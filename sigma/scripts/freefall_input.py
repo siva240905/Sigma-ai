@@ -7,6 +7,9 @@ input with Freefall's OUR_TAG = 0x05C7D1FE.
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
+import os
+import random
 import sys
 import time
 
@@ -132,7 +135,7 @@ def get_pointer():
     return int(pt.x), int(pt.y)
 
 
-def move_mouse(x, y):
+def _send_abs_move(x, y):
     vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
     vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
     vw = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
@@ -154,7 +157,45 @@ def move_mouse(x, y):
             ),
         )
     ])
-    time.sleep(0.03)
+
+
+def move_mouse(x, y, human=True):
+    tx, ty = int(x), int(y)
+    if not human:
+        _send_abs_move(tx, ty)
+        time.sleep(0.03)
+        return
+
+    sx, sy = get_pointer()
+    dx, dy = tx - sx, ty - sy
+    dist = math.hypot(dx, dy)
+    if dist < 4:
+        _send_abs_move(tx, ty)
+        time.sleep(0.03)
+        return
+
+    # Jiwa human-like minimum-jerk curved pointer path with subtle overshoot on long moves
+    dur_ms = min(380.0, max(110.0, 120.0 + 48.0 * math.log2(1.0 + dist / 24.0)))
+    bend = (-1 if random.random() < 0.5 else 1) * min(65.0, dist * (0.04 + random.random() * 0.06))
+    steps = max(10, int(round(dur_ms / 10.0)))
+    cx = (sx + tx) / 2.0 - (dy / dist) * bend
+    cy = (sy + ty) / 2.0 + (dx / dist) * bend
+    phase = random.random() * math.pi * 2.0
+    tremor = min(1.0, dist / 320.0)
+    step_sleep = (dur_ms / 1000.0) / steps
+
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        u = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
+        v = 1.0 - u
+        wobble = math.sin(phase + u * math.pi * 3.0) * tremor * math.sin(u * math.pi)
+        px = v * v * sx + 2.0 * v * u * cx + u * u * tx - (dy / dist) * wobble
+        py = v * v * sy + 2.0 * v * u * cy + u * u * ty + (dx / dist) * wobble
+        _send_abs_move(int(round(px)), int(round(py)))
+        time.sleep(step_sleep)
+
+    _send_abs_move(tx, ty)
+    time.sleep(0.045)
 
 
 def click_mouse(x=None, y=None, button='left', count=1):
@@ -394,6 +435,159 @@ def focus_target_app(move_pointer_if_outside=False):
     return title
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ('cbSize', wt.DWORD),
+        ('rcMonitor', wt.RECT),
+        ('rcWork', wt.RECT),
+        ('dwFlags', wt.DWORD),
+    ]
+
+
+def _get_proc_name(hwnd):
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ''
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid.value)
+    if not h:
+        return ''
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        sz = wt.DWORD(260)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return os.path.splitext(os.path.basename(buf.value))[0].lower()
+    finally:
+        k32.CloseHandle(h)
+    return ''
+
+
+def _find_matching_window(app_query=''):
+    q = str(app_query or '').strip().lower()
+    if q in ('files', 'file explorer', 'explorer', 'this pc'):
+        q = 'explorer'
+    elif q in ('vscode', 'vs code', 'visual studio code'):
+        q = 'code'
+    elif q in ('edge', 'microsoft edge'):
+        q = 'msedge'
+    elif q in ('word', 'microsoft word'):
+        q = 'winword'
+    elif q in ('excel', 'microsoft excel'):
+        q = 'excel'
+    elif q in ('calculator', 'calc'):
+        q = 'calculatorapp'
+
+    fg = user32.GetForegroundWindow()
+    if not q:
+        fg_title = _get_title(fg) if fg else ''
+        if fg and not _is_sigma_or_shell(fg_title):
+            return fg, fg_title, _get_proc_name(fg)
+        hwnd, title, _ = find_target_app_window()
+        return hwnd, title, (_get_proc_name(hwnd) if hwnd else '')
+
+    candidates = []
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        t = _get_title(hwnd)
+        if not t or _is_sigma_or_shell(t):
+            return True
+        proc = _get_proc_name(hwnd)
+        if (q == 'explorer' and _get_class(hwnd) == 'CabinetWClass') or q in proc or q in t.lower():
+            candidates.append((hwnd, t, proc))
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    if not candidates:
+        return 0, '', ''
+    for item in candidates:
+        if item[0] == fg:
+            return item
+    return candidates[0]
+
+
+def perform_window_op(op, app_query=''):
+    if op == 'show_desktop':
+        press_combo('win+d')
+        return {'ok': True, 'op': op, 'target': 'Desktop'}
+    if op == 'switch_apps':
+        press_combo('alt+tab')
+        return {'ok': True, 'op': op, 'target': 'Window Switcher'}
+
+    hwnd, title, proc = _find_matching_window(app_query)
+    if not hwnd:
+        return {'ok': False, 'op': op, 'error': f'No matching open window found for "{app_query}".'}
+
+    if op == 'minimize':
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        return {'ok': True, 'op': op, 'target': title or proc}
+    if op == 'maximize':
+        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+        return {'ok': True, 'op': op, 'target': title or proc}
+    if op == 'restore':
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        force_foreground_hwnd(hwnd)
+        return {'ok': True, 'op': op, 'target': title or proc}
+    if op == 'close_window':
+        # WM_SYSCOMMAND SC_CLOSE respects save prompts cleanly
+        user32.PostMessageW(hwnd, 0x0112, 0xF060, 0)
+        return {'ok': True, 'op': op, 'target': title or proc}
+    if op in ('snap_left', 'snap_right'):
+        if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, 9)
+            time.sleep(0.12)
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return {'ok': False, 'op': op, 'error': 'Could not read monitor work area.'}
+        wa = mi.rcWork
+        ww = wa.right - wa.left
+        wh = wa.bottom - wa.top
+        half = ww // 2
+        x = wa.left if op == 'snap_left' else (wa.left + half)
+        w = half if op == 'snap_left' else (ww - half)
+        user32.SetWindowPos(wt.HWND(hwnd), wt.HWND(0), x, wa.top, w, wh, 0x0040)
+        force_foreground_hwnd(hwnd)
+        return {'ok': True, 'op': op, 'target': title or proc, 'bounds': [x, wa.top, w, wh]}
+
+    return {'ok': False, 'op': op, 'error': f'Unsupported window op: {op}'}
+
+
+def attach_file_dialog(file_path):
+    if not file_path or not os.path.isfile(file_path):
+        return {'ok': False, 'error': 'Remembered file does not exist on disk.'}
+    fg = user32.GetForegroundWindow()
+    cls = _get_class(fg) if fg else ''
+    if cls != '#32770':
+        # Scan top-level visible #32770 Open dialog
+        found = [0]
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def cb(hwnd, lparam):
+            if user32.IsWindowVisible(hwnd) and _get_class(hwnd) == '#32770':
+                found[0] = hwnd
+                return False
+            return True
+
+        user32.EnumWindows(EnumWindowsProc(cb), 0)
+        fg = found[0]
+    if not fg:
+        return {'ok': False, 'error': 'No Open File dialog (#32770) is open. Click Choose File / Attach in your app first.'}
+
+    force_foreground_hwnd(fg)
+    time.sleep(0.12)
+    press_combo('alt+n')
+    time.sleep(0.08)
+    type_text(os.path.abspath(file_path))
+    time.sleep(0.08)
+    press_combo('enter')
+    return {'ok': True, 'file': os.path.basename(file_path)}
+
+
 def main():
     raw = sys.argv[1] if len(sys.argv) > 1 else '{}'
     cmd = json.loads(raw)
@@ -424,6 +618,12 @@ def main():
     elif act == 'orb_back':
         res = bring_orb_front(activate=False, topmost=False)
         print(json.dumps({'ok': True, **res}))
+    elif act == 'window_op':
+        res = perform_window_op(str(cmd.get('op', '')), str(cmd.get('app', '')))
+        print(json.dumps(res))
+    elif act == 'attach_file':
+        res = attach_file_dialog(str(cmd.get('path', '')))
+        print(json.dumps(res))
     elif act == 'press':
         target_title = focus_target_app(move_pointer_if_outside=False)
         chord = str(cmd.get('chord', ''))

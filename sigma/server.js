@@ -49,6 +49,7 @@ import {
   transcribeAudioWithGemini
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
+import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -167,6 +168,7 @@ setPhoneDispatcher(pushToPhone);
 
 export function triggerSigmaShutdown() {
   stopCloudBrainLoop();
+  stopLocalWakeEngine();
   for (const res of sseClients) {
     try {
       res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
@@ -985,6 +987,21 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
       if (result?.shutdownSigma) triggerSigmaShutdown();
     }
   });
+
+  if (settings.localWakeEnabled) {
+    startLocalWakeEngine({
+      onWakePhrase: async (heard) => {
+        await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: listenPort });
+        const after = heard.replace(/^(?:hey\s+|hi\s+|hello\s+|okay\s+|ok\s+)?sigma\s*/i, '').trim();
+        if (after && !/^come\s+front$/i.test(after)) {
+          const res = await processAssistantInput(after, { source: 'orb' });
+          if (commandListener) commandListener(after, res, 'orb');
+        } else {
+          broadcastSse('activate', { timestamp: Date.now(), source: 'local_wake' });
+        }
+      }
+    });
+  }
 
   return { server, httpsServer, port: listenPort, httpsPort: activeHttpsPort };
 }
