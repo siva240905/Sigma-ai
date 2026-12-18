@@ -379,14 +379,49 @@ def bring_orb_front(activate=True, topmost=True):
 
 
 def _is_sigma_or_shell(title):
-    u = title.upper()
-    return (not title) or ('SIGMA' in u) or title in ('Program Manager', 'Windows Input Experience', 'Task Switching')
+    t = (title or '').strip()
+    u = t.upper()
+    if not t:
+        return True
+    if u in (
+        'SIGMA',
+        'SIGMA ORB',
+        'SIGMA AI',
+        'SIGMA HUD',
+        'PROGRAM MANAGER',
+        'WINDOWS INPUT EXPERIENCE',
+        'MICROSOFT TEXT INPUT APPLICATION',
+        'TASK SWITCHING',
+        'SEARCH',
+        'START',
+    ):
+        return True
+    if u.startswith(('SIGMA //', 'SIGMA ORB', 'SIGMA OVERLAY', 'SIGMA MONITOR', 'ADMINISTRATOR: SIGMA', 'SELECT SIGMA')):
+        return True
+    return False
+
+
+def _is_cloaked_or_tool(hwnd):
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if ex & WS_EX_TOOLWINDOW:
+        return True
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if hr == 0 and cloaked.value != 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def find_target_app_window():
     fg = user32.GetForegroundWindow()
     fg_title = _get_title(fg) if fg else ''
-    if fg and not _is_sigma_or_shell(fg_title):
+    if fg and not _is_sigma_or_shell(fg_title) and not _is_cloaked_or_tool(fg):
         return fg, fg_title, _get_rect(fg)
 
     found = [0, '', None]
@@ -394,6 +429,8 @@ def find_target_app_window():
 
     def cb(hwnd, lparam):
         if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        if _is_cloaked_or_tool(hwnd):
             return True
         t = _get_title(hwnd)
         if _is_sigma_or_shell(t):

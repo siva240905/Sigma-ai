@@ -1423,12 +1423,17 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
     const closed = await closeAppByName(String(action.value || ''));
     if (closed) return { tag: `closed:${closed}` };
   } else if (action.type === 'open_url') {
+    const rawUrl = String(action.value || '').trim();
+    if (!rawUrl) return { tag: 'ignored_empty_url' };
     if (isMobile) {
-      const url = String(action.value || '');
-      return { tag: `phone_url:${url}`, phoneAction: { type: 'open_url', label: url, url } };
+      return { tag: `phone_url:${rawUrl}`, phoneAction: { type: 'open_url', label: rawUrl, url: rawUrl } };
     }
-    await openSafeUrl(String(action.value || ''));
-    return { tag: `opened_url:${action.value}` };
+    const normalizedUrl = /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(rawUrl) ? `https://${rawUrl}` : rawUrl;
+    if (!/^https?:\/\//i.test(normalizedUrl)) {
+      return { tag: 'ignored_non_http_url' };
+    }
+    await openSafeUrl(normalizedUrl);
+    return { tag: `opened_url:${normalizedUrl}` };
   } else if (action.type === 'play_song' && action.value) {
     const video = await findYouTubeVideo(String(action.value));
     if (isMobile) {
@@ -1529,10 +1534,25 @@ export async function processAssistantInput(rawInput, context = {}) {
 
   const lowerRaw = rawTrimmed.toLowerCase().replace(/[.!?]+$/, '').trim();
   const pendingConfirm = getLatestPendingConfirmation();
-  if (pendingConfirm && /^(?:yes|y|allow|allow once|always allow|confirm|proceed|ok|okay|do it)$/i.test(lowerRaw)) {
-    const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /always/i.test(lowerRaw);
+  const isNegativeConfirm = /^(?:no|n|cancel|deny|abort|stop|don't|do not|never|revoke|disable)(?:\s+.*)?$/i.test(lowerRaw);
+  const isAlwaysScreenPhrase =
+    pendingConfirm?.kind === 'screen_permission' &&
+    !isNegativeConfirm &&
+    (/\balways\b/i.test(lowerRaw) || /^(?:always\s+(?:allow|hello|halo|alow|screen)|allow\s+always|yes\s+always)$/i.test(lowerRaw));
+  if (
+    pendingConfirm &&
+    !isNegativeConfirm &&
+    (/^(?:yes|y|yeah|yep|yup|sure|allow|allow once|always|always allow|always hello|allow always|always allow screen|allow screen|always allow to see(?: the)? screen|confirm|proceed|ok|okay|do it)$/i.test(
+      lowerRaw
+    ) ||
+      isAlwaysScreenPhrase)
+  ) {
+    const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /\balways\b/i.test(lowerRaw);
     if (pendingConfirm.kind === 'screen_permission') grantScreenPermission({ persist: alwaysScreen });
     const res = await resolveConfirmation(pendingConfirm.id, true);
+    if (alwaysScreen && res?.reply) {
+      res.reply = `${res.reply} (Always-allow screen access saved.)`;
+    }
     if (res?.reply) {
       recordTurn({
         conversationId: activeConv.id,
@@ -1543,9 +1563,19 @@ export async function processAssistantInput(rawInput, context = {}) {
         verified: res.verified !== false
       });
     }
-    return { ...res, conversationId: activeConv.id, conversationTitle: activeConv.title };
+    return {
+      ...res,
+      ...(alwaysScreen ? { screenPermissionGranted: true } : {}),
+      conversationId: activeConv.id,
+      conversationTitle: activeConv.title
+    };
   }
-  if (pendingConfirm && /^(?:no|n|cancel|deny|abort|stop|don't|do not)$/i.test(lowerRaw)) {
+  if (pendingConfirm && isNegativeConfirm) {
+    if (pendingConfirm.kind === 'screen_permission' && /\balways\b|\bnever\b/i.test(lowerRaw)) {
+      sessionScreenAuthorized = false;
+      screenShareActive = false;
+      updateSettings({ screenPermissionGranted: false });
+    }
     const res = await resolveConfirmation(pendingConfirm.id, false);
     return { ...res, conversationId: activeConv.id, conversationTitle: activeConv.title };
   }
@@ -1805,16 +1835,28 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
-  if (/^(?:allow|grant|enable)\s+(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?$/i.test(lower)) {
-    grantScreenPermission({ persist: true });
-    return { reply: `Screen awareness permission granted, ${settings.userName}.`, action: 'screen_permission_granted', screenPermissionGranted: true };
-  }
-
-  if (/^(?:revoke|deny|disable)\s+(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?$/i.test(lower)) {
+  if (
+    /^(?:(?:please\s+)?(?:revoke|deny|disable|stop|turn\s+off|remove)\s+(?:always\s+allow(?:\s+screen)?|(?:sigma\s+)?(?:to\s+)?(?:always\s+)?see(?:ing)?\s*(?:the\s+|my\s+)?screen|(?:sigma\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?)|(?:do\s+not|don'?t|never|no)\s+always(?:\s+allow(?:\s+(?:to\s+)?see(?:\s+(?:the\s+|my\s+)?)?screen)?)?)$/i.test(
+      lower
+    )
+  ) {
     sessionScreenAuthorized = false;
     screenShareActive = false;
     updateSettings({ screenPermissionGranted: false });
     return { reply: `Screen awareness permission revoked, ${settings.userName}.`, action: 'screen_permission_revoked', screenPermissionGranted: false, screenShareActive: false };
+  }
+
+  if (
+    /^(?:(?:please\s+|fix\s+|enable\s+|turn\s+on\s+|set\s+|allow\s+|grant\s+)*(?:always\s+allow(?:\s+(?:to\s+)?(?:see|observe|view|read|access|use)\s*(?:the\s+|my\s+)?screen|\s+screen)?|(?:allow|grant|enable|turn\s+on)\s+(?:sigma\s+)?(?:to\s+)?(?:always\s+)?(?:see|observe|view|access|read)?\s*(?:the\s+|my\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?|screen\s+(?:always\s+allow|permission\s+on)))$/i.test(
+      lower
+    )
+  ) {
+    grantScreenPermission({ persist: true });
+    return {
+      reply: `Always-allow screen awareness is now enabled, ${settings.userName}. I won't ask again.`,
+      action: 'screen_permission_granted',
+      screenPermissionGranted: true
+    };
   }
 
   if (lower.startsWith('/cmd ') || lower.startsWith('cmd ') || lower.startsWith('run command ')) {
@@ -2319,7 +2361,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         kind: 'screen_permission',
         prompt: 'Allow SIGMA to observe your screen for live screen awareness?',
         execute: async () => {
-          grantScreenPermission({ persist: false });
+          if (!isScreenAuthorized()) grantScreenPermission({ persist: false });
           return startShare();
         }
       });
@@ -2354,7 +2396,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         kind: 'screen_permission',
         prompt: `Allow SIGMA to capture and analyze your ${captureScope === 'active' ? 'active application window' : 'current screen'}?`,
         execute: async () => {
-          grantScreenPermission({ persist: false });
+          if (!isScreenAuthorized()) grantScreenPermission({ persist: false });
           const vision = await observeScreenWithContext({ scope: captureScope, prompt: input, taskId });
           return { ...vision, screenShareActive, verified: true };
         }

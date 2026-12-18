@@ -80,8 +80,9 @@ export default {
 
     // 1. Instant Hotkeys (no LLM call, ~30ms)
     const hotkeyMap = [
-      [/^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?next\s+tab$/, 'ctrl+tab', 'Switched to next tab.'],
-      [/^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(?:previous|prev)\s+tab$/, 'ctrl+shift+tab', 'Switched to previous tab.'],
+      [/^(?:(?:go|switch|change|move)\s+(?:to\s+)?(?:the\s+)?next\s+tab|(?:switch|change|next)\s+(?:the\s+)?tab)$/, 'ctrl+tab', 'Switched to next tab.'],
+      [/^(?:(?:go|switch|change|move)\s+(?:to\s+)?(?:the\s+)?(?:previous|prev)\s+tab|(?:switch|change)\s+(?:to\s+)?(?:back|previous|prev)\s+tab)$/, 'ctrl+shift+tab', 'Switched to previous tab.'],
+      [/^(?:switch|change)\s+(?:to\s+)?(?:the\s+)?(?:other\s+|next\s+|last\s+)?(?:window|app|application)$/, 'alt+tab', 'Switched window.'],
       [/^(?:open\s+)?(?:a\s+)?new\s+tab$/, 'ctrl+t', 'Opened a new tab.'],
       [/^close\s+(?:the\s+|this\s+|current\s+)?tab$/, 'ctrl+w', 'Closed current tab.'],
       [/^zoom\s+in$/, 'ctrl+=', 'Zoomed in.'],
@@ -219,7 +220,10 @@ export default {
     const typeInMatch = clean.match(/^(?:please\s+)?type\s+["']?(.+?)["']?\s+(?:in|into|on)\s+(?:the\s+)?(.+)$/i);
 
     const isGuide = Boolean(guideMatch);
-    let targetDesc = (guideMatch?.[1] || clickTypeMatch?.[2] || typeInMatch?.[2] || '').trim();
+    let targetDesc = (guideMatch?.[1] || clickTypeMatch?.[2] || typeInMatch?.[2] || '')
+      .trim()
+      .replace(/^(?:on|at|to|the)\s+/i, '')
+      .trim();
     const followType = (clickTypeMatch?.[3] || typeInMatch?.[1] || '').trim();
     const clickButton = clickTypeMatch?.[1] === 'right' ? 'right' : 'left';
     const clickCount = clickTypeMatch?.[1] === 'double' ? 2 : 1;
@@ -290,7 +294,7 @@ export default {
         kind: 'screen_permission',
         prompt: `Allow SIGMA Freefall to inspect your screen and locate "${targetDesc}"?`,
         execute: async () => {
-          grantScreenPermission({ persist: false });
+          if (!isScreenAuthorized()) grantScreenPermission({ persist: false });
           return executeGrounded();
         }
       });
