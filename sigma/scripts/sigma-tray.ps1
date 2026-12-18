@@ -54,7 +54,7 @@ function Test-SigmaServer {
 
 function Start-SigmaServer {
   if (-not (Test-SigmaServer)) {
-    Start-Process -FilePath 'node' -ArgumentList '--optimize-for-size', '--max-old-space-size=64', 'server.js' -WorkingDirectory $rootDir -WindowStyle Hidden
+    Start-Process -FilePath 'node' -ArgumentList '--optimize-for-size', '--max-old-space-size=128', 'server.js' -WorkingDirectory $rootDir -WindowStyle Hidden
     for ($i = 0; $i -lt 20; $i++) {
       Start-Sleep -Milliseconds 150
       if (Test-SigmaServer) { break }
@@ -87,7 +87,7 @@ function Open-SigmaOrb {
 }
 
 function Open-SigmaTerminal {
-  Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', 'node --optimize-for-size --max-old-space-size=64 cli.js' -WorkingDirectory $rootDir
+  Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', 'node --optimize-for-size --max-old-space-size=128 cli.js' -WorkingDirectory $rootDir
 }
 
 [System.Windows.Forms.Application]::EnableVisualStyles()

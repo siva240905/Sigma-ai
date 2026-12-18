@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DATA_DIR, ROOT_DIR } from './storage.js';
 
@@ -11,13 +11,89 @@ const CAPTURE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'screen_capture.py');
 const WORKFLOWS_FILE = path.join(DATA_DIR, 'workflows.json');
 
 let rememberedFile = null;
+let freefallWorker = null;
+let freefallQueue = Promise.resolve();
+let freefallLineResolvers = [];
+let freefallStdoutBuf = '';
 
-export async function runFreefallInput(payload) {
-  const { stdout } = await execFileAsync('python', [INPUT_SCRIPT, JSON.stringify(payload)], {
-    timeout: 8000,
-    windowsHide: true
+function resetFreefallWorker(errMsg = 'Worker exited') {
+  const pending = freefallLineResolvers.splice(0);
+  for (const item of pending) {
+    clearTimeout(item.timer);
+    item.reject(new Error(errMsg));
+  }
+  freefallStdoutBuf = '';
+  freefallWorker = null;
+}
+
+export function stopFreefallWorker() {
+  if (!freefallWorker) return;
+  const proc = freefallWorker;
+  resetFreefallWorker('Worker stopped');
+  try { proc.kill(); } catch {}
+}
+
+function ensureFreefallWorker() {
+  if (freefallWorker && !freefallWorker.killed && freefallWorker.exitCode === null) {
+    return freefallWorker;
+  }
+  const proc = spawn('python', ['-u', INPUT_SCRIPT, '--daemon'], {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe']
   });
-  return JSON.parse(String(stdout || '{}').trim() || '{}');
+  freefallWorker = proc;
+  freefallStdoutBuf = '';
+  proc.stdout.on('data', (chunk) => {
+    freefallStdoutBuf += chunk.toString('utf8');
+    const lines = freefallStdoutBuf.split(/\r?\n/);
+    freefallStdoutBuf = lines.pop() || '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const waiter = freefallLineResolvers.shift();
+      if (!waiter) continue;
+      clearTimeout(waiter.timer);
+      try {
+        waiter.resolve(JSON.parse(line));
+      } catch (err) {
+        waiter.reject(err);
+      }
+    }
+  });
+  proc.on('exit', () => {
+    if (freefallWorker === proc) resetFreefallWorker('Freefall worker closed');
+  });
+  proc.on('error', (err) => {
+    if (freefallWorker === proc) resetFreefallWorker(err.message);
+  });
+  return proc;
+}
+
+export function runFreefallInput(payload) {
+  const runOnce = () =>
+    new Promise((resolve, reject) => {
+      const proc = ensureFreefallWorker();
+      const timer = setTimeout(() => {
+        const idx = freefallLineResolvers.findIndex((x) => x.timer === timer);
+        if (idx >= 0) freefallLineResolvers.splice(idx, 1);
+        stopFreefallWorker();
+        reject(new Error('Freefall input timed out'));
+      }, 8000);
+      freefallLineResolvers.push({ resolve, reject, timer });
+      try {
+        proc.stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        const idx = freefallLineResolvers.findIndex((x) => x.timer === timer);
+        if (idx >= 0) freefallLineResolvers.splice(idx, 1);
+        stopFreefallWorker();
+        reject(err);
+      }
+    });
+
+  const next = freefallQueue.then(runOnce, runOnce);
+  freefallQueue = next.catch(() => {});
+  return next;
 }
 
 export function getUserFolder(name) {

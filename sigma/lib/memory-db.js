@@ -19,6 +19,8 @@ export function getMemoryDb() {
   const db = new DatabaseSync(DB_PATH);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA temp_store = MEMORY;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS kv_meta (

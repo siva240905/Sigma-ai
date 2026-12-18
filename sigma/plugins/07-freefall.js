@@ -1,25 +1,11 @@
-import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { ROOT_DIR } from '../lib/storage.js';
 import { captureScreenContext } from '../lib/screen.js';
 import { createConfirmation } from '../lib/task-monitor.js';
 import { askGeminiVisionJson, grantScreenPermission, isScreenAuthorized } from '../lib/actions.js';
-
-const execFileAsync = promisify(execFile);
-const INPUT_SCRIPT = path.join(ROOT_DIR, 'scripts', 'freefall_input.py');
+import { runFreefallInput as runInput } from '../lib/jiwa.js';
 
 const REPEAT_WINDOW_MS = 15000;
 const NOTCH_WHEEL = 120; // Windows WHEEL_DELTA per notch
 let lastScroll = null; // { at, dy }
-
-async function runInput(payload) {
-  const { stdout } = await execFileAsync('python', [INPUT_SCRIPT, JSON.stringify(payload)], {
-    timeout: 8000,
-    windowsHide: true
-  });
-  return JSON.parse(String(stdout || '{}').trim() || '{}');
-}
 
 function isSensitiveTarget(text) {
   return /\b(delete|remove|trash|erase|pay|buy|checkout|purchase|transfer|submit|send|confirm|password|uninstall)\b/i.test(text);
@@ -183,23 +169,19 @@ export default {
     if (dirMoveMatch) {
       const dir = dirMoveMatch[1];
       const delta = Math.max(40, Math.min(800, Number(dirMoveMatch[2] || 240)));
-      const cur = await runInput({ action: 'pointer' });
-      let tx = Number(cur.x || 960);
-      let ty = Number(cur.y || 540);
-      if (dir === 'left') tx = Math.max(5, tx - delta);
-      else if (dir === 'right') tx = tx + delta;
-      else if (dir === 'up') ty = Math.max(5, ty - delta);
-      else if (dir === 'down') ty = ty + delta;
-      else {
-        const ctx = await captureScreenContext({ scope: 'full', includeOcr: false }).catch(() => null);
-        tx = Math.round((ctx?.width || 1920) / 2);
-        ty = Math.round((ctx?.height || 1080) / 2);
-      }
-      await runInput({ action: 'move', x: tx, y: ty });
+      const payload =
+        dir === 'center' || dir === 'middle'
+          ? { action: 'move_rel', center: true }
+          : {
+              action: 'move_rel',
+              dx: dir === 'left' ? -delta : dir === 'right' ? delta : 0,
+              dy: dir === 'up' ? -delta : dir === 'down' ? delta : 0
+            };
+      const mv = await runInput(payload);
       return {
-        reply: `Moved cursor smoothly to (${tx}, ${ty}).`,
+        reply: `Moved cursor smoothly to (${mv.x}, ${mv.y}).`,
         action: 'plugin_freefall_move',
-        verified: true
+        verified: Boolean(mv.ok)
       };
     }
 

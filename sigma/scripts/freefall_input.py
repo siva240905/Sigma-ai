@@ -174,10 +174,10 @@ def move_mouse(x, y, human=True):
         time.sleep(0.03)
         return
 
-    # Jiwa human-like minimum-jerk curved pointer path with clear arc
-    dur_ms = min(520.0, max(220.0, 180.0 + 58.0 * math.log2(1.0 + dist / 24.0)))
-    bend = (-1 if random.random() < 0.5 else 1) * min(90.0, max(16.0, dist * (0.08 + random.random() * 0.06)))
-    steps = max(16, min(34, int(round(dur_ms / 15.0))))
+    # Jiwa human-like minimum-jerk curved pointer path with snappy arc
+    dur_ms = min(320.0, max(140.0, 120.0 + 40.0 * math.log2(1.0 + dist / 24.0)))
+    bend = (-1 if random.random() < 0.5 else 1) * min(85.0, max(16.0, dist * (0.08 + random.random() * 0.06)))
+    steps = max(12, min(22, int(round(dur_ms / 15.0))))
     cx = (sx + tx) / 2.0 - (dy / dist) * bend
     cy = (sy + ty) / 2.0 + (dx / dist) * bend
     phase = random.random() * math.pi * 2.0
@@ -588,49 +588,73 @@ def attach_file_dialog(file_path):
     return {'ok': True, 'file': os.path.basename(file_path)}
 
 
-def main():
-    raw = sys.argv[1] if len(sys.argv) > 1 else '{}'
-    cmd = json.loads(raw)
+def dispatch_cmd(cmd):
     act = cmd.get('action', '')
     if act == 'pointer':
         x, y = get_pointer()
-        print(json.dumps({'ok': True, 'x': x, 'y': y}))
-    elif act == 'move':
+        return {'ok': True, 'x': x, 'y': y}
+    if act == 'move':
         move_mouse(int(cmd['x']), int(cmd['y']))
-        print(json.dumps({'ok': True, 'x': int(cmd['x']), 'y': int(cmd['y'])}))
-    elif act == 'click':
+        return {'ok': True, 'x': int(cmd['x']), 'y': int(cmd['y'])}
+    if act == 'move_rel':
+        sx, sy = get_pointer()
+        if cmd.get('center'):
+            vw = max(1, user32.GetSystemMetrics(0))
+            vh = max(1, user32.GetSystemMetrics(1))
+            tx, ty = vw // 2, vh // 2
+        else:
+            tx = max(5, sx + int(cmd.get('dx', 0)))
+            ty = max(5, sy + int(cmd.get('dy', 0)))
+        move_mouse(tx, ty)
+        return {'ok': True, 'x': tx, 'y': ty}
+    if act == 'click':
         if cmd.get('x') is None or cmd.get('y') is None:
             focus_target_app(move_pointer_if_outside=False)
         cx, cy = click_mouse(cmd.get('x'), cmd.get('y'), cmd.get('button', 'left'), int(cmd.get('count', 1)))
-        print(json.dumps({'ok': True, 'x': cx, 'y': cy, 'button': cmd.get('button', 'left'), 'count': int(cmd.get('count', 1))}))
-    elif act == 'scroll':
+        return {'ok': True, 'x': cx, 'y': cy, 'button': cmd.get('button', 'left'), 'count': int(cmd.get('count', 1))}
+    if act == 'scroll':
         target_title = focus_target_app(move_pointer_if_outside=(cmd.get('x') is None))
         scroll_mouse(int(cmd.get('dy', 0)), int(cmd.get('dx', 0)), cmd.get('x'), cmd.get('y'))
-        print(json.dumps({'ok': True, 'dy': int(cmd.get('dy', 0)), 'dx': int(cmd.get('dx', 0)), 'target': target_title}))
-    elif act == 'type':
+        return {'ok': True, 'dy': int(cmd.get('dy', 0)), 'dx': int(cmd.get('dx', 0)), 'target': target_title}
+    if act == 'type':
         target_title = focus_target_app(move_pointer_if_outside=False)
         txt = str(cmd.get('text', ''))
         type_text(txt)
-        print(json.dumps({'ok': True, 'chars': len(txt), 'target': target_title}))
-    elif act == 'orb_front':
+        return {'ok': True, 'chars': len(txt), 'target': target_title}
+    if act == 'orb_front':
         res = bring_orb_front(activate=bool(cmd.get('activate', True)), topmost=bool(cmd.get('topmost', True)))
-        print(json.dumps({'ok': True, **res}))
-    elif act == 'orb_back':
+        return {'ok': True, **res}
+    if act == 'orb_back':
         res = bring_orb_front(activate=False, topmost=False)
-        print(json.dumps({'ok': True, **res}))
-    elif act == 'window_op':
-        res = perform_window_op(str(cmd.get('op', '')), str(cmd.get('app', '')))
-        print(json.dumps(res))
-    elif act == 'attach_file':
-        res = attach_file_dialog(str(cmd.get('path', '')))
-        print(json.dumps(res))
-    elif act == 'press':
+        return {'ok': True, **res}
+    if act == 'window_op':
+        return perform_window_op(str(cmd.get('op', '')), str(cmd.get('app', '')))
+    if act == 'attach_file':
+        return attach_file_dialog(str(cmd.get('path', '')))
+    if act == 'press':
         target_title = focus_target_app(move_pointer_if_outside=False)
         chord = str(cmd.get('chord', ''))
         press_combo(chord)
-        print(json.dumps({'ok': True, 'chord': chord, 'target': target_title}))
-    else:
-        raise ValueError(f'Unknown action: {act}')
+        return {'ok': True, 'chord': chord, 'target': target_title}
+    raise ValueError(f'Unknown action: {act}')
+
+
+def main():
+    if '--daemon' in sys.argv:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                out = dispatch_cmd(json.loads(line))
+            except Exception as err:
+                out = {'ok': False, 'error': str(err)}
+            sys.stdout.write(json.dumps(out) + '\n')
+            sys.stdout.flush()
+        return
+
+    raw = sys.argv[1] if len(sys.argv) > 1 else '{}'
+    print(json.dumps(dispatch_cmd(json.loads(raw))), flush=True)
 
 
 if __name__ == '__main__':

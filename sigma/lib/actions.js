@@ -27,6 +27,7 @@ import { captureScreenContext } from './screen.js';
 import { isLocalWakeRunning, startLocalWakeEngine, stopLocalWakeEngine } from './local-wake.js';
 import {
   resolveWorkflowSteps,
+  runFreefallInput,
   saveWorkflowDefinition,
   splitChainedSteps,
   translateMultilingualCommand
@@ -237,18 +238,24 @@ function findDesktopBrowser() {
 }
 
 export async function shellExecute(target, argumentList = []) {
-  const escapedTarget = target.replace(/'/g, "''");
-  const psCmd =
-    argumentList.length > 0
-      ? `Start-Process -FilePath '${escapedTarget}' -WindowStyle Normal -ArgumentList ${argumentList
-          .map((a) => `'${String(a).replace(/'/g, "''")}'`)
-          .join(',')}`
-      : `Start-Process -FilePath '${escapedTarget}' -WindowStyle Normal`;
+  const cleanTarget = String(target || '').trim();
+  if (!cleanTarget) return;
 
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
-    timeout: 8000,
-    windowsHide: false
-  });
+  // Direct detached spawn for executables avoids 1s+ PowerShell startup overhead
+  const isExeTarget = /\.exe"?$/i.test(cleanTarget) || fs.existsSync(cleanTarget);
+  if (isExeTarget && !/^https?:/i.test(cleanTarget) && !/^shell:/i.test(cleanTarget)) {
+    const child = spawn(cleanTarget, argumentList.map(String), {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    });
+    child.unref();
+    return;
+  }
+
+  // Fast cmd start for URLs and shell:AppsFolder targets
+  const args = ['/c', 'start', '', cleanTarget, ...argumentList.map(String)];
+  await execFileAsync('cmd.exe', args, { timeout: 6000, windowsHide: true });
 }
 
 export async function launchTarget(target, appId = null, extraArgs = []) {
@@ -335,12 +342,7 @@ export function ensureOrbBrowserProfile(port = 4242) {
 
 export async function runOrbWindowAction(action = 'orb_front', { activate = true, topmost = true } = {}) {
   try {
-    const { stdout } = await execFileAsync(
-      'python',
-      [ORB_INPUT_SCRIPT, JSON.stringify({ action, activate, topmost })],
-      { timeout: 5000, windowsHide: true }
-    );
-    return JSON.parse(String(stdout || '{}').trim() || '{}');
+    return await runFreefallInput({ action, activate, topmost });
   } catch {
     return { ok: false, found: false, hwnd: 0 };
   }
@@ -388,6 +390,12 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
         '--window-size=260,260',
         '--no-first-run',
         '--no-default-browser-check',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--disable-component-update',
+        '--no-pings',
+        '--renderer-process-limit=1',
         '--class=SigmaOrb'
       ];
       await shellExecute(browser, args);
@@ -553,6 +561,20 @@ function buildExcludeOrbTreePs() {
 export async function isProcessRunning(procHint) {
   const safe = String(procHint || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safe) return false;
+  const low = safe.toLowerCase();
+  if (!low.includes('chrome') && !low.includes('edge')) {
+    try {
+      const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+        timeout: 4000,
+        windowsHide: true
+      });
+      const lines = String(stdout || '').toLowerCase().split(/\r?\n/);
+      return lines.some((l) => {
+        const img = l.split(',')[0]?.replace(/^"|"$/g, '').replace(/\.exe$/, '') || '';
+        return img === low || img.includes(low);
+      });
+    } catch {}
+  }
   const excludePs = buildExcludeOrbTreePs();
   const res = await runShellCommand(
     `${excludePs}; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $orbPids.Contains([int]$_.Id) -and ($_.ProcessName -ieq '${safe}' -or $_.ProcessName -like '*${safe}*') }; if ($p) { Write-Output 'RUNNING' }`

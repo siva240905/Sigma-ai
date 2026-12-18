@@ -22,8 +22,12 @@ export function mountHoloOrb(canvas) {
   };
 
   function draw(now) {
+    if (document.hidden) {
+      rafId = 0;
+      return;
+    }
     rafId = requestAnimationFrame(draw);
-    if (document.hidden || now - lastFrame < 33) return; // ~30fps cap for low CPU
+    if (now - lastFrame < 45) return; // ~22fps cap for low CPU/GPU load
     lastFrame = now;
 
     const w = canvas.width;
@@ -116,14 +120,22 @@ export function mountHoloOrb(canvas) {
     }
   }
 
-  rafId = requestAnimationFrame(draw);
+  function onVisChange() {
+    if (!document.hidden && !rafId) {
+      lastFrame = 0;
+      rafId = requestAnimationFrame(draw);
+    }
+  }
+  document.addEventListener('visibilitychange', onVisChange);
+  if (!document.hidden) rafId = requestAnimationFrame(draw);
 
   return {
     setState(next) {
       state = next || 'idle';
     },
     destroy() {
-      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisChange);
+      if (rafId) cancelAnimationFrame(rafId);
     }
   };
 }

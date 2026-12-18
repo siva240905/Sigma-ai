@@ -152,7 +152,6 @@ async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
   desiredMode = 'idle';
-  bringOrbFront(false);
   setOrbState('thinking', 'THINKING');
   try {
     const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });

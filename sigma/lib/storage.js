@@ -60,15 +60,25 @@ function ensureDataDir() {
   }
 }
 
+const jsonCache = new Map();
+
 function readJson(filePath, fallback) {
   ensureDataDir();
   try {
     if (!fs.existsSync(filePath)) {
       fs.writeFileSync(filePath, JSON.stringify(fallback, null, 2), 'utf8');
-      return structuredClone(fallback);
+      const copy = structuredClone(fallback);
+      jsonCache.set(filePath, { mtimeMs: fs.statSync(filePath).mtimeMs, data: copy });
+      return copy;
     }
-    const raw = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(raw);
+    const mtimeMs = fs.statSync(filePath).mtimeMs;
+    const cached = jsonCache.get(filePath);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      return cached.data;
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    jsonCache.set(filePath, { mtimeMs, data: parsed });
+    return parsed;
   } catch {
     return structuredClone(fallback);
   }
@@ -77,6 +87,11 @@ function readJson(filePath, fallback) {
 function writeJson(filePath, data) {
   ensureDataDir();
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+  try {
+    jsonCache.set(filePath, { mtimeMs: fs.statSync(filePath).mtimeMs, data });
+  } catch {
+    jsonCache.delete(filePath);
+  }
 }
 
 export function getSettings() {

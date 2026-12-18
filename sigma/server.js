@@ -50,6 +50,7 @@ import {
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
+import { stopFreefallWorker } from './lib/jiwa.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -169,6 +170,7 @@ setPhoneDispatcher(pushToPhone);
 export function triggerSigmaShutdown() {
   stopCloudBrainLoop();
   stopLocalWakeEngine();
+  stopFreefallWorker();
   for (const res of sseClients) {
     try {
       res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
