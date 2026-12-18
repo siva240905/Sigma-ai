@@ -102,15 +102,23 @@ export function translateMultilingualCommand(rawInput) {
     .replace(/^google\s+(?:par|pe|mein|me|la)\s+(.+?)\s+(?:search\s+karo|search\s+kar\s+do|thedu)[.!?।]*$/i, 'search $1')
     .replace(/^screenshot\s+(?:ko\s+|to\s+)?(desktop|downloads|pictures|documents)\s+(?:mein|me|pe|par)\s+save\s+(?:kar\s+do|karo|kar\s+de)[.!?।]*$/i, 'screenshot to $1');
 
+  if (!/^(?:type|likho)\s+/i.test(s)) {
+    s = s.replace(/\s+(?:pannu|podu|karo|kar\s+do|kar\s+de|kar\s+le)[.!?।]*$/i, '');
+  }
+
   return s.trim();
 }
 
-const CHAIN_VERB_RE = /^(?:open|launch|start|type|click|double[\s-]click|right[\s-]click|scroll|snap|put|move|minimize|minimise|maximize|maximise|restore|close|search|play|take\s+(?:a\s+)?screenshot|save\s+(?:a\s+)?screenshot|attach|select\s+file|choose\s+file|show\s+desktop|press|wait|new\s+tab|next\s+tab|previous\s+tab|close\s+tab|zoom\s+in|zoom\s+out|paste|copy|likho)\b/i;
+const CHAIN_VERB_RE = /^(?:open|launch|start|type|click|double[\s-]click|right[\s-]click|scroll|snap|put|move|minimize|minimise|maximize|maximise|restore|close|search|play|take\s+(?:a\s+)?screenshot|save\s+(?:a\s+)?screenshot|screenshot|attach|select\s+file|choose\s+file|show\s+desktop|press|wait|new\s+tab|next\s+tab|previous\s+tab|close\s+tab|zoom\s+in|zoom\s+out|paste|copy|likho)\b/i;
 
 export function splitChainedSteps(rawInput) {
-  const clean = String(rawInput || '').trim();
+  let clean = String(rawInput || '').trim();
   if (!clean) return [];
-  // Split on explicit delimiters `;`, ` then `, ` aur `, ` phir `, or `, ` / ` and ` when right side starts with a known command verb
+  clean = clean.replace(
+    /^((?:take\s+(?:a\s+)?)?screenshot|show\s+(?:the\s+)?desktop)\s+(?=(?:open|launch|snap|type|scroll)\b)/i,
+    '$1; '
+  );
+  // Split on explicit delimiters `;`, ` then `, ` aur `, ` phir `, or ` and ` when right side starts with a known command verb
   const tokens = clean.split(/\s*(?:;|\b(?:then|aur|phir)\b|\band\b)\s*/i);
   if (tokens.length <= 1) return [clean];
 

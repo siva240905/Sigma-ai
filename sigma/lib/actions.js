@@ -1688,7 +1688,10 @@ async function executeAssistantCommand(rawInput, context = {}) {
       for (let i = 0; i < chained.length; i++) {
         const res = await executeAssistantCommand(chained[i], { ...context, skipChain: true });
         if (res?.reply) replies.push(res.reply);
-        if (i + 1 < chained.length) await new Promise((r) => setTimeout(r, 380));
+        if (i + 1 < chained.length) {
+          const waitMs = String(res?.action || '').startsWith('app:') ? 950 : 380;
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
       }
       appendHistory({ input, action: 'jiwa_chain', ok: true });
       return { reply: replies.join(' -> '), action: 'jiwa_chain', verified: true };
