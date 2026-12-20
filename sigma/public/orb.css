@@ -1,11 +1,3 @@
-:root {
-  --bg: #070a0f;
-  --cyan: #38d9ff;
-  --amber: #ffb830;
-  --mint: #34f5c5;
-  --mono: 'Consolas', 'Cascadia Code', monospace;
-}
-
 * {
   box-sizing: border-box;
 }
@@ -16,7 +8,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--bg);
+  background: #000000;
   user-select: none;
 }
 
@@ -48,72 +40,8 @@ body {
   pointer-events: none;
 }
 
-.hud-ring {
-  position: absolute;
-  border-radius: 50%;
-  pointer-events: none;
-}
-
-.hud-ring-1 {
-  inset: 8px;
-  border: 1.5px dashed rgba(56, 217, 255, 0.45);
-  animation: spin 24s linear infinite;
-}
-
-.hud-ring-2 {
-  inset: 18px;
-  border: 2px solid rgba(56, 217, 255, 0.22);
-  border-top-color: var(--cyan);
-  border-bottom-color: var(--cyan);
-  animation: spinRev 12s linear infinite;
-}
-
-.hud-ring-3 {
-  inset: 31px;
-  border: 1px solid rgba(56, 217, 255, 0.52);
-}
-
-.orb-trigger.listening .hud-ring-1,
-.orb-trigger.thinking .hud-ring-1,
-.orb-trigger.speaking .hud-ring-1 {
-  animation-duration: 5s;
-}
-
-.orb-trigger.listening .hud-ring-2 {
-  border-top-color: var(--amber);
-  border-bottom-color: var(--amber);
-  animation-duration: 3s;
-}
-
-.orb-trigger.speaking .hud-ring-2 {
-  border-top-color: var(--mint);
-  border-bottom-color: var(--mint);
-}
-
 .orb-label {
-  position: absolute;
-  bottom: 14px;
-  font-family: var(--mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.24em;
-  color: var(--cyan);
-  z-index: 3;
-}
-
-.orb-trigger.listening .orb-label {
-  color: var(--amber);
-}
-
-.orb-trigger.speaking .orb-label {
-  color: var(--mint);
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-@keyframes spinRev {
-  to { transform: rotate(-360deg); }
+  display: none;
 }
 
 body.is-hidden * {

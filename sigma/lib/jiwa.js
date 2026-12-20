@@ -8,6 +8,7 @@ import { DATA_DIR, ROOT_DIR } from './storage.js';
 const execFileAsync = promisify(execFile);
 const INPUT_SCRIPT = path.join(ROOT_DIR, 'scripts', 'freefall_input.py');
 const POINTER_SCRIPT = path.join(ROOT_DIR, 'scripts', 'sigma_pointer.py');
+const SIRI_ORB_SCRIPT = path.join(ROOT_DIR, 'scripts', 'sigma_siri_orb.py');
 const CAPTURE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'screen_capture.py');
 const WORKFLOWS_FILE = path.join(DATA_DIR, 'workflows.json');
 
@@ -102,14 +103,20 @@ function createPythonJsonDaemon(scriptArgs, timeoutErrMsg = 'Python worker timed
 
 const freefallDaemon = createPythonJsonDaemon([INPUT_SCRIPT, '--daemon'], 'Freefall input timed out');
 const sigmaPointerDaemon = createPythonJsonDaemon([POINTER_SCRIPT], 'SIGMA pointer overlay timed out');
+const siriOrbDaemon = createPythonJsonDaemon([SIRI_ORB_SCRIPT], 'SIGMA Siri orb timed out');
 
 export function stopSigmaPointerWorker() {
   sigmaPointerDaemon.stop();
 }
 
+export function stopSiriOrbWorker() {
+  siriOrbDaemon.stop();
+}
+
 export function stopFreefallWorker() {
   freefallDaemon.stop();
   sigmaPointerDaemon.stop();
+  siriOrbDaemon.stop();
 }
 
 export function runFreefallInput(payload) {
@@ -118,6 +125,10 @@ export function runFreefallInput(payload) {
 
 export function runSigmaPointer(payload) {
   return sigmaPointerDaemon.send(payload);
+}
+
+export function runSiriOrb(payload) {
+  return siriOrbDaemon.send(payload);
 }
 
 export function getUserFolder(name) {

@@ -50,7 +50,7 @@ import {
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
-import { stopFreefallWorker } from './lib/jiwa.js';
+import { runSiriOrb, stopFreefallWorker } from './lib/jiwa.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -682,6 +682,12 @@ async function handleRequest(req, res) {
     if (pathname === '/api/orb/back' && req.method === 'POST') {
       const resOrb = await setOrbTopmost(false);
       return sendJson(res, 200, { ok: true, ...resOrb });
+    }
+
+    if (pathname === '/api/orb/state' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      runSiriOrb({ op: 'state', state: body.state || 'idle' }).catch(() => {});
+      return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/memory/clear' && req.method === 'POST') {

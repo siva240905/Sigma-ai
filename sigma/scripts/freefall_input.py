@@ -488,6 +488,25 @@ def _shape_orb_circle(hwnd):
         pass
 
 
+def hide_orb_bridge():
+    hwnds = find_orb_windows()
+    if not hwnds:
+        return {'found': False, 'hwnd': 0}
+    hwnd = hwnds[0]
+    try:
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        HWND_BOTTOM = 1
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        user32.ShowWindow(hwnd, SW_SHOWNA)
+        user32.SetWindowPos(hwnd, wt.HWND(HWND_BOTTOM), -2600, 120, 160, 160, SWP_NOACTIVATE)
+    except Exception:
+        pass
+    return {'found': True, 'hwnd': int(hwnd), 'bridged': True}
+
+
 def bring_orb_front(activate=True, topmost=True):
     hwnds = find_orb_windows()
     if not hwnds:
@@ -811,6 +830,9 @@ def dispatch_cmd(cmd):
         return {'ok': True, 'chars': len(txt), 'target': target_title}
     if act == 'orb_front':
         res = bring_orb_front(activate=bool(cmd.get('activate', True)), topmost=bool(cmd.get('topmost', True)))
+        return {'ok': True, **res}
+    if act == 'orb_bridge':
+        res = hide_orb_bridge()
         return {'ok': True, **res}
     if act == 'orb_back':
         res = bring_orb_front(activate=False, topmost=False)

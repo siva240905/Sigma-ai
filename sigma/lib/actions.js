@@ -29,6 +29,7 @@ import {
   resolveWorkflowSteps,
   runFreefallInput,
   runSigmaPointer,
+  runSiriOrb,
   saveWorkflowDefinition,
   splitChainedSteps,
   translateMultilingualCommand
@@ -403,34 +404,31 @@ export async function runOrbWindowAction(action = 'orb_front', { activate = true
 
 export async function bringOrbToFront({ activate = true, topmost = true, ensureOpen = true, port } = {}) {
   const activePort = Number(port || getSettings().port || 4242);
-  let res = await runOrbWindowAction('orb_front', { activate, topmost });
-  if (res.found) {
-    return { ...res, launched: false };
-  }
-  if (!ensureOpen) {
-    return { ...res, launched: false };
-  }
-  await openHudInDesktopBrowser(activePort, 'orb', { forceReopen: true });
-  for (let i = 0; i < 8; i++) {
-    await new Promise((r) => setTimeout(r, 250));
-    res = await runOrbWindowAction('orb_front', { activate, topmost });
-    if (res.found) {
-      return { ...res, launched: true };
+  const siri = await runSiriOrb({ op: 'show', port: activePort, topmost }).catch(() => null);
+  let bridge = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
+  if (!bridge.found && ensureOpen) {
+    await openHudInDesktopBrowser(activePort, 'orb', { forceReopen: true });
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      bridge = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
+      if (bridge.found) break;
     }
   }
-  return { ...res, launched: true };
+  return { ok: Boolean(siri?.ok || bridge.found), found: Boolean(siri?.visible || bridge.found), topmost, launched: Boolean(bridge.found) };
 }
 
 export async function setOrbTopmost(topmost = true) {
-  return runOrbWindowAction(topmost ? 'orb_front' : 'orb_back', { activate: false, topmost });
+  return runSiriOrb({ op: 'topmost', topmost }).catch(() => ({ ok: false, topmost }));
 }
 
 export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { forceReopen = false } = {}) {
-  const url = `http://127.0.0.1:${port}/`;
+  const baseUrl = `http://127.0.0.1:${port}/`;
+  const bridgeUrl = `${baseUrl}?bridge=1`;
   const browser = findDesktopBrowser();
   if (mode !== 'tab') {
+    await runSiriOrb({ op: 'show', port, topmost: true }).catch(() => {});
     if (!forceReopen) {
-      const existing = await runOrbWindowAction('orb_front', { activate: true, topmost: true });
+      const existing = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
       if (existing.found) {
         return browser || 'existing-orb';
       }
@@ -439,8 +437,9 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
     if (browser) {
       const args = [
         `--user-data-dir=${profileDir}`,
-        `--app=${url}`,
-        '--window-size=220,220',
+        `--app=${bridgeUrl}`,
+        '--window-position=-2600,120',
+        '--window-size=160,160',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-extensions',
@@ -452,17 +451,16 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
         '--class=SigmaOrb'
       ];
       await shellExecute(browser, args);
-      // Pin the newly spawned Orb window on top cleanly without failing launch
       setTimeout(() => {
-        runOrbWindowAction('orb_front', { activate: false, topmost: true }).catch(() => {});
+        runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
       }, 900);
       return browser;
     }
   } else if (browser) {
-    await shellExecute(browser, [url]);
+    await shellExecute(browser, [baseUrl]);
     return browser;
   }
-  await shellExecute(url);
+  await shellExecute(baseUrl);
   return 'default-browser';
 }
 

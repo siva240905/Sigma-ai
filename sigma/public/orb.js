@@ -32,6 +32,8 @@ let clapActive = false;
 let muteUntil = 0;
 let screenShareActive = false;
 
+const isBridgeMode = new URLSearchParams(window.location.search).get('bridge') === '1';
+
 function bringOrbFront(activate = true) {
   fetch('/api/orb/front', {
     method: 'POST',
@@ -44,13 +46,17 @@ function idleLabel() {
   return screenShareActive ? 'SHARING' : 'SIGMA';
 }
 
-// Position Orb window cleanly in bottom-right corner above Windows taskbar
-try {
-  const w = 220;
-  const h = 220;
-  window.resizeTo(w, h);
-  window.moveTo(Math.max(0, screen.availWidth - w - 16), Math.max(0, screen.availHeight - h - 16));
-} catch {}
+// Position Orb window cleanly only when opened directly (not hidden bridge)
+if (!isBridgeMode) {
+  try {
+    const w = 220;
+    const h = 220;
+    window.resizeTo(w, h);
+    window.moveTo(Math.max(0, screen.availWidth - w - 16), Math.max(0, screen.availHeight - h - 16));
+  } catch {}
+} else {
+  document.body.classList.add('is-hidden');
+}
 
 async function api(url, options = {}) {
   const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -58,12 +64,20 @@ async function api(url, options = {}) {
   return res.json();
 }
 
+let lastPostedSiriState = '';
 function setOrbState(state, text) {
   orb.setState(state);
   orbTriggerBtn.classList.remove('listening', 'thinking', 'speaking');
   if (state !== 'idle') orbTriggerBtn.classList.add(state);
   orbLabel.textContent = text || idleLabel();
-  orbTriggerBtn.title = `SIGMA • ${text || 'ONLINE'}`;
+  if (state !== lastPostedSiriState) {
+    lastPostedSiriState = state;
+    fetch('/api/orb/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state })
+    }).catch(() => {});
+  }
 }
 
 function playChime() {
