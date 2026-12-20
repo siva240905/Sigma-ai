@@ -44,6 +44,36 @@ let commandAbortedRetries = 0;
 let intentionalAbort = false;
 let waitingForServerListen = false;
 let standaloneGreetedDay = '';
+let wakeFlushTimer = null;
+let lastWakeTriggerAt = 0;
+
+function clearWakeFlushTimer() {
+  if (wakeFlushTimer) {
+    clearTimeout(wakeFlushTimer);
+    wakeFlushTimer = null;
+  }
+}
+
+function triggerBridgeWakeOnly() {
+  clearWakeFlushTimer();
+  const now = Date.now();
+  if (now - lastWakeTriggerAt < 1600) return;
+  lastWakeTriggerAt = now;
+  waitingForServerListen = true;
+  desiredMode = 'idle';
+  activeMode = 'idle';
+  clearCommandTimer();
+  intentionalAbort = true;
+  try { recognition.abort(); } catch {}
+  fetch('/api/overlay/activate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: 'voice' })
+  }).catch(() => {
+    waitingForServerListen = false;
+    startCommandListening();
+  });
+}
 
 function clearCommandTimer() {
   if (commandSafetyTimer) {
@@ -339,34 +369,64 @@ function initVoice() {
     if (isSpeaking || window.speechSynthesis?.speaking) return;
     if (activeMode !== 'command' && Date.now() < muteUntil) return;
 
+    const wakeRx = /\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+(?:sigma|cigma|sagma|stigma|seagma|signal)|(?:hey|hi|ok|okay|yo|hello)?\s*sigma)\b/i;
+
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const seg = e.results[i];
-      if (!seg?.isFinal) continue;
       const trimmed = String(seg[0]?.transcript || '').trim();
       if (!trimmed) continue;
 
       if (activeMode === 'wake') {
+        if (!seg.isFinal) {
+          // Fast interim flush if user spoke bare "Hey Sigma" and paused
+          if (wakeRx.test(trimmed)) {
+            const afterInterim = trimmed
+              .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal)[\s,.:-]*/i, '')
+              .trim();
+            if (!afterInterim) {
+              clearWakeFlushTimer();
+              wakeFlushTimer = setTimeout(() => {
+                if (activeMode === 'wake' && !isSpeaking) {
+                  postOrbTelemetry({ lastEvent: `wake_interim:${trimmed.slice(0, 40)}` });
+                  if (isBridgeMode) triggerBridgeWakeOnly();
+                  else {
+                    playChime();
+                    const today = new Date().toDateString();
+                    if (standaloneGreetedDay !== today) {
+                      standaloneGreetedDay = today;
+                      speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+                    } else {
+                      startCommandListening();
+                    }
+                  }
+                }
+              }, 680);
+            } else {
+              clearWakeFlushTimer();
+            }
+          }
+          continue;
+        }
+
+        clearWakeFlushTimer();
         const conf = typeof seg[0]?.confidence === 'number' ? seg[0].confidence : 1;
-        if (conf > 0 && conf < 0.45) continue;
-        const hasWake = /\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma\b/i.test(trimmed);
-        if (!hasWake) continue;
+        if (conf > 0 && conf < 0.42) continue;
+        if (!wakeRx.test(trimmed)) continue;
+        if (Date.now() - lastWakeTriggerAt < 1600) return;
+
         postOrbTelemetry({ lastEvent: `wake:${trimmed.slice(0, 40)}` });
         if (!isBridgeMode) bringOrbFront(true);
         const afterWake = trimmed
-          .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma[\s,.:-]*/i, '')
+          .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal)[\s,.:-]*/i, '')
           .trim();
         if (
           !afterWake ||
           /^(?:wake\s+up|are\s+you\s+there|good\s+(?:morning|afternoon|evening|night))$/i.test(afterWake)
         ) {
           if (isBridgeMode) {
-            desiredMode = 'idle';
-            activeMode = 'idle';
-            clearCommandTimer();
-            intentionalAbort = true;
-            try { recognition.abort(); } catch {}
-            runCommand('sigma');
+            triggerBridgeWakeOnly();
           } else {
+            lastWakeTriggerAt = Date.now();
             playChime();
             const today = new Date().toDateString();
             if (standaloneGreetedDay !== today) {
@@ -377,6 +437,7 @@ function initVoice() {
             }
           }
         } else {
+          lastWakeTriggerAt = Date.now();
           desiredMode = 'idle';
           activeMode = 'idle';
           clearCommandTimer();
@@ -388,6 +449,7 @@ function initVoice() {
       }
 
       if (activeMode === 'command') {
+        if (!seg.isFinal) continue;
         postOrbTelemetry({ lastEvent: `cmd:${trimmed.slice(0, 40)}` });
         desiredMode = 'idle';
         activeMode = 'idle';
@@ -443,7 +505,7 @@ function initVoice() {
 
     if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen) {
       desiredMode = 'wake';
-      const backoff = lastRecognitionError === 'network' ? 2500 : 650;
+      const backoff = lastRecognitionError === 'network' ? 2000 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
       scheduleModeTransition(backoff);
     } else {
       desiredMode = 'idle';

@@ -341,18 +341,23 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/overlay/activate' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const source = String(body.source || 'click').toLowerCase();
       const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
       if (!hasOrbBridge) {
         await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
         await new Promise((r) => setTimeout(r, 700));
       }
-      if (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening') {
+      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
         stopWindowsSpeech();
         lastOrbTelemetry.state = 'idle';
         lastOrbTelemetry.detail = 'SIGMA';
         runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
         broadcastSse('stop_command', { timestamp: Date.now() });
         return sendJson(res, 200, { ok: true, toggled: 'idle' });
+      }
+      if (source === 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
+        return sendJson(res, 200, { ok: true, alreadyActive: true });
       }
       const cur = getSettings();
       sendJson(res, 200, { ok: true, activating: true });
