@@ -92,13 +92,22 @@ const APP_MAP = {
 
 const SITE_MAP = {
   youtube: 'https://www.youtube.com',
+  yt: 'https://www.youtube.com',
   github: 'https://github.com',
   gmail: 'https://mail.google.com',
   google: 'https://www.google.com',
   calendar: 'https://calendar.google.com',
   chatgpt: 'https://chatgpt.com',
   whatsappweb: 'https://web.whatsapp.com',
-  'whatsapp web': 'https://web.whatsapp.com'
+  'whatsapp web': 'https://web.whatsapp.com',
+  instagram: 'https://www.instagram.com',
+  insta: 'https://www.instagram.com',
+  spotify: 'https://open.spotify.com',
+  linkedin: 'https://www.linkedin.com',
+  reddit: 'https://www.reddit.com',
+  leetcode: 'https://leetcode.com',
+  claude: 'https://claude.ai',
+  perplexity: 'https://www.perplexity.ai'
 };
 
 const MOBILE_APP_MAP = {
@@ -239,6 +248,53 @@ export function findBrowserProfile(browserProc, query) {
   );
 }
 
+const BROWSER_META = {
+  brave: { proc: 'brave', label: 'Brave' },
+  'brave browser': { proc: 'brave', label: 'Brave' },
+  chrome: { proc: 'chrome', label: 'Google Chrome' },
+  'google chrome': { proc: 'chrome', label: 'Google Chrome' },
+  edge: { proc: 'msedge', label: 'Microsoft Edge' },
+  'microsoft edge': { proc: 'msedge', label: 'Microsoft Edge' }
+};
+
+function findBrowserExecutable(browserProc) {
+  const proc = String(browserProc || '').toLowerCase();
+  if (proc === 'brave') {
+    return (
+      [
+        ...BRAVE_PATHS,
+        path.join(process.env.LOCALAPPDATA || '', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+      ].find((p) => p && fs.existsSync(p)) || null
+    );
+  }
+  if (proc === 'chrome') {
+    return BROWSER_PATHS.find((p) => p.endsWith('chrome.exe') && fs.existsSync(p)) || null;
+  }
+  if (proc === 'msedge') {
+    return BROWSER_PATHS.find((p) => p.endsWith('msedge.exe') && fs.existsSync(p)) || null;
+  }
+  return null;
+}
+
+export function extractRequestedBrowser(rawText) {
+  const text = String(rawText || '').trim().replace(/[.!?]+$/, '').trim();
+  const m = text.match(
+    /^(.+?)\s+(?:in|on|with|using|via)\s+(?:(?:my|the)\s+)?(?:(personal|work|study|college)\s+)?(brave(?:\s+browser)?|google\s+chrome|chrome|microsoft\s+edge|edge)(?:\s+(?:in\s+(?:my\s+)?|with\s+|profile\s+)?([a-z0-9._ -]{1,30}))?$/i
+  );
+  if (!m) return null;
+  const meta = BROWSER_META[m[3].toLowerCase().replace(/\s+/g, ' ')];
+  if (!meta) return null;
+  return {
+    target: m[1].trim(),
+    browserProc: meta.proc,
+    browserLabel: meta.label,
+    profileQuery: String(m[2] || m[4] || '')
+      .replace(/^(?:my|the)\s+/i, '')
+      .replace(/\s+profile$/i, '')
+      .trim()
+  };
+}
+
 function findDesktopBrowser() {
   return BROWSER_PATHS.find((p) => fs.existsSync(p)) || null;
 }
@@ -269,41 +325,31 @@ export async function launchTarget(target, appId = null, extraArgs = []) {
     await shellExecute(`shell:AppsFolder\\${appId}`);
     return;
   }
-  if (target === 'brave.exe') {
-    const brave = [
-      ...BRAVE_PATHS,
-      path.join(process.env.LOCALAPPDATA || '', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
-    ].find((p) => p && fs.existsSync(p));
-    if (brave) {
-      await shellExecute(brave, extraArgs);
-      return;
-    }
-  }
-  if (target === 'chrome.exe') {
-    const chrome = BROWSER_PATHS.find((p) => p.endsWith('chrome.exe') && fs.existsSync(p));
-    if (chrome) {
-      await shellExecute(chrome, extraArgs);
-      return;
-    }
-  }
-  if (target === 'msedge.exe') {
-    const edge = BROWSER_PATHS.find((p) => p.endsWith('msedge.exe') && fs.existsSync(p));
-    if (edge) {
-      await shellExecute(edge, extraArgs);
+  if (target === 'brave.exe' || target === 'chrome.exe' || target === 'msedge.exe') {
+    const browserExe = findBrowserExecutable(target.replace(/\.exe$/i, ''));
+    if (browserExe) {
+      await shellExecute(browserExe, extraArgs);
       return;
     }
   }
   await shellExecute(target, extraArgs);
 }
 
-export async function openSafeUrl(rawUrl) {
+export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only http and https URLs are allowed.');
   }
-  const browser = findDesktopBrowser();
-  if (browser) {
-    await shellExecute(browser, [parsed.toString()]);
+  const chosenBrowser = browser || String(getSettings()?.preferredBrowser || '').trim();
+  const exe = chosenBrowser ? findBrowserExecutable(chosenBrowser) : findDesktopBrowser();
+  if (exe) {
+    const args = [];
+    if (chosenBrowser && profile) {
+      const matchedProfile = findBrowserProfile(chosenBrowser, profile);
+      if (matchedProfile) args.push(`--profile-directory=${matchedProfile.dir}`);
+    }
+    args.push(parsed.toString());
+    await shellExecute(exe, args);
     return;
   }
   await shellExecute(parsed.toString());
@@ -521,6 +567,33 @@ export async function resolveAndOpenApp(rawName) {
         kind: 'app',
         procHint: mappedBrowser.proc,
         profileMatched: matchedProfile?.name || null
+      };
+    }
+  }
+
+  const browserReq = extractRequestedBrowser(rawName);
+  if (browserReq) {
+    const cleanSub = browserReq.target
+      .replace(/^(?:the|my)\s+/i, '')
+      .replace(/\s+(?:site|website|page|app)$/i, '')
+      .trim();
+    const subLower = cleanSub.toLowerCase();
+    let targetUrl =
+      SITE_MAP[subLower] ||
+      (/^https?:\/\//i.test(MOBILE_APP_MAP[subLower]?.url || '') ? MOBILE_APP_MAP[subLower].url : '');
+    if (!targetUrl && /^https?:\/\//i.test(cleanSub)) targetUrl = cleanSub;
+    else if (!targetUrl && /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(cleanSub)) targetUrl = `https://${cleanSub}`;
+    else if (!targetUrl && cleanSub) targetUrl = `https://www.google.com/search?q=${encodeURIComponent(cleanSub)}`;
+
+    if (targetUrl) {
+      await openSafeUrl(targetUrl, {
+        browser: browserReq.browserProc,
+        profile: browserReq.profileQuery
+      });
+      return {
+        label: `${cleanSub} in ${browserReq.browserLabel}`,
+        kind: 'url',
+        browser: browserReq.browserProc
       };
     }
   }
@@ -1780,6 +1853,23 @@ async function executeAssistantCommand(rawInput, context = {}) {
     return { reply: `Offline Windows wake engine stopped, ${settings.userName}.`, action: 'local_wake_off', verified: true };
   }
 
+  const prefBrowserMatch = lower.match(
+    /^(?:please\s+)?(?:set|use|make)\s+(?:the\s+|my\s+)?(?:default\s+|preferred\s+)?browser\s+(?:to\s+|as\s+)?(brave(?:\s+browser)?|google\s+chrome|chrome|microsoft\s+edge|edge|default|auto)$|^(?:please\s+)?open\s+(?:all\s+)?(?:web\s+)?(?:links|urls|sites)\s+in\s+(?:my\s+)?(brave(?:\s+browser)?|google\s+chrome|chrome|microsoft\s+edge|edge)(?:\s+by\s+default)?$/i
+  );
+  if (prefBrowserMatch) {
+    const rawB = (prefBrowserMatch[1] || prefBrowserMatch[2] || '').toLowerCase().trim();
+    const mapped = BROWSER_META[rawB];
+    const nextPref = rawB === 'default' || rawB === 'auto' ? '' : mapped?.proc || '';
+    updateSettings({ preferredBrowser: nextPref });
+    return {
+      reply: nextPref
+        ? `Got it, ${settings.userName}. Web links will now open in ${mapped.label}, while SIGMA Orb stays in Chrome.`
+        : `Reset preferred web browser to automatic default, ${settings.userName}.`,
+      action: 'preferred_browser_updated',
+      preferredBrowser: nextPref
+    };
+  }
+
   if (/^(?:new\s+chat|new\s+conversation|start\s+(?:a\s+)?(?:new|fresh)\s+(?:chat|conversation))$/i.test(lower)) {
     const nextConv = startNewConversationSession('New Conversation');
     return {
@@ -2600,7 +2690,9 @@ async function executeAssistantCommand(rawInput, context = {}) {
 
   const searchMatch = input.match(/^(?:please\s+)?(?:search|google|look up)\s+(?:for\s+)?(.+)$/i);
   if (searchMatch) {
-    const qText = searchMatch[1].trim().replace(/\s+(?:on|in)\s+(?:my\s+)?(?:phone|mobile|pc|laptop)$/i, '').trim();
+    const browserReq = extractRequestedBrowser(searchMatch[1]);
+    const rawSearch = browserReq ? browserReq.target : searchMatch[1];
+    const qText = rawSearch.trim().replace(/\s+(?:on|in)\s+(?:my\s+)?(?:phone|mobile|pc|laptop)$/i, '').trim();
     const url = `https://www.google.com/search?q=${encodeURIComponent(qText)}`;
     if (isMobile) {
       appendHistory({ input, action: 'phone_search', ok: true });
@@ -2610,9 +2702,12 @@ async function executeAssistantCommand(rawInput, context = {}) {
         phoneAction: { type: 'open_url', label: `Google: ${qText}`, url }
       };
     }
-    await openSafeUrl(url);
+    await openSafeUrl(url, browserReq ? { browser: browserReq.browserProc, profile: browserReq.profileQuery } : {});
     appendHistory({ input, action: 'web_search', ok: true });
-    return { reply: `Searching Google for "${qText}".`, action: 'web_search' };
+    return {
+      reply: browserReq ? `Searching Google for "${qText}" in ${browserReq.browserLabel}.` : `Searching Google for "${qText}".`,
+      action: 'web_search'
+    };
   }
 
   const spotifyPlayMatch = input.match(/^(?:please\s+|can you\s+)?play\s+(.+?)\s+on\s+spotify$/i);
@@ -2634,7 +2729,9 @@ async function executeAssistantCommand(rawInput, context = {}) {
 
   const ytMatch = input.match(/^(?:please\s+|can you\s+)?(?:search youtube for|youtube|play)\s+(.+)$/i);
   if (ytMatch) {
-    const rawTarget = ytMatch[1].trim();
+    const browserReq = extractRequestedBrowser(ytMatch[1]);
+    const rawTarget = (browserReq ? browserReq.target : ytMatch[1]).trim();
+    const browserOpts = browserReq ? { browser: browserReq.browserProc, profile: browserReq.profileQuery } : {};
     if (/^(?:search youtube for|youtube)/i.test(input)) {
       const qText = rawTarget.replace(/\s+(?:on\s+youtube|on\s+phone|in\s+mobile|on\s+mobile|on\s+pc)$/gi, '').trim();
       const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(qText)}`;
@@ -2646,9 +2743,12 @@ async function executeAssistantCommand(rawInput, context = {}) {
           phoneAction: { type: 'open_url', label: `YouTube: ${qText}`, url, androidPackage: 'com.google.android.youtube' }
         };
       }
-      await openSafeUrl(url);
+      await openSafeUrl(url, browserOpts);
       appendHistory({ input, action: 'youtube_search', ok: true });
-      return { reply: `Searching YouTube for "${qText}".`, action: 'youtube_search' };
+      return {
+        reply: browserReq ? `Searching YouTube for "${qText}" in ${browserReq.browserLabel}.` : `Searching YouTube for "${qText}".`,
+        action: 'youtube_search'
+      };
     }
 
     const video = await findYouTubeVideo(rawTarget);
@@ -2663,10 +2763,13 @@ async function executeAssistantCommand(rawInput, context = {}) {
       };
     }
     const playUrl = video.videoId ? `${video.watchUrl}&autoplay=1` : video.watchUrl;
-    await openSafeUrl(playUrl);
+    await openSafeUrl(playUrl, browserOpts);
     appendHistory({ input, action: 'play_song', ok: true });
+    const inSuffix = browserReq ? ` in ${browserReq.browserLabel}` : '';
     return {
-      reply: video.videoId ? `Playing "${video.title}" on YouTube, ${settings.userName}.` : `Opening YouTube search for "${video.query}".`,
+      reply: video.videoId
+        ? `Playing "${video.title}" on YouTube${inSuffix}, ${settings.userName}.`
+        : `Opening YouTube search for "${video.query}"${inSuffix}.`,
       action: 'play_song'
     };
   }
