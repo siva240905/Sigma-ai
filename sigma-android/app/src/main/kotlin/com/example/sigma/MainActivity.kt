@@ -3,27 +3,43 @@ package com.example.sigma
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.StatFs
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
@@ -40,8 +56,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
@@ -107,6 +127,15 @@ class MainActivity : ComponentActivity() {
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
+        }
+
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.BLACK
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.BLACK
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
         }
 
         initTts()
@@ -363,15 +392,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    private fun stylePill(btn: Button, active: Boolean) {
+        val bg = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            if (active) {
+                setColor(Color.parseColor("#F5F5F5"))
+                setStroke(dp(1), Color.parseColor("#F5F5F5"))
+            } else {
+                setColor(Color.parseColor("#141418"))
+                setStroke(dp(1), Color.parseColor("#28F5F5F5"))
+            }
+        }
+        btn.background = bg
+        btn.setTextColor(Color.parseColor(if (active) "#0B0B0B" else "#F5F5F5"))
+        btn.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+    }
+
     private fun makePill(text: String, onClick: () -> Unit): Button = Button(this).apply {
         this.text = text
         textSize = 11f
         isAllCaps = true
-        setTextColor(Color.parseColor("#F5F5F5"))
-        setBackgroundColor(Color.parseColor("#162332"))
-        setPadding(18, 6, 18, 6)
+        stateListAnimator = null
+        setPadding(dp(12), dp(5), dp(12), dp(5))
         minimumHeight = 0
         minHeight = 0
+        minimumWidth = 0
+        minWidth = 0
+        stylePill(this, false)
         setOnClickListener { onClick() }
     }
 
@@ -379,21 +429,23 @@ class MainActivity : ComponentActivity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B0B0B"))
+            setBackgroundColor(Color.BLACK)
             fitsSystemWindows = true
         }
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0B0B0B"))
-            setPadding(20, 12, 20, 10)
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
         }
 
         statusLabel = TextView(this).apply {
-            text = "NATIVE BG"
+            text = "● SIGMA READY"
             textSize = 11f
-            setTextColor(Color.parseColor("#38D9FF"))
+            letterSpacing = 0.08f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F5F5F5"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -411,15 +463,20 @@ class MainActivity : ComponentActivity() {
         val asstBtn = makePill("ASST") { openAssistantSettings() }
 
         val gap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = 12
+            marginStart = dp(8)
         }
         bar.addView(statusLabel)
         bar.addView(bgBtn)
         bar.addView(bubbleBtn, gap)
         bar.addView(asstBtn, gap)
 
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1EF5F5F5"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        }
+
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#030911"))
+            setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             settings.apply {
                 javaScriptEnabled = true
@@ -481,6 +538,7 @@ class MainActivity : ComponentActivity() {
         }
 
         root.addView(bar)
+        root.addView(divider)
         root.addView(webView)
         setContentView(root)
     }
@@ -504,11 +562,12 @@ class MainActivity : ComponentActivity() {
     private fun refreshNativeBar() {
         val bgOn = SigmaWakeService.isRunning || isBgEnabled()
         val orbOn = SigmaFloatingOrbService.isShowing
-        bgBtn.text = if (bgOn) "BG: ON" else "BG: OFF"
-        bgBtn.setTextColor(Color.parseColor(if (bgOn) "#34F5C5" else "#F5F5F5"))
-        bubbleBtn.text = if (orbOn) "ORB: ON" else "ORB"
-        bubbleBtn.setTextColor(Color.parseColor(if (orbOn) "#38D9FF" else "#F5F5F5"))
-        statusLabel.text = if (bgOn) "BG: DOUBLE-CLAP ACTIVE" else "BG: PAUSED"
+        bgBtn.text = if (bgOn) "BG ON" else "BG OFF"
+        stylePill(bgBtn, bgOn)
+        bubbleBtn.text = if (orbOn) "ORB ON" else "ORB"
+        stylePill(bubbleBtn, orbOn)
+        statusLabel.text = if (bgOn) "● CLAP WAKE READY" else "○ BG PAUSED"
+        statusLabel.setTextColor(Color.parseColor(if (bgOn) "#F5F5F5" else "#9CA3AF"))
     }
 
     inner class SigmaBridge {
@@ -738,6 +797,250 @@ class MainActivity : ComponentActivity() {
                 true
             } catch (_: Throwable) {
                 false
+            }
+        }
+
+        @JavascriptInterface
+        fun setOrbState(state: String) {
+            if (!SigmaFloatingOrbService.isShowing) return
+            try {
+                val i = Intent(this@MainActivity, SigmaFloatingOrbService::class.java).apply {
+                    action = SigmaFloatingOrbService.ACTION_SET_STATE
+                    putExtra(SigmaFloatingOrbService.EXTRA_STATE, state)
+                }
+                startService(i)
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
+        fun getDeviceHealth(): String {
+            return try {
+                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                val batteryPct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                val charging = bm.isCharging
+
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val mem = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mem)
+                val availRamGb = ((mem.availMem / (1024.0 * 1024.0 * 1024.0)) * 10.0).roundToInt() / 10.0
+                val totalRamGb = ((mem.totalMem / (1024.0 * 1024.0 * 1024.0)) * 10.0).roundToInt() / 10.0
+                val usedRamPct = if (mem.totalMem > 0) (((mem.totalMem - mem.availMem).toDouble() / mem.totalMem) * 100.0).roundToInt() else 0
+
+                val stat = StatFs(Environment.getDataDirectory().path)
+                val freeStorageGb = ((stat.availableBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0).roundToInt() / 10.0
+                val totalStorageGb = ((stat.totalBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0).roundToInt() / 10.0
+
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                val network = when {
+                    caps == null -> "Offline"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile Data"
+                    else -> "Connected"
+                }
+
+                val curBright = try {
+                    Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                } catch (_: Throwable) { 128 }
+                val brightPct = ((curBright / 255.0) * 100.0).roundToInt().coerceIn(0, 100)
+
+                JSONObject().apply {
+                    put("batteryPct", batteryPct)
+                    put("charging", charging)
+                    put("usedRamPct", usedRamPct)
+                    put("availRamGb", availRamGb)
+                    put("totalRamGb", totalRamGb)
+                    put("freeStorageGb", freeStorageGb)
+                    put("totalStorageGb", totalStorageGb)
+                    put("network", network)
+                    put("brightnessPct", brightPct)
+                }.toString()
+            } catch (_: Throwable) {
+                "{}"
+            }
+        }
+
+        @JavascriptInterface
+        fun copyToClipboard(text: String): Boolean {
+            return try {
+                runOnUiThread {
+                    val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("Sigma", text))
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun getClipboardText(): String {
+            return try {
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val item = cb.primaryClip?.getItemAt(0)
+                item?.coerceToText(this@MainActivity)?.toString()?.trim() ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun shareText(title: String, text: String): Boolean {
+            if (text.isBlank()) return false
+            return try {
+                val i = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title.ifBlank { "Shared from SIGMA" })
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                startActivity(Intent.createChooser(i, title.ifBlank { "Share via SIGMA" }).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun openCamera(video: Boolean): Boolean {
+            return try {
+                val action = if (video) MediaStore.INTENT_ACTION_VIDEO_CAMERA else MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+                startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            } catch (_: Throwable) {
+                try {
+                    val fallback = if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE
+                    startActivity(Intent(fallback).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openQuickPanel(panel: String): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val action = when (panel.lowercase()) {
+                        "wifi", "internet", "network" -> Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                        "volume", "sound", "audio" -> Settings.Panel.ACTION_VOLUME
+                        "nfc" -> Settings.Panel.ACTION_NFC
+                        else -> Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                    }
+                    startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                } else {
+                    openSystemSettings(panel)
+                }
+            } catch (_: Throwable) {
+                openSystemSettings(panel)
+            }
+        }
+
+        @JavascriptInterface
+        fun adjustBrightness(op: String, percent: Int): String {
+            return try {
+                val cur = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                val target = when (op.lowercase()) {
+                    "up" -> (cur + 52).coerceAtMost(255)
+                    "down" -> (cur - 52).coerceAtLeast(15)
+                    "max" -> 255
+                    "min", "low" -> 20
+                    "set" -> ((percent.coerceIn(5, 100) / 100.0) * 255.0).roundToInt().coerceIn(15, 255)
+                    else -> cur
+                }
+                val windowRatio = (target / 255f).coerceIn(0.05f, 1.0f)
+                runOnUiThread {
+                    val lp = window.attributes
+                    lp.screenBrightness = windowRatio
+                    window.attributes = lp
+                }
+                if (Settings.System.canWrite(this@MainActivity)) {
+                    Settings.System.putInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                    )
+                    Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, target)
+                    val pct = ((target / 255.0) * 100.0).roundToInt()
+                    "ok|$pct"
+                } else {
+                    val pct = ((target / 255.0) * 100.0).roundToInt()
+                    "window_only|$pct"
+                }
+            } catch (_: Throwable) {
+                "error|0"
+            }
+        }
+
+        @JavascriptInterface
+        fun requestWriteSettings() {
+            try {
+                if (!Settings.System.canWrite(this@MainActivity)) {
+                    val i = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(i)
+                }
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
+        fun ringFindPhone(): Boolean {
+            return try {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val ringtone = RingtoneManager.getRingtone(applicationContext, uri)
+                ringtone?.play()
+                val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 350, 180, 350, 180, 450), -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib?.vibrate(700)
+                }
+                webView.postDelayed({ try { ringtone?.stop() } catch (_: Throwable) {} }, 4500L)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun fetchLeetCodeDaily(): String {
+            return try {
+                val conn = (URL("https://leetcode.com/graphql").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Referer", "https://leetcode.com/problemset/")
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                val payload = """{"query":"query { activeDailyCodingChallengeQuestion { date link question { questionFrontendId title titleSlug difficulty acRate } } }"}"""
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode !in 200..299) return ""
+                val raw = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONObject(raw)
+                val daily = root.optJSONObject("data")?.optJSONObject("activeDailyCodingChallengeQuestion") ?: return ""
+                val q = daily.optJSONObject("question") ?: return ""
+                val link = daily.optString("link", "")
+                JSONObject().apply {
+                    put("date", daily.optString("date", ""))
+                    put("id", q.optString("questionFrontendId", ""))
+                    put("title", q.optString("title", ""))
+                    put("difficulty", q.optString("difficulty", ""))
+                    put("acRate", ((q.optDouble("acRate", 0.0) * 10.0).roundToInt() / 10.0))
+                    put("url", if (link.startsWith("http")) link else "https://leetcode.com$link")
+                }.toString()
+            } catch (_: Throwable) {
+                ""
             }
         }
     }

@@ -1,7 +1,7 @@
 import { mountHoloOrb } from './orb-widget.js';
 import { initVoices, speakWithVoice } from './tts-voice.js';
 import { clearContacts, getContacts, importContactsBulk, importContactsFromText, saveContacts } from './contacts.js';
-import { getMobileSettings, normalizePcUrl, processMobileCommand, saveMobileSettings, transcribeAudioDirect } from './assistant.js';
+import { consumeDailyWakeGreeting, getMobileSettings, normalizePcUrl, processMobileCommand, saveMobileSettings, transcribeAudioDirect } from './assistant.js';
 
 const orb = mountHoloOrb(document.getElementById('orbCanvas'));
 const orbBtn = document.getElementById('orbBtn');
@@ -71,12 +71,16 @@ let pcLinked = false;
 let pcReconnectTimer = null;
 let cloudBrainReady = false;
 let brainPollTimer = null;
+let lastSigmaReply = '';
 
 function setOrb(state, label) {
   orb.setState(state);
   orbBtn.classList.remove('listening', 'thinking', 'speaking');
   if (state !== 'idle') orbBtn.classList.add(state);
   orbStatus.textContent = label || 'SIGMA';
+  if (hasNativeBridge() && typeof window.SigmaNative.setOrbState === 'function') {
+    try { window.SigmaNative.setOrbState(state); } catch {}
+  }
 }
 
 function updateHeaderUi() {
@@ -348,6 +352,142 @@ function executePhoneAction(payload) {
     replyBox.textContent = 'Ringer mode control requires the Sigma Android APK.';
   } else if (payload.type === 'media_key') {
     if (hasNativeBridge() && window.SigmaNative.sendMediaKey(String(payload.action || 'play_pause'))) return;
+  } else if (payload.type === 'device_health') {
+    if (hasNativeBridge() && typeof window.SigmaNative.getDeviceHealth === 'function') {
+      try {
+        const d = JSON.parse(String(window.SigmaNative.getDeviceHealth() || '{}'));
+        const msg = `Phone Health — Battery: ${d.batteryPct ?? '?'}% (${d.charging ? 'charging' : 'discharging'}), RAM: ${d.usedRamPct ?? '?'}% used (${d.availRamGb ?? '?'} / ${d.totalRamGb ?? '?'} GB free), Storage: ${d.freeStorageGb ?? '?'} / ${d.totalStorageGb ?? '?'} GB free, Network: ${d.network || 'Unknown'}, Brightness: ${d.brightnessPct ?? '?'}%.`;
+        lastSigmaReply = msg;
+        replyBox.textContent = msg;
+        speak(msg);
+      } catch {}
+      return;
+    }
+    const mem = navigator.deviceMemory ? `${navigator.deviceMemory} GB RAM, ` : '';
+    const net = navigator.onLine ? 'Online' : 'Offline';
+    if (navigator.getBattery) {
+      navigator.getBattery().then((b) => {
+        const msg = `Phone Health — Battery: ${Math.round(b.level * 100)}% (${b.charging ? 'charging' : 'discharging'}), ${mem}Network: ${net}.`;
+        lastSigmaReply = msg;
+        replyBox.textContent = msg;
+        speak(msg);
+      }).catch(() => {});
+    } else {
+      const msg = `Phone Health — ${mem}Network: ${net}. Install Sigma Android APK for full RAM & storage metrics.`;
+      lastSigmaReply = msg;
+      replyBox.textContent = msg;
+      speak(msg);
+    }
+  } else if (payload.type === 'brightness') {
+    if (hasNativeBridge() && typeof window.SigmaNative.adjustBrightness === 'function') {
+      const resStr = String(window.SigmaNative.adjustBrightness(String(payload.op || 'up'), Number(payload.percent || 50)) || '');
+      const [status, pct] = resStr.split('|');
+      const msg = status === 'ok'
+        ? `Screen brightness set to ${pct}%.`
+        : status === 'window_only'
+          ? `Adjusted Sigma brightness to ${pct}% (grant Modify System Settings once for system-wide control).`
+          : 'Could not adjust brightness.';
+      if (status === 'window_only' && typeof window.SigmaNative.requestWriteSettings === 'function') {
+        window.SigmaNative.requestWriteSettings();
+      }
+      replyBox.textContent = msg;
+      speak(msg);
+      return;
+    }
+    const msg = 'Screen brightness control requires the Sigma Android APK.';
+    replyBox.textContent = msg;
+    speak(msg);
+  } else if (payload.type === 'quick_panel') {
+    if (hasNativeBridge() && typeof window.SigmaNative.openQuickPanel === 'function') {
+      window.SigmaNative.openQuickPanel(String(payload.panel || 'wifi'));
+      return;
+    }
+    replyBox.textContent = 'System quick panels require the Sigma Android APK.';
+  } else if (payload.type === 'open_camera') {
+    if (hasNativeBridge() && typeof window.SigmaNative.openCamera === 'function') {
+      window.SigmaNative.openCamera(Boolean(payload.video));
+      return;
+    }
+    replyBox.textContent = 'Direct Camera launch requires the Sigma Android APK.';
+  } else if (payload.type === 'ring_phone') {
+    if (hasNativeBridge() && typeof window.SigmaNative.ringFindPhone === 'function') {
+      window.SigmaNative.ringFindPhone();
+      return;
+    }
+    playAlarmTone();
+  } else if (payload.type === 'copy_clipboard') {
+    const val = payload.text === '__LAST_REPLY__' ? (lastSigmaReply || replyBox.textContent) : String(payload.text || '');
+    if (hasNativeBridge() && typeof window.SigmaNative.copyToClipboard === 'function') {
+      window.SigmaNative.copyToClipboard(val);
+      return;
+    }
+    navigator.clipboard?.writeText?.(val).catch(() => {});
+  } else if (payload.type === 'read_clipboard') {
+    const finishRead = (txt) => {
+      const msg = txt ? `Clipboard: ${txt.slice(0, 220)}` : 'Clipboard is empty.';
+      lastSigmaReply = txt || msg;
+      replyBox.textContent = msg;
+      speak(msg);
+    };
+    if (hasNativeBridge() && typeof window.SigmaNative.getClipboardText === 'function') {
+      finishRead(String(window.SigmaNative.getClipboardText() || '').trim());
+      return;
+    }
+    navigator.clipboard?.readText?.().then((t) => finishRead(String(t || '').trim())).catch(() => finishRead('Clipboard read requires Android APK or HTTPS permission.'));
+  } else if (payload.type === 'share_text') {
+    const val = payload.text === '__LAST_REPLY__' ? (lastSigmaReply || replyBox.textContent) : String(payload.text || '');
+    if (hasNativeBridge() && typeof window.SigmaNative.shareText === 'function') {
+      window.SigmaNative.shareText('SIGMA', val);
+      return;
+    }
+    navigator.share?.({ title: 'SIGMA', text: val }).catch(() => {});
+  } else if (payload.type === 'leetcode_daily') {
+    const showLc = (lc) => {
+      if (!lc?.title) {
+        const fallback = 'Could not fetch LeetCode Daily right now. Tap banner to open LeetCode Problemset.';
+        actionLink.href = 'https://leetcode.com/problemset/';
+        actionLink.target = '_blank';
+        actionLink.textContent = 'TAP TO OPEN LEETCODE PROBLEMSET';
+        actionBanner.classList.remove('hidden');
+        replyBox.textContent = fallback;
+        speak(fallback);
+        return;
+      }
+      const msg = `LeetCode Daily (${lc.date || 'Today'}): #${lc.id}. ${lc.title} [${lc.difficulty}] — Acceptance: ${lc.acRate}%.`;
+      lastSigmaReply = msg;
+      replyBox.textContent = `${msg}\n${lc.url}`;
+      actionLink.href = lc.url;
+      actionLink.target = '_blank';
+      actionLink.textContent = `SOLVE #${lc.id} (${lc.difficulty}): ${lc.title}`;
+      actionBanner.classList.remove('hidden');
+      speak(msg);
+    };
+    if (hasNativeBridge() && typeof window.SigmaNative.fetchLeetCodeDaily === 'function') {
+      try {
+        const raw = String(window.SigmaNative.fetchLeetCodeDaily() || '');
+        showLc(raw ? JSON.parse(raw) : null);
+      } catch {
+        showLc(null);
+      }
+      return;
+    }
+    fetch('https://alfa-leetcode-api.onrender.com/daily')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.questionTitle) {
+          showLc({
+            date: d.date || '',
+            id: d.questionFrontendId || '',
+            title: d.questionTitle,
+            difficulty: d.difficulty || '',
+            acRate: d.acRate || '',
+            url: d.questionLink || 'https://leetcode.com/problemset/'
+          });
+        } else {
+          showLc(null);
+        }
+      })
+      .catch(() => showLc(null));
   } else if (payload.type === 'battery_status') {
     if (hasNativeBridge()) {
       const info = String(window.SigmaNative.getBatteryStatus() || '');
@@ -754,8 +894,13 @@ async function runCommand(text) {
     syncWakeLock();
   }
   updateHeaderUi();
-  if (res.phoneAction?.type !== 'battery_status') {
+  const deferredActionTypes = ['battery_status', 'device_health', 'brightness', 'read_clipboard', 'leetcode_daily'];
+  const isDeferredAction = deferredActionTypes.includes(res.phoneAction?.type);
+  if (!isDeferredAction) {
     replyBox.textContent = res.reply;
+    if (res.reply && !['copy_clipboard', 'share_text'].includes(res.phoneAction?.type)) {
+      lastSigmaReply = res.reply;
+    }
   }
   if (res.timer) {
     if (hasNativeBridge() && typeof window.SigmaNative.setSystemTimer === 'function') {
@@ -765,7 +910,7 @@ async function runCommand(text) {
     }
   }
   if (res.phoneAction) executePhoneAction(res.phoneAction);
-  if (res.phoneAction?.type === 'play_song' || res.phoneAction?.type === 'battery_status') {
+  if (res.phoneAction?.type === 'play_song' || isDeferredAction) {
     if (res.phoneAction?.type === 'play_song') setOrb('idle', 'SIGMA');
     return;
   }
@@ -1033,6 +1178,15 @@ function initVoice() {
   };
 }
 
+function startMicSessionNow() {
+  if (hasNativeBridge()) {
+    startNativeVoice();
+    return;
+  }
+  if (preferAudioRecorder || !recognition) { startAudioRecording(); return; }
+  startCommandListening();
+}
+
 function triggerMic() {
   if (hasNativeBridge()) {
     if (isListening) {
@@ -1041,21 +1195,32 @@ function triggerMic() {
       desiredMode = 'idle';
       setOrb('idle', 'SIGMA');
       window.SigmaNative.stopListening();
-    } else {
-      startNativeVoice();
+      return;
     }
+    const dailyGreet = consumeDailyWakeGreeting(getMobileSettings().userName || 'Sivakumar');
+    if (dailyGreet) {
+      replyBox.textContent = dailyGreet;
+      speak(dailyGreet, () => startMicSessionNow());
+      return;
+    }
+    startNativeVoice();
     return;
   }
   if (mediaRecorder && mediaRecorder.state === 'recording') { stopAudioRecording(); return; }
-  if (preferAudioRecorder || !recognition) { startAudioRecording(); return; }
   if (isListening && activeMode === 'command') {
     desiredMode = getMobileSettings().wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     activeMode = 'idle';
     setOrb('idle', 'SIGMA');
     try { recognition.stop(); } catch {}
-  } else {
-    startCommandListening();
+    return;
   }
+  const dailyGreet = consumeDailyWakeGreeting(getMobileSettings().userName || 'Sivakumar');
+  if (dailyGreet) {
+    replyBox.textContent = dailyGreet;
+    speak(dailyGreet, () => startMicSessionNow());
+    return;
+  }
+  startMicSessionNow();
 }
 
 async function importViaAndroidPicker() {

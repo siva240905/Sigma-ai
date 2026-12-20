@@ -28,10 +28,10 @@ val tertiaryLight = Color(0xFF613A73)
 
 
 //Dark Colors
-val primaryDark = Color(0xFF87CFF9)
-val primaryContainerDark = Color(0xFF005C7D)
-val secondaryDark = Color(0xFFB0CADC)
-val tertiaryDark = Color(0xFFE6B5F8)
+val primaryDark = Color(0xFFF5F5F5)
+val primaryContainerDark = Color(0xFF0B0B0B)
+val secondaryDark = Color(0xFFC084FC)
+val tertiaryDark = Color(0xFF67E8F9)
 
 //End - Partial Color List
 

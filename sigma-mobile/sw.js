@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sigma-mobile-v6';
+const CACHE_NAME = 'sigma-mobile-v7';
 const ASSETS = [
   './',
   './index.html',

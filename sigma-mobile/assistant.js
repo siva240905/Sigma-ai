@@ -3,6 +3,9 @@ import { findContact, getContacts, importContactsBulk } from './contacts.js';
 const SETTINGS_KEY = 'sigma_mobile_settings_v1';
 const NOTES_KEY = 'sigma_mobile_notes_v1';
 const TASKS_KEY = 'sigma_mobile_tasks_v1';
+const CHATS_KEY = 'sigma_mobile_chats_v1';
+const ACTIVE_CHAT_KEY = 'sigma_mobile_active_chat_v1';
+const GREET_DATE_KEY = 'sigma_mobile_greet_date_v1';
 
 const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-lite-latest'];
 
@@ -42,7 +45,71 @@ const MOBILE_APP_MAP = {
   sms: { label: 'Messages', url: 'sms:', directScheme: true }
 };
 
-let memory = [];
+function readChatsMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHATS_KEY) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function getActiveChatId() {
+  let id = '';
+  try { id = localStorage.getItem(ACTIVE_CHAT_KEY) || ''; } catch {}
+  if (!id) {
+    id = `chat-${Date.now()}`;
+    try { localStorage.setItem(ACTIVE_CHAT_KEY, id); } catch {}
+  }
+  return id;
+}
+
+function loadMemory() {
+  const chats = readChatsMap();
+  const id = getActiveChatId();
+  const list = chats[id]?.turns;
+  return Array.isArray(list) ? list : [];
+}
+
+function saveMemory(turns) {
+  const chats = readChatsMap();
+  const id = getActiveChatId();
+  const trimmed = turns.slice(-16);
+  const firstUser = trimmed.find((t) => t.role === 'user')?.parts?.[0]?.text || 'New Chat';
+  chats[id] = {
+    id,
+    title: firstUser.slice(0, 42),
+    updatedAt: new Date().toISOString(),
+    turns: trimmed
+  };
+  const keys = Object.keys(chats).sort((a, b) =>
+    String(chats[b]?.updatedAt || '').localeCompare(String(chats[a]?.updatedAt || ''))
+  );
+  const kept = {};
+  for (const k of keys.slice(0, 12)) kept[k] = chats[k];
+  try { localStorage.setItem(CHATS_KEY, JSON.stringify(kept)); } catch {}
+  return trimmed;
+}
+
+function startNewChatSession() {
+  const id = `chat-${Date.now()}`;
+  try { localStorage.setItem(ACTIVE_CHAT_KEY, id); } catch {}
+  memory = [];
+  return id;
+}
+
+export function consumeDailyWakeGreeting(userName = 'Sivakumar') {
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    if (localStorage.getItem(GREET_DATE_KEY) === today) return '';
+    localStorage.setItem(GREET_DATE_KEY, today);
+  } catch {}
+  const hr = new Date().getHours();
+  const part = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  return `${part}, ${userName}. Sigma is ready.`;
+}
+
+let memory = loadMemory();
 
 function isMobileNewsHeadlineRequest(text) {
   const lower = String(text || '').toLowerCase().trim();
@@ -220,6 +287,41 @@ function addTask(title) {
   tasks.unshift(item);
   localStorage.setItem(TASKS_KEY, JSON.stringify(tasks.slice(0, 50)));
   return item;
+}
+
+function evalMathCommand(rawInput) {
+  let clean = String(rawInput || '').trim().replace(/[?!]+$/g, '');
+  const m = clean.match(/^(?:(?:please\s+)?(?:calculate|compute|solve|eval|what\s+is|whats)\s+)?(.+)$/i);
+  if (!m) return null;
+  let expr = m[1].trim();
+  const pct = expr.match(/^(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)$/i);
+  if (pct) {
+    const ans = (Number(pct[1]) / 100) * Number(pct[2]);
+    const rounded = Math.round(ans * 10000) / 10000;
+    return `${pct[1]}% of ${pct[2]} is ${rounded}.`;
+  }
+  const sqrtMatch = expr.match(/^(?:sqrt|square root of)\s+(\d+(?:\.\d+)?)$/i);
+  if (sqrtMatch) {
+    const ans = Math.sqrt(Number(sqrtMatch[1]));
+    return `Square root of ${sqrtMatch[1]} is ${Math.round(ans * 10000) / 10000}.`;
+  }
+  expr = expr
+    .replace(/\bplus\b/gi, '+')
+    .replace(/\bminus\b/gi, '-')
+    .replace(/\b(?:times|multiplied by|into|x)\b/gi, '*')
+    .replace(/\b(?:divided by|over)\b/gi, '/')
+    .replace(/\b(?:to the power of|power)\b/gi, '**')
+    .replace(/\^/g, '**')
+    .trim();
+  if (!/^[0-9+\-*/().\s]+$/.test(expr) || !/[+\-*/]/.test(expr)) return null;
+  try {
+    const val = Function(`"use strict"; return (${expr});`)();
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    const rounded = Math.round(val * 100000) / 100000;
+    return `${expr} = ${rounded}`;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeSongQuery(raw) {
@@ -499,11 +601,112 @@ export async function processMobileCommand(rawInput) {
     };
   }
 
+  if (/^(?:new\s+chat|start\s+new\s+chat|reset\s+chat|clear\s+chat)$/i.test(lower)) {
+    startNewChatSession();
+    return { reply: `Started a fresh conversation, ${settings.userName}.` };
+  }
+
+  if (/^(?:show\s+|list\s+)?chats$/i.test(lower)) {
+    const chats = Object.values(readChatsMap());
+    if (!chats.length) return { reply: `No saved chat sessions yet, ${settings.userName}.` };
+    const titles = chats.slice(0, 5).map((c, i) => `${i + 1}. ${c.title}`).join(' | ');
+    return { reply: `Recent chats: ${titles}` };
+  }
+
+  if (!/\bsettings\b/i.test(lower) && /\b(?:phone\s+health|phone\s+status|device\s+health|device\s+status|system\s+status|ram\s+usage|free\s+ram|storage\s+status|free\s+storage)\b/i.test(lower)) {
+    return {
+      reply: `Checking phone health, ${settings.userName}...`,
+      phoneAction: { type: 'device_health' }
+    };
+  }
+
   if (!/\bsettings\b/i.test(lower) && /\b(?:battery|battery\s+(?:level|status|percent|percentage))\b/i.test(lower)) {
     return {
       reply: `Checking phone battery, ${settings.userName}...`,
       phoneAction: { type: 'battery_status' }
     };
+  }
+
+  const brightMatch = lower.match(/^(?:increase|raise|turn up)\s+brightness$|^brightness\s+up$/i)
+    ? { op: 'up', percent: 0 }
+    : lower.match(/^(?:decrease|lower|dim|turn down)\s+brightness$|^brightness\s+down$/i)
+      ? { op: 'down', percent: 0 }
+      : lower.match(/^(?:max|full)\s+brightness$/i)
+        ? { op: 'max', percent: 100 }
+        : lower.match(/^(?:min|minimum|low)\s+brightness$/i)
+          ? { op: 'min', percent: 10 }
+          : (() => {
+              const m = lower.match(/^(?:set\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?$/i);
+              return m ? { op: 'set', percent: Number(m[1]) } : null;
+            })();
+  if (brightMatch) {
+    return {
+      reply: `Adjusting screen brightness, ${settings.userName}...`,
+      phoneAction: { type: 'brightness', ...brightMatch }
+    };
+  }
+
+  const panelMatch = lower.match(/^(?:open\s+)?(wifi|wi-fi|internet|network|volume|sound|nfc)\s+panel$/i);
+  if (panelMatch) {
+    const p = panelMatch[1].replace('-', '');
+    return {
+      reply: `Opening ${p} quick panel, ${settings.userName}.`,
+      phoneAction: { type: 'quick_panel', panel: p }
+    };
+  }
+
+  if (/^(?:open\s+camera|take\s+(?:a\s+)?(?:photo|picture|selfie)|camera|record\s+(?:a\s+)?video)$/i.test(lower)) {
+    const video = /video/i.test(lower);
+    return {
+      reply: `Opening camera${video ? ' video' : ''}, ${settings.userName}.`,
+      phoneAction: { type: 'open_camera', video }
+    };
+  }
+
+  if (/^(?:find|ring)\s+(?:my\s+)?phone$/i.test(lower)) {
+    return {
+      reply: `Ringing your phone now, ${settings.userName}.`,
+      phoneAction: { type: 'ring_phone' }
+    };
+  }
+
+  if (/^(?:leetcode(?:\s+daily)?|daily\s+(?:leetcode|challenge|coding\s+challenge)|potd)$/i.test(lower)) {
+    return {
+      reply: `Fetching today's LeetCode Daily Challenge, ${settings.userName}...`,
+      phoneAction: { type: 'leetcode_daily' }
+    };
+  }
+
+  if (/^(?:read|show|what(?:'?s| is) (?:on|in) (?:my )?)\s*clipboard$/i.test(lower) || /^what did i copy$/i.test(lower)) {
+    return {
+      reply: `Checking clipboard, ${settings.userName}...`,
+      phoneAction: { type: 'read_clipboard' }
+    };
+  }
+
+  const copyMatch = input.match(/^copy\s+(.+)$/i);
+  if (copyMatch) {
+    const target = copyMatch[1].trim();
+    const isLast = /^(?:that|this|it|last\s+reply|reply|answer)$/i.test(target);
+    return {
+      reply: isLast ? `Copied last reply to clipboard, ${settings.userName}.` : `Copied to clipboard, ${settings.userName}.`,
+      phoneAction: { type: 'copy_clipboard', text: isLast ? '__LAST_REPLY__' : target }
+    };
+  }
+
+  const shareMatch = input.match(/^share\s+(.+)$/i);
+  if (shareMatch) {
+    const target = shareMatch[1].trim();
+    const isLast = /^(?:that|this|it|last\s+reply|reply|answer)$/i.test(target);
+    return {
+      reply: `Opening share sheet, ${settings.userName}.`,
+      phoneAction: { type: 'share_text', text: isLast ? '__LAST_REPLY__' : target }
+    };
+  }
+
+  const mathAns = evalMathCommand(input);
+  if (mathAns) {
+    return { reply: mathAns };
   }
 
   if (/\b(briefing|summary|daily summary|status)\b/.test(lower)) {
@@ -512,6 +715,28 @@ export async function processMobileCommand(rawInput) {
     return {
       reply: `Sigma Mobile online, ${settings.userName}. Contacts saved: ${getContacts().length}, pending tasks: ${tasks.length}, notes: ${notes.length}.`
     };
+  }
+
+  if (/^(?:show|read|list|my)\s+(?:all\s+)?notes$/i.test(lower)) {
+    const notes = readList(NOTES_KEY);
+    if (!notes.length) return { reply: `You have no saved notes yet, ${settings.userName}.` };
+    return { reply: `Notes: ${notes.slice(0, 6).map((n, i) => `${i + 1}. ${n.text}`).join(' | ')}` };
+  }
+
+  if (/^clear\s+(?:all\s+)?notes$/i.test(lower)) {
+    localStorage.setItem(NOTES_KEY, '[]');
+    return { reply: `Cleared all saved notes, ${settings.userName}.` };
+  }
+
+  if (/^(?:show|read|list|my)\s+(?:all\s+)?(?:tasks|todos|to-dos|reminders)$/i.test(lower)) {
+    const tasks = readList(TASKS_KEY).filter((t) => !t.done);
+    if (!tasks.length) return { reply: `No pending tasks right now, ${settings.userName}.` };
+    return { reply: `Tasks: ${tasks.slice(0, 6).map((t, i) => `${i + 1}. ${t.title}`).join(' | ')}` };
+  }
+
+  if (/^clear\s+(?:all\s+)?tasks$/i.test(lower)) {
+    localStorage.setItem(TASKS_KEY, '[]');
+    return { reply: `Cleared all tasks, ${settings.userName}.` };
   }
 
   const noteMatch = input.match(/^(?:take a |add |save )?(?:note|remember)(?:\s+that)?[:\s]+(.+)$/i);
@@ -803,7 +1028,7 @@ export async function processMobileCommand(rawInput) {
       });
       const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
       const parsed = JSON.parse(rawText);
-      memory = [...memory, { role: 'user', parts: [{ text: input }] }, { role: 'model', parts: [{ text: parsed.reply || '' }] }].slice(-12);
+      memory = saveMemory([...memory, { role: 'user', parts: [{ text: input }] }, { role: 'model', parts: [{ text: parsed.reply || '' }] }]);
 
       let phoneAction = null;
       let timerOut = null;
