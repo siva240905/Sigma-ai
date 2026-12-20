@@ -46,6 +46,19 @@ function idleLabel() {
   return screenShareActive ? 'SHARING' : 'SIGMA';
 }
 
+function getTimeGreeting(name = settings.userName) {
+  const h = new Date().getHours();
+  const wish =
+    h >= 5 && h < 12
+      ? 'Good morning'
+      : h >= 12 && h < 17
+        ? 'Good afternoon'
+        : h >= 17 && h < 22
+          ? 'Good evening'
+          : 'Good night';
+  return `${wish}, ${name || 'Sir'}.`;
+}
+
 // Position Orb window cleanly only when opened directly (not hidden bridge)
 if (!isBridgeMode) {
   try {
@@ -279,15 +292,20 @@ function clearCommandTimer() {
       if (!trimmed) continue;
 
       if (activeMode === 'wake') {
-        const hasWake = /\b(?:hey|hi|ok|okay|yo|hello)?\s*sigma\b|\bcome\s+(?:to\s+)?(?:the\s+)?front\b/i.test(trimmed);
+        const conf = typeof seg[0]?.confidence === 'number' ? seg[0].confidence : 1;
+        if (conf > 0 && conf < 0.45) continue;
+        const hasWake = /\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma\b/i.test(trimmed);
         if (!hasWake) continue;
-        bringOrbFront(true);
+        if (!isBridgeMode) bringOrbFront(true);
         const afterWake = trimmed
-          .replace(/^(?:hey|hi|ok|okay|yo|hello)?\s*sigma[\s,.:-]*/i, '')
+          .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma[\s,.:-]*/i, '')
           .trim();
-        if (!afterWake || /^(?:wake\s+up|are\s+you\s+there)$/i.test(afterWake)) {
+        if (
+          !afterWake ||
+          /^(?:wake\s+up|are\s+you\s+there|good\s+(?:morning|afternoon|evening|night))$/i.test(afterWake)
+        ) {
           playChime();
-          speak(`Yes, ${settings.userName}?`, () => startCommandListening());
+          speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
         } else {
           desiredMode = 'idle';
           activeMode = 'idle';
@@ -407,12 +425,13 @@ async function startClap() {
     analyser.fftSize = 256;
     src.connect(analyser);
     const buf = new Float32Array(256);
-    let base = 0.02;
+    let base = 0.025;
     let lastAt = 0;
+    let firstClapAt = 0;
     clapActive = true;
 
     clapTimer = setInterval(() => {
-      if (!clapActive || activeMode === 'command' || desiredMode === 'command' || isSpeaking || window.speechSynthesis?.speaking || Date.now() < muteUntil) return;
+      if (!clapActive || !settings.clapWakeEnabled || activeMode === 'command' || desiredMode === 'command' || isSpeaking || window.speechSynthesis?.speaking || Date.now() < muteUntil) return;
       analyser.getFloatTimeDomainData(buf);
       let sum = 0;
       let peak = 0;
@@ -423,11 +442,17 @@ async function startClap() {
       }
       const avg = sum / buf.length;
       const now = Date.now();
-      if (peak >= 0.28 && peak / Math.max(0.012, base) >= 3.6 && now - lastAt > 350) {
+      // Require high threshold + 2 crisp claps (200-900ms apart) so ambient noise/typing never triggers wake
+      if (peak >= 0.42 && peak / Math.max(0.015, base) >= 4.5 && now - lastAt > 180) {
         lastAt = now;
-        bringOrbFront(true);
-        playChime();
-        speak(`Yes, ${settings.userName}?`, () => startCommandListening());
+        if (firstClapAt && now - firstClapAt <= 900) {
+          firstClapAt = 0;
+          if (!isBridgeMode) bringOrbFront(true);
+          playChime();
+          speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+        } else {
+          firstClapAt = now;
+        }
       } else {
         base = base * 0.9 + avg * 0.1;
       }

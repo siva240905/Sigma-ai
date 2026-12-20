@@ -1766,6 +1766,19 @@ export async function processAssistantInput(rawInput, context = {}) {
   }
 }
 
+export function getTimeGreeting(name = 'Sir') {
+  const h = new Date().getHours();
+  const wish =
+    h >= 5 && h < 12
+      ? 'Good morning'
+      : h >= 12 && h < 17
+        ? 'Good afternoon'
+        : h >= 17 && h < 22
+          ? 'Good evening'
+          : 'Good night';
+  return `${wish}, ${name || 'Sir'}.`;
+}
+
 async function executeAssistantCommand(rawInput, context = {}) {
   let input = String(rawInput || '').trim();
   const settings = getSettings();
@@ -1789,10 +1802,25 @@ async function executeAssistantCommand(rawInput, context = {}) {
   }
 
   // Strip wake-word prefix like "sigma, open youtube" or "hey sigma send mail..."
-  const wakeStripped = input.replace(/^(?:hey\s+|ok\s+|hi\s+)?sigma[,:\s]+(?=\S)/i, '').trim();
+  const wakeStripped = input.replace(/^(?:hey\s+|ok\s+|okay\s+|hi\s+)?sigma[,:\s]+(?=\S)/i, '').trim();
   if (wakeStripped && wakeStripped !== input) {
     input = wakeStripped;
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+  }
+
+  if (/^(?:(?:hey|hi|hello|ok|okay|yo)\s+)?sigma$|^(?:wake\s+up|are\s+you\s+there)$/i.test(lower)) {
+    return {
+      reply: `${getTimeGreeting(settings.userName)} I'm listening.`,
+      action: 'wake_greeting',
+      continueListening: true
+    };
+  }
+
+  if (/^(?:good\s+(?:morning|afternoon|evening|night)|hi|hello|hey)(?:\s+sigma)?$/i.test(lower)) {
+    return {
+      reply: `${getTimeGreeting(settings.userName)} How can I help you today?`,
+      action: 'greeting'
+    };
   }
 
   // Jiwa multilingual Hinglish / Thanglish / alias translation
@@ -2921,7 +2949,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
       }
       if (/^(hi|hello|hey|sigma|wake up|are you there)/.test(lower)) {
         return {
-          reply: `At your service, ${settings.userName}. Local Sigma systems are online (cloud AI is currently busy).`,
+          reply: `${getTimeGreeting(settings.userName)} Local Sigma systems are online (cloud AI is currently busy).`,
           action: 'greeting'
         };
       }
@@ -2968,7 +2996,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
     const briefings = getBriefings();
     const extra = briefings.length ? ` Your latest briefing was recorded at ${new Date(briefings[0].createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : '';
     return {
-      reply: `At your service, ${settings.userName}. All local Sigma modules are online.${extra} Try asking for a briefing, weather, top RAM apps, a 5-minute timer, or opening an app.`,
+      reply: `${getTimeGreeting(settings.userName)} All local Sigma modules are online.${extra} How can I help you today?`,
       action: 'greeting'
     };
   }
