@@ -229,6 +229,7 @@ function speakOnWindows(text, voiceName = '') {
   lastOrbTelemetry.state = 'speaking';
   lastOrbTelemetry.detail = 'SPEAKING';
   lastOrbTelemetry.updatedAt = new Date().toISOString();
+  broadcastSse('abort_wake', { timestamp: Date.now() });
   runSiriOrb({ op: 'state', state: 'speaking' }).catch(() => {});
 
   return new Promise((resolve) => {
