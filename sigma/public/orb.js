@@ -43,6 +43,7 @@ let commandSafetyTimer = null;
 let commandAbortedRetries = 0;
 let intentionalAbort = false;
 let waitingForServerListen = false;
+let standaloneGreetedDay = '';
 
 function clearCommandTimer() {
   if (commandSafetyTimer) {
@@ -367,7 +368,13 @@ function initVoice() {
             runCommand('sigma');
           } else {
             playChime();
-            speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+            const today = new Date().toDateString();
+            if (standaloneGreetedDay !== today) {
+              standaloneGreetedDay = today;
+              speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+            } else {
+              startCommandListening();
+            }
           }
         } else {
           desiredMode = 'idle';
@@ -479,7 +486,13 @@ function activateVoice() {
     setOrbState('idle', idleLabel());
     try { recognition.stop(); } catch {}
   } else {
-    speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+    const today = new Date().toDateString();
+    if (standaloneGreetedDay !== today) {
+      standaloneGreetedDay = today;
+      speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+    } else {
+      startCommandListening();
+    }
   }
 }
 

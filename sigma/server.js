@@ -38,6 +38,7 @@ import {
   analyzeScreenFrame,
   bringOrbToFront,
   clearConversationMemory,
+  consumeFirstWakeGreeting,
   findYouTubeVideo,
   getTimeGreeting,
   grantScreenPermission,
@@ -355,9 +356,10 @@ async function handleRequest(req, res) {
       }
       const cur = getSettings();
       sendJson(res, 200, { ok: true, activating: true });
-      broadcastSse('abort_wake', { timestamp: Date.now() });
-      if (cur.ttsEnabled) {
-        const notCancelled = await speakOnWindows(`${getTimeGreeting(cur.userName)} I'm listening.`, cur.voiceName);
+      const firstGreeting = cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
+      if (firstGreeting) {
+        broadcastSse('abort_wake', { timestamp: Date.now() });
+        const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
         if (!notCancelled) return;
       }
       lastOrbTelemetry.state = 'listening';

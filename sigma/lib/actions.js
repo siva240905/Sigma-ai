@@ -1769,6 +1769,8 @@ export async function processAssistantInput(rawInput, context = {}) {
   }
 }
 
+let lastWakeGreetKey = '';
+
 export function getTimeGreeting(name = 'Sir') {
   const h = new Date().getHours();
   const wish =
@@ -1780,6 +1782,13 @@ export function getTimeGreeting(name = 'Sir') {
           ? 'Good evening'
           : 'Good night';
   return `${wish}, ${name || 'Sir'}.`;
+}
+
+export function consumeFirstWakeGreeting(name = 'Sir') {
+  const key = new Date().toDateString();
+  if (lastWakeGreetKey === key) return null;
+  lastWakeGreetKey = key;
+  return `${getTimeGreeting(name)} I'm listening.`;
 }
 
 async function executeAssistantCommand(rawInput, context = {}) {
@@ -1812,8 +1821,9 @@ async function executeAssistantCommand(rawInput, context = {}) {
   }
 
   if (/^(?:(?:hey|hi|hello|ok|okay|yo)\s+)?sigma$|^(?:wake\s+up|are\s+you\s+there)$/i.test(lower)) {
+    const firstGreet = consumeFirstWakeGreeting(settings.userName);
     return {
-      reply: `${getTimeGreeting(settings.userName)} I'm listening.`,
+      reply: firstGreet || `Listening, ${settings.userName}.`,
       action: 'wake_greeting',
       continueListening: true
     };
