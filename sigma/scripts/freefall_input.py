@@ -205,7 +205,7 @@ def click_mouse(x=None, y=None, button='left', count=1, restore_cursor=False):
         if restore_cursor:
             restore_pos = get_pointer()
             _send_abs_move(tx, ty)
-            time.sleep(0.025)
+            time.sleep(0.055)
         else:
             move_mouse(tx, ty)
     else:
@@ -215,12 +215,15 @@ def click_mouse(x=None, y=None, button='left', count=1, restore_cursor=False):
     for i in range(max(1, int(count))):
         send_inputs([
             INPUT(type=INPUT_MOUSE, union=INPUT_UNION(mi=MOUSEINPUT(dwFlags=down_flag, dwExtraInfo=OUR_TAG))),
+        ])
+        time.sleep(0.025)
+        send_inputs([
             INPUT(type=INPUT_MOUSE, union=INPUT_UNION(mi=MOUSEINPUT(dwFlags=up_flag, dwExtraInfo=OUR_TAG))),
         ])
         if i + 1 < count:
-            time.sleep(0.06)
+            time.sleep(0.065)
     if restore_pos is not None:
-        time.sleep(0.02)
+        time.sleep(0.075)
         _send_abs_move(int(restore_pos[0]), int(restore_pos[1]))
     return int(tx), int(ty)
 
@@ -657,8 +660,6 @@ def dispatch_cmd(cmd):
         move_mouse(tx, ty)
         return {'ok': True, 'x': tx, 'y': ty}
     if act == 'click':
-        if cmd.get('x') is None or cmd.get('y') is None:
-            focus_target_app(move_pointer_if_outside=False)
         cx, cy = click_mouse(
             cmd.get('x'),
             cmd.get('y'),

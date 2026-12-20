@@ -28,6 +28,7 @@ import { isLocalWakeRunning, startLocalWakeEngine, stopLocalWakeEngine } from '.
 import {
   resolveWorkflowSteps,
   runFreefallInput,
+  runSigmaPointer,
   saveWorkflowDefinition,
   splitChainedSteps,
   translateMultilingualCommand
@@ -1655,6 +1656,17 @@ export async function processAssistantInput(rawInput, context = {}) {
 
   const preContext = buildContextForGemini(rawTrimmed, activeConv.id);
   const task = createTask(rawTrimmed, context?.source || 'overlay');
+  const curSettings = getSettings();
+  const shouldWakePointer =
+    !context?.isMobile &&
+    !context?.dryRun &&
+    curSettings.sigmaPointerEnabled !== false &&
+    !/^(?:hide|close|remove|stop|disable|turn\s+off)\s+(?:the\s+)?(?:sigma\s+)?(?:pointer|cursor)|^(?:close|exit|quit|shutdown|turn\s+off)\s+sigma$/i.test(
+      rawTrimmed
+    );
+  if (shouldWakePointer) {
+    runSigmaPointer({ op: 'wake', label: 'SIGMA WORKING', followCursor: true }).catch(() => {});
+  }
   try {
     let commandInput = rawTrimmed;
     if (
@@ -1704,6 +1716,19 @@ export async function processAssistantInput(rawInput, context = {}) {
       convAfter = { id: result.conversationId, title: result.conversationTitle || activeConv.title };
     }
 
+    if (shouldWakePointer && !['plugin_sigma_pointer_on', 'plugin_sigma_pointer_off'].includes(result?.action)) {
+      const doneLbl = String(result?.action || '').startsWith('plugin_freefall_') || String(result?.action || '').startsWith('plugin_sigma_pointer')
+        ? ''
+        : isErr
+          ? 'SIGMA ERROR'
+          : 'SIGMA DONE';
+      runSigmaPointer({
+        op: 'done',
+        ...(doneLbl ? { label: doneLbl } : {}),
+        hideAfterMs: 1600
+      }).catch(() => {});
+    }
+
     return {
       ...result,
       spokenReply: result?.spokenReply || buildSpokenSummary(result?.reply || ''),
@@ -1714,6 +1739,9 @@ export async function processAssistantInput(rawInput, context = {}) {
       isFollowUp: preContext.analysis.isFollowUp
     };
   } catch (err) {
+    if (shouldWakePointer) {
+      runSigmaPointer({ op: 'done', label: 'SIGMA ERROR', hideAfterMs: 1600 }).catch(() => {});
+    }
     completeTask(task.id, {
       reply: `Task failed: ${err.message}`,
       verified: false,

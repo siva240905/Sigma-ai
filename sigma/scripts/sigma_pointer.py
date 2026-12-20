@@ -27,17 +27,24 @@ HWND_TOPMOST = -1
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
-SWP_SHOWWINDOW = 0x0040
 
 TRANS_COLOR = '#010101'
-WIN_W = 240
-WIN_H = 110
+WIN_W = 320
+WIN_H = 120
 TIP_X = 28
 TIP_Y = 24
 
 
 def get_screen_size():
     return max(1, user32.GetSystemMetrics(0)), max(1, user32.GetSystemMetrics(1))
+
+
+def get_os_cursor():
+    pt = wt.POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    sw, sh = get_screen_size()
+    return sw // 2, sh // 2
 
 
 class SigmaPointerOverlay:
@@ -53,10 +60,12 @@ class SigmaPointerOverlay:
         self.x = sw // 2 + 60
         self.y = sh // 2
         self.visible = False
+        self.pinned = False
         self.label_text = 'SIGMA'
         self.ripple_radius = 0
         self.ripple_steps = 0
-        self.animating = False
+        self.hide_after_id = None
+        self.move_token = 0
         self.cmd_queue = queue.Queue()
 
         self.canvas = tk.Canvas(
@@ -99,20 +108,32 @@ class SigmaPointerOverlay:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
             )
-            self.hwnd = target_hwnd
         except Exception:
-            self.hwnd = 0
+            pass
 
     def _apply_geometry(self):
         wx = int(round(self.x - TIP_X))
         wy = int(round(self.y - TIP_Y))
         self.root.geometry(f'{WIN_W}x{WIN_H}+{wx}+{wy}')
 
+    def _cancel_auto_hide(self):
+        if self.hide_after_id is not None:
+            try:
+                self.root.after_cancel(self.hide_after_id)
+            except Exception:
+                pass
+            self.hide_after_id = None
+
+    def _schedule_auto_hide(self, delay_ms):
+        self._cancel_auto_hide()
+        if self.pinned or not delay_ms or delay_ms <= 0:
+            return
+        self.hide_after_id = self.root.after(int(delay_ms), self._hide_now)
+
     def _draw_pointer(self):
         c = self.canvas
         c.delete('all')
 
-        # Optional click pulse ring centered on cursor tip
         if self.ripple_radius > 0:
             r = self.ripple_radius
             c.create_oval(
@@ -134,7 +155,7 @@ class SigmaPointerOverlay:
                     width=1.5
                 )
 
-        # Crisp matte-black & cyan-trimmed SIGMA pointer arrow (tip at TIP_X, TIP_Y)
+        # Matte Black + Cyan + Silver White SIGMA arrow (tip at TIP_X, TIP_Y)
         pts = [
             TIP_X, TIP_Y,
             TIP_X, TIP_Y + 26,
@@ -144,7 +165,6 @@ class SigmaPointerOverlay:
             TIP_X + 11, TIP_Y + 18,
             TIP_X + 20, TIP_Y + 18,
         ]
-        # Outer glowing halo + Matte Black body + Silver White crisp edge
         c.create_polygon(pts, fill='#0B0B0B', outline='#22D3EE', width=2.4)
         inner_pts = [
             TIP_X + 2, TIP_Y + 4,
@@ -154,23 +174,43 @@ class SigmaPointerOverlay:
         ]
         c.create_polygon(inner_pts, fill='#16181D', outline='#F5F5F5', width=1)
 
-        # Compact status pill next to the arrow
-        tag = str(self.label_text or 'SIGMA')[:26]
+        # Measure exact rendered text bbox so text NEVER overflows the cyan pill box
+        tag = str(self.label_text or 'SIGMA')[:28]
         pill_x1 = TIP_X + 20
         pill_y1 = TIP_Y + 22
-        pill_w = max(58, len(tag) * 7 + 18)
-        pill_x2 = min(WIN_W - 4, pill_x1 + pill_w)
-        pill_y2 = pill_y1 + 22
-        c.create_rectangle(pill_x1, pill_y1, pill_x2, pill_y2, fill='#0B0B0B', outline='#22D3EE', width=1.4)
-        c.create_oval(pill_x1 + 6, pill_y1 + 8, pill_x1 + 12, pill_y1 + 14, fill='#22D3EE', outline='')
-        c.create_text(
-            pill_x1 + 17,
-            (pill_y1 + pill_y2) // 2,
+        pill_y2 = pill_y1 + 24
+        txt_x = pill_x1 + 18
+        txt_y = (pill_y1 + pill_y2) // 2
+        txt_id = c.create_text(
+            txt_x,
+            txt_y,
             text=tag,
             anchor='w',
             fill='#F5F5F5',
             font=('Segoe UI Semibold', 8)
         )
+        bbox = c.bbox(txt_id)
+        text_right = bbox[2] if bbox else (txt_x + len(tag) * 7)
+        pill_x2 = min(WIN_W - 4, max(pill_x1 + 66, text_right + 10))
+        rect_id = c.create_rectangle(
+            pill_x1,
+            pill_y1,
+            pill_x2,
+            pill_y2,
+            fill='#0B0B0B',
+            outline='#22D3EE',
+            width=1.4
+        )
+        dot_id = c.create_oval(
+            pill_x1 + 7,
+            pill_y1 + 9,
+            pill_x1 + 13,
+            pill_y1 + 15,
+            fill='#22D3EE',
+            outline=''
+        )
+        c.tag_raise(dot_id, rect_id)
+        c.tag_raise(txt_id, rect_id)
 
     def _show_now(self):
         if not self.visible:
@@ -181,14 +221,20 @@ class SigmaPointerOverlay:
         self._draw_pointer()
 
     def _hide_now(self):
+        self._cancel_auto_hide()
+        self.move_token += 1
         if self.visible:
             self.root.withdraw()
             self.visible = False
 
-    def _animate_move(self, tx, ty, label=None, ripple=False):
+    def _animate_move(self, tx, ty, label=None, ripple=False, auto_hide_ms=0):
+        self._cancel_auto_hide()
         if label is not None:
             self.label_text = label or 'SIGMA'
         self._show_now()
+        self.move_token += 1
+        my_token = self.move_token
+
         sx, sy = self.x, self.y
         dx, dy = tx - sx, ty - sy
         dist = math.hypot(dx, dy)
@@ -199,26 +245,29 @@ class SigmaPointerOverlay:
                 self._start_ripple()
             else:
                 self._draw_pointer()
+            if auto_hide_ms > 0:
+                self._schedule_auto_hide(auto_hide_ms)
             return
 
-        dur_ms = min(360.0, max(150.0, 130.0 + 42.0 * math.log2(1.0 + dist / 24.0)))
+        dur_ms = min(340.0, max(140.0, 120.0 + 40.0 * math.log2(1.0 + dist / 24.0)))
         bend = (-1 if random.random() < 0.5 else 1) * min(85.0, max(18.0, dist * (0.08 + random.random() * 0.06)))
-        steps = max(12, min(24, int(round(dur_ms / 15.0))))
+        steps = max(12, min(22, int(round(dur_ms / 15.0))))
         cx = (sx + tx) / 2.0 - (dy / dist) * bend
         cy = (sy + ty) / 2.0 + (dx / dist) * bend
         step_ms = max(10, int(round(dur_ms / steps)))
 
-        self.animating = True
-
         def tick(step_idx):
+            if my_token != self.move_token:
+                return
             if step_idx > steps:
                 self.x, self.y = tx, ty
-                self.animating = False
                 self._apply_geometry()
                 if ripple:
                     self._start_ripple()
                 else:
                     self._draw_pointer()
+                if auto_hide_ms > 0:
+                    self._schedule_auto_hide(auto_hide_ms)
                 return
             t = step_idx / float(steps)
             u = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
@@ -267,21 +316,58 @@ class SigmaPointerOverlay:
             return {'ok': True, 'op': 'quit'}
 
         if op == 'get':
-            return {'ok': True, 'visible': self.visible, 'x': int(self.x), 'y': int(self.y), 'label': self.label_text}
+            return {
+                'ok': True,
+                'visible': self.visible,
+                'pinned': self.pinned,
+                'x': int(self.x),
+                'y': int(self.y),
+                'label': self.label_text
+            }
 
-        if op == 'show':
+        if op == 'wake':
+            self._cancel_auto_hide()
+            if not self.visible and cmd.get('followCursor', True):
+                ux, uy = get_os_cursor()
+                self.x = max(24, min(sw - 140, ux + 44))
+                self.y = max(24, min(sh - 80, uy + 24))
             if cmd.get('x') is not None and cmd.get('y') is not None:
                 self.x = max(4, min(sw - 4, int(cmd['x'])))
                 self.y = max(4, min(sh - 4, int(cmd['y'])))
-            if cmd.get('label'):
-                self.label_text = str(cmd['label'])
-            else:
-                self.label_text = 'SIGMA'
+            self.label_text = str(cmd.get('label') or 'SIGMA WORKING')
             self._show_now()
-            self._start_ripple()
+            # Safety fallback auto-hide if no done arrives
+            self._schedule_auto_hide(int(cmd.get('autoHideMs', 15000)))
             return {'ok': True, 'visible': True, 'x': int(self.x), 'y': int(self.y)}
 
+        if op == 'done':
+            if not self.visible:
+                return {'ok': True, 'visible': False, 'x': int(self.x), 'y': int(self.y)}
+            if cmd.get('label'):
+                self.label_text = str(cmd['label'])
+                self._draw_pointer()
+            hide_ms = int(cmd.get('hideAfterMs', 1600))
+            if not self.pinned and hide_ms > 0:
+                self._schedule_auto_hide(hide_ms)
+            return {'ok': True, 'visible': self.visible, 'x': int(self.x), 'y': int(self.y)}
+
+        if op == 'show':
+            self._cancel_auto_hide()
+            if 'pinned' in cmd:
+                self.pinned = bool(cmd['pinned'])
+            if cmd.get('x') is not None and cmd.get('y') is not None:
+                self.x = max(4, min(sw - 4, int(cmd['x'])))
+                self.y = max(4, min(sh - 4, int(cmd['y'])))
+            self.label_text = str(cmd.get('label') or 'SIGMA')
+            self._show_now()
+            self._start_ripple()
+            auto_hide_ms = int(cmd.get('autoHideMs', 0))
+            if auto_hide_ms > 0:
+                self._schedule_auto_hide(auto_hide_ms)
+            return {'ok': True, 'visible': True, 'pinned': self.pinned, 'x': int(self.x), 'y': int(self.y)}
+
         if op == 'hide':
+            self.pinned = False
             self._hide_now()
             return {'ok': True, 'visible': False, 'x': int(self.x), 'y': int(self.y)}
 
@@ -289,7 +375,8 @@ class SigmaPointerOverlay:
             tx = max(4, min(sw - 4, int(cmd.get('x', self.x))))
             ty = max(4, min(sh - 4, int(cmd.get('y', self.y))))
             lbl = str(cmd.get('label') or 'SIGMA')
-            self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)))
+            auto_hide_ms = int(cmd.get('autoHideMs', 2200))
+            self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)), auto_hide_ms=auto_hide_ms)
             return {'ok': True, 'visible': True, 'x': tx, 'y': ty, 'label': lbl}
 
         if op == 'move_rel':
@@ -299,10 +386,12 @@ class SigmaPointerOverlay:
                 tx = max(4, min(sw - 4, int(self.x + int(cmd.get('dx', 0)))))
                 ty = max(4, min(sh - 4, int(self.y + int(cmd.get('dy', 0)))))
             lbl = str(cmd.get('label') or 'SIGMA')
-            self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)))
+            auto_hide_ms = int(cmd.get('autoHideMs', 2200))
+            self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)), auto_hide_ms=auto_hide_ms)
             return {'ok': True, 'visible': True, 'x': tx, 'y': ty, 'label': lbl}
 
         if op == 'ripple':
+            self._cancel_auto_hide()
             if cmd.get('x') is not None and cmd.get('y') is not None:
                 self.x = max(4, min(sw - 4, int(cmd['x'])))
                 self.y = max(4, min(sh - 4, int(cmd['y'])))
@@ -310,6 +399,9 @@ class SigmaPointerOverlay:
                 self.label_text = str(cmd['label'])
             self._show_now()
             self._start_ripple()
+            auto_hide_ms = int(cmd.get('autoHideMs', 1800))
+            if auto_hide_ms > 0:
+                self._schedule_auto_hide(auto_hide_ms)
             return {'ok': True, 'visible': True, 'x': int(self.x), 'y': int(self.y)}
 
         return {'ok': False, 'error': f'Unknown op: {op}'}

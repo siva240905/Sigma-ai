@@ -2,16 +2,19 @@ import { captureScreenContext } from '../lib/screen.js';
 import { createConfirmation } from '../lib/task-monitor.js';
 import { askGeminiVisionJson, grantScreenPermission, isScreenAuthorized } from '../lib/actions.js';
 import { runFreefallInput as runInput, runSigmaPointer } from '../lib/jiwa.js';
+import { updateSettings } from '../lib/storage.js';
 
 const REPEAT_WINDOW_MS = 15000;
 const NOTCH_WHEEL = 120; // Windows WHEEL_DELTA per notch
 let lastScroll = null; // { at, dy }
-let sigmaPointerState = { visible: false, x: 960, y: 540, movedAt: 0 };
+let sigmaPointerState = { visible: false, pinned: false, hasTarget: false, x: 960, y: 540, movedAt: 0 };
 
-function updateSigmaPointerState(res) {
+function updateSigmaPointerState(res, { targeted = false } = {}) {
   if (res && typeof res.x === 'number' && typeof res.y === 'number') {
     sigmaPointerState = {
       visible: res.visible !== false,
+      pinned: typeof res.pinned === 'boolean' ? res.pinned : sigmaPointerState.pinned,
+      hasTarget: targeted ? true : sigmaPointerState.hasTarget,
       x: res.x,
       y: res.y,
       movedAt: Date.now()
@@ -91,30 +94,42 @@ export default {
 
     if (!lower) return null;
 
-    // 0. SIGMA Second Pointer Overlay (dedicated independent pointer)
+    // 0. SIGMA Second Pointer Overlay (dedicated independent pointer; wakes on command by default)
+    const isPinPointer = /^(?:pin|keep)\s+(?:the\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+on|\s+visible)?$/.test(lower);
     if (
-      /^(?:(?:create|add|make|give|spawn|start|enable|show|turn\s+on|open)\s+(?:(?:me|sigma)\s+(?:for\s+)?)?(?:a\s+|an\s+|another\s+|second\s+|new\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:on|start|show))$/.test(
+      isPinPointer ||
+      /^(?:(?:create|add|make|give|spawn|start|enable|show|turn\s+on|open)\s+(?:(?:me|sigma)\s+(?:for\s+)?)?(?:a\s+|an\s+|another\s+|second\s+|new\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:second|another)\s+(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:on|start|show))$/.test(
         lower
       )
     ) {
-      const res = await runSigmaPointer({ op: 'show', label: 'SIGMA READY' });
+      updateSettings({ sigmaPointerEnabled: true });
+      const res = await runSigmaPointer({
+        op: 'show',
+        label: isPinPointer ? 'SIGMA PINNED' : 'SIGMA POINTER',
+        pinned: isPinPointer,
+        autoHideMs: isPinPointer ? 0 : 2500
+      });
       updateSigmaPointerState(res);
       return {
-        reply: `SIGMA's independent pointer is now active on screen at (${sigmaPointerState.x}, ${sigmaPointerState.y}), ${settings.userName}. Your physical mouse stays free — say "cursor on <button>", "move sigma pointer left", "sigma click", or "hide sigma pointer".`,
+        reply: isPinPointer
+          ? `Pinned SIGMA's second pointer on screen at (${sigmaPointerState.x}, ${sigmaPointerState.y}), ${settings.userName}.`
+          : `SIGMA pointer is ready, ${settings.userName} — it wakes up automatically when you command SIGMA and hides when idle. Try "cursor on <button>", "click <button>", or "pin sigma pointer".`,
         action: 'plugin_sigma_pointer_on',
         verified: Boolean(res?.ok)
       };
     }
 
     if (
-      /^(?:(?:hide|close|remove|stop|disable|turn\s+off)\s+(?:the\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:off|hide))$/.test(
+      /^(?:(?:hide|close|remove|stop|disable|turn\s+off|unpin)\s+(?:the\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:off|hide))$/.test(
         lower
       )
     ) {
+      updateSettings({ sigmaPointerEnabled: false });
       const res = await runSigmaPointer({ op: 'hide' });
       sigmaPointerState.visible = false;
+      sigmaPointerState.pinned = false;
       return {
-        reply: `Hid SIGMA's second pointer, ${settings.userName}.`,
+        reply: `Hid SIGMA's second pointer, ${settings.userName}. Say "sigma pointer on" to re-enable auto-wake anytime.`,
         action: 'plugin_sigma_pointer_off',
         verified: Boolean(res?.ok)
       };
@@ -196,22 +211,21 @@ export default {
       const mod = bareClickMatch[1];
       const useSigmaPtr =
         /\b(?:sigma|there)\b/.test(lower) ||
-        (sigmaPointerState.visible && Date.now() - sigmaPointerState.movedAt < 25000);
+        (sigmaPointerState.hasTarget && Date.now() - sigmaPointerState.movedAt < 25000);
       const payload = {
         action: 'click',
         button: mod === 'right' ? 'right' : 'left',
         count: mod === 'double' ? 2 : 1,
         ...(useSigmaPtr ? { x: sigmaPointerState.x, y: sigmaPointerState.y, restore_cursor: true } : {})
       };
-      if (useSigmaPtr) {
-        await runSigmaPointer({
-          op: 'ripple',
-          x: sigmaPointerState.x,
-          y: sigmaPointerState.y,
-          label: `${mod ? mod.toUpperCase() + ' ' : ''}CLICK`
-        }).catch(() => {});
-      }
       const pos = await runInput(payload);
+      await runSigmaPointer({
+        op: 'ripple',
+        x: pos.x,
+        y: pos.y,
+        label: `${mod ? mod.toUpperCase() + ' ' : ''}CLICKED`,
+        autoHideMs: 1800
+      }).catch(() => {});
       return {
         reply: `${mod ? `${mod} ` : ''}Clicked${useSigmaPtr ? ' with SIGMA pointer' : ''} at (${pos.x}, ${pos.y}).`,
         action: 'plugin_freefall_click',
@@ -227,19 +241,20 @@ export default {
       const noun = dirMoveMatch[1];
       const dir = dirMoveMatch[2];
       const delta = Math.max(40, Math.min(800, Number(dirMoveMatch[3] || 240)));
-      const useSigma = noun.includes('sigma') || (sigmaPointerState.visible && !noun.includes('mouse'));
+      const useSigma = noun.includes('sigma') || !noun.includes('mouse');
       if (useSigma) {
         const ptrPayload =
           dir === 'center' || dir === 'middle'
-            ? { op: 'move_rel', center: true, label: 'SIGMA' }
+            ? { op: 'move_rel', center: true, label: 'SIGMA', autoHideMs: 2200 }
             : {
                 op: 'move_rel',
                 dx: dir === 'left' ? -delta : dir === 'right' ? delta : 0,
                 dy: dir === 'up' ? -delta : dir === 'down' ? delta : 0,
-                label: 'SIGMA'
+                label: 'SIGMA',
+                autoHideMs: 2200
               };
         const mv = await runSigmaPointer(ptrPayload);
-        updateSigmaPointerState(mv);
+        updateSigmaPointerState(mv, { targeted: true });
         return {
           reply: `Moved SIGMA pointer smoothly to (${mv.x}, ${mv.y}).`,
           action: 'plugin_sigma_pointer_move',
@@ -256,7 +271,7 @@ export default {
             };
       const mv = await runInput(payload);
       return {
-        reply: `Moved cursor smoothly to (${mv.x}, ${mv.y}).`,
+        reply: `Moved mouse smoothly to (${mv.x}, ${mv.y}).`,
         action: 'plugin_freefall_move',
         verified: Boolean(mv.ok)
       };
@@ -269,10 +284,10 @@ export default {
       const noun = String(coordMoveMatch[1] || '');
       const tx = Number(coordMoveMatch[2]);
       const ty = Number(coordMoveMatch[3]);
-      const useSigma = noun.includes('sigma') || (sigmaPointerState.visible && !noun.includes('mouse'));
+      const useSigma = noun.includes('sigma') || !noun.includes('mouse');
       if (useSigma) {
-        const mv = await runSigmaPointer({ op: 'move', x: tx, y: ty, label: 'SIGMA', ripple: true });
-        updateSigmaPointerState(mv);
+        const mv = await runSigmaPointer({ op: 'move', x: tx, y: ty, label: 'SIGMA', ripple: true, autoHideMs: 2200 });
+        updateSigmaPointerState(mv, { targeted: true });
         return {
           reply: `Moved SIGMA pointer smoothly to (${tx}, ${ty}).`,
           action: 'plugin_sigma_pointer_move',
@@ -281,7 +296,7 @@ export default {
       }
       await runInput({ action: 'move', x: tx, y: ty });
       return {
-        reply: `Moved cursor smoothly to (${tx}, ${ty}).`,
+        reply: `Moved mouse smoothly to (${tx}, ${ty}).`,
         action: 'plugin_freefall_move',
         verified: true
       };
@@ -336,10 +351,11 @@ export default {
           x: loc.x,
           y: loc.y,
           label: loc.label.slice(0, 22),
-          ripple: true
+          ripple: true,
+          autoHideMs: 2400
         }).catch(() => null);
         if (ptr?.ok) {
-          updateSigmaPointerState(ptr);
+          updateSigmaPointerState(ptr, { targeted: true });
         } else {
           await runInput({ action: 'move', x: loc.x, y: loc.y });
         }
@@ -357,11 +373,12 @@ export default {
           x: loc.x,
           y: loc.y,
           label: `Clicking ${loc.label}`.slice(0, 24),
-          ripple: true
+          ripple: true,
+          autoHideMs: 2200
         }).catch(() => null);
         if (ptr?.ok) {
-          updateSigmaPointerState(ptr);
-          await new Promise((r) => setTimeout(r, 210));
+          updateSigmaPointerState(ptr, { targeted: true });
+          await new Promise((r) => setTimeout(r, 220));
         }
         await runInput({
           action: 'click',
