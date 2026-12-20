@@ -136,12 +136,77 @@ const phoneClients = new Set();
 let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
+let ttsWorkerProc = null;
+let ttsWorkerPending = null;
+
+function ensureWindowsTtsWorker() {
+  if (process.platform !== 'win32') return null;
+  if (ttsWorkerProc && !ttsWorkerProc.killed && ttsWorkerProc.exitCode === null) {
+    return ttsWorkerProc;
+  }
+  const psScript = [
+    '[Console]::InputEncoding=[System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Speech',
+    '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
+    '$s.SetOutputToDefaultAudioDevice()',
+    'while(($line=[Console]::In.ReadLine()) -ne $null){',
+    '  if(-not $line){ continue }',
+    '  try{',
+    '    $obj=$line | ConvertFrom-Json',
+    '    $s.Rate=1',
+    '    if($obj.voice){ try{ $s.SelectVoice([string]$obj.voice) }catch{} }',
+    '    $txt=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$obj.b64))',
+    '    $s.Speak($txt)',
+    '    [Console]::Out.WriteLine("DONE:" + [string]$obj.token)',
+    '  }catch{',
+    '    [Console]::Out.WriteLine("ERR:" + [string]$obj.token)',
+    '  }',
+    '}'
+  ].join('; ');
+
+  const proc = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }
+  );
+  ttsWorkerProc = proc;
+  let outBuf = '';
+  proc.stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    const lines = outBuf.split(/\r?\n/);
+    outBuf = lines.pop() || '';
+    for (const raw of lines) {
+      const m = raw.trim().match(/^(?:DONE|ERR):(\d+)$/);
+      if (m && ttsWorkerPending && String(ttsWorkerPending.token) === m[1]) {
+        ttsWorkerPending.finish(true);
+      }
+    }
+  });
+  proc.on('exit', () => {
+    if (ttsWorkerProc === proc) ttsWorkerProc = null;
+    if (ttsWorkerPending) ttsWorkerPending.finish(false);
+  });
+  proc.on('error', () => {
+    if (ttsWorkerProc === proc) ttsWorkerProc = null;
+    if (ttsWorkerPending) ttsWorkerPending.finish(false);
+  });
+  return proc;
+}
 
 function stopWindowsSpeech() {
   speakToken += 1;
+  const wasSpeaking = Boolean(ttsWorkerPending);
+  if (ttsWorkerPending) {
+    ttsWorkerPending.finish(false);
+  }
   if (activeSpeakProc) {
     try { activeSpeakProc.kill(); } catch {}
     activeSpeakProc = null;
+  }
+  if (wasSpeaking && ttsWorkerProc) {
+    try { ttsWorkerProc.kill(); } catch {}
+    ttsWorkerProc = null;
   }
 }
 
@@ -150,10 +215,16 @@ function speakOnWindows(text, voiceName = '') {
     .replace(/https?:\/\/\S+/gi, 'link')
     .replace(/[*_`#]/g, '')
     .trim()
-    .slice(0, 700);
-  if (!clean) return Promise.resolve();
+    .slice(0, 900);
+  if (!clean) return Promise.resolve(true);
 
+  const prevPending = Boolean(ttsWorkerPending);
   stopWindowsSpeech();
+  if (prevPending && ttsWorkerProc) {
+    try { ttsWorkerProc.kill(); } catch {}
+    ttsWorkerProc = null;
+  }
+
   const myToken = speakToken;
   lastOrbTelemetry.state = 'speaking';
   lastOrbTelemetry.detail = 'SPEAKING';
@@ -161,34 +232,39 @@ function speakOnWindows(text, voiceName = '') {
   runSiriOrb({ op: 'state', state: 'speaking' }).catch(() => {});
 
   return new Promise((resolve) => {
-    const ps = [
-      'Add-Type -AssemblyName System.Speech',
-      '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
-      '$s.Rate=1',
-      'if($env:SIGMA_VOICE_NAME){try{$s.SelectVoice($env:SIGMA_VOICE_NAME)}catch{}}',
-      '$s.Speak($env:SIGMA_TTS_TEXT)',
-      '$s.Dispose()'
-    ].join('; ');
-    const proc = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-      {
-        windowsHide: true,
-        stdio: 'ignore',
-        env: { ...process.env, SIGMA_TTS_TEXT: clean, SIGMA_VOICE_NAME: String(voiceName || '') }
-      }
-    );
-    activeSpeakProc = proc;
-    const done = () => {
-      if (activeSpeakProc === proc) activeSpeakProc = null;
-      resolve(myToken === speakToken);
+    const worker = ensureWindowsTtsWorker();
+    if (!worker || !worker.stdin.writable) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    let guard = null;
+    const finish = (completed) => {
+      if (settled) return;
+      settled = true;
+      if (guard) clearTimeout(guard);
+      if (ttsWorkerPending?.token === myToken) ttsWorkerPending = null;
+      resolve(Boolean(completed && myToken === speakToken));
     };
-    const guard = setTimeout(() => {
-      try { proc.kill(); } catch {}
-      done();
-    }, Math.max(4000, Math.min(25000, clean.length * 95)));
-    proc.on('exit', () => { clearTimeout(guard); done(); });
-    proc.on('error', () => { clearTimeout(guard); done(); });
+    ttsWorkerPending = { token: myToken, finish };
+    guard = setTimeout(() => {
+      if (ttsWorkerProc === worker) {
+        try { worker.kill(); } catch {}
+        ttsWorkerProc = null;
+      }
+      finish(true);
+    }, Math.max(8000, Math.min(45000, clean.length * 140)));
+
+    try {
+      const payload = JSON.stringify({
+        token: myToken,
+        voice: String(voiceName || ''),
+        b64: Buffer.from(clean, 'utf8').toString('base64')
+      });
+      worker.stdin.write(`${payload}\n`);
+    } catch {
+      finish(false);
+    }
   });
 }
 
@@ -761,7 +837,7 @@ async function handleRequest(req, res) {
             return;
           }
           if (elRes.status === 401 || elRes.status === 402 || elRes.status === 429) {
-            globalThis.__sigmaElCooldownUntil = Date.now() + 600000;
+            globalThis.__sigmaElCooldownUntil = Date.now() + (elRes.status === 402 ? 86400000 : 600000);
           }
         } catch {}
       }
@@ -1162,6 +1238,10 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     } catch {
       activeHttpsPort = null;
     }
+  }
+
+  if (process.platform === 'win32') {
+    try { ensureWindowsTtsWorker(); } catch {}
   }
 
   startCloudBrainLoop({

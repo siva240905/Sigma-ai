@@ -23,7 +23,7 @@ if (-not $createdNew) {
       $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
       $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
       if ($browser) {
-        Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile2", '--app=http://127.0.0.1:4242/', '--window-size=260,260', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
+        Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile2", '--app=http://127.0.0.1:4242/?bridge=1', '--window-size=160,160', '--autoplay-policy=no-user-gesture-required', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
       } else {
         Start-Process 'http://127.0.0.1:4242/'
       }
@@ -80,7 +80,7 @@ function Open-SigmaOrb {
   $edge = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   $browser = if ($chrome) { $chrome } elseif ($edge) { $edge } else { $null }
   if ($browser) {
-    Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile", "--app=$url", '--window-size=260,260', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
+    Start-Process -FilePath $browser -ArgumentList "--user-data-dir=$orbProfile", "--app=$url?bridge=1", '--window-size=160,160', '--autoplay-policy=no-user-gesture-required', '--no-first-run', '--no-default-browser-check', '--class=SigmaOrb'
   } else {
     Start-Process $url
   }

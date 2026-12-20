@@ -45,6 +45,7 @@ let intentionalAbort = false;
 let waitingForServerListen = false;
 let standaloneGreetedDay = '';
 let wakeFlushTimer = null;
+let waitingResetTimer = null;
 let lastWakeTriggerAt = 0;
 
 function clearWakeFlushTimer() {
@@ -54,12 +55,31 @@ function clearWakeFlushTimer() {
   }
 }
 
+function setWaitingForServer(active) {
+  waitingForServerListen = Boolean(active);
+  if (waitingResetTimer) {
+    clearTimeout(waitingResetTimer);
+    waitingResetTimer = null;
+  }
+  if (waitingForServerListen) {
+    waitingResetTimer = setTimeout(() => {
+      waitingResetTimer = null;
+      if (waitingForServerListen) {
+        waitingForServerListen = false;
+        isSpeaking = false;
+        setOrbState('idle', idleLabel());
+        resumeAfterSpeech();
+      }
+    }, 20000);
+  }
+}
+
 function triggerBridgeWakeOnly() {
   clearWakeFlushTimer();
   const now = Date.now();
   if (now - lastWakeTriggerAt < 1600) return;
   lastWakeTriggerAt = now;
-  waitingForServerListen = true;
+  setWaitingForServer(true);
   desiredMode = 'idle';
   activeMode = 'idle';
   clearCommandTimer();
@@ -70,7 +90,7 @@ function triggerBridgeWakeOnly() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source: 'voice' })
   }).catch(() => {
-    waitingForServerListen = false;
+    setWaitingForServer(false);
     startCommandListening();
   });
 }
@@ -184,19 +204,22 @@ function speak(text, onDone = null) {
     else resumeAfterSpeech();
     return;
   }
+  isSpeaking = true;
+  muteUntil = Date.now() + 14000;
+  if (recognition && isListening) {
+    activeMode = 'idle';
+    intentionalAbort = true;
+    try { recognition.abort(); } catch {}
+  }
+  setOrbState('speaking', 'SPEAKING');
   speakWithVoice({
     text,
     voiceName: settings.voiceName || '',
-    useElevenLabs: true,
+    useElevenLabs: Boolean(settings.hasElevenLabsVoice),
     rate: 1.03,
     onStart: () => {
       isSpeaking = true;
-      muteUntil = Date.now() + 9000;
-      if (recognition && isListening) {
-        activeMode = 'idle';
-        intentionalAbort = true;
-        try { recognition.abort(); } catch {}
-      }
+      muteUntil = Date.now() + 12000;
       setOrbState('speaking', 'SPEAKING');
     },
     onEnd: () => {
@@ -242,6 +265,11 @@ async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
   desiredMode = 'idle';
+  if (isBridgeMode) {
+    setWaitingForServer(true);
+    isSpeaking = true;
+    muteUntil = Date.now() + 14000;
+  }
   setOrbState('thinking', 'THINKING');
   try {
     const res = await api('/api/command', {
@@ -258,6 +286,9 @@ async function runCommand(text) {
     if (isBridgeMode) {
       // Windows speaker playback and listen_command/resume_wake events are coordinated by server.js
       if (!settings.ttsEnabled || !spoken) {
+        setWaitingForServer(false);
+        isSpeaking = false;
+        muteUntil = Date.now() + 250;
         if (res.shutdownSigma) setTimeout(closeOrbWindow, 250);
         else if (res.continueListening) startCommandListening();
         else {
@@ -265,6 +296,7 @@ async function runCommand(text) {
           resumeAfterSpeech();
         }
       } else if (res.shutdownSigma) {
+        setWaitingForServer(false);
         setTimeout(closeOrbWindow, 1400);
       }
       return;
@@ -280,6 +312,8 @@ async function runCommand(text) {
     }
     speak(spoken);
   } catch {
+    setWaitingForServer(false);
+    isSpeaking = false;
     setOrbState('idle', 'OFFLINE');
     if (!isBridgeMode) speak('Sigma server is offline. Please start Sigma.');
   }
@@ -400,7 +434,7 @@ function initVoice() {
                     }
                   }
                 }
-              }, 680);
+              }, 1050);
             } else {
               clearWakeFlushTimer();
             }
@@ -489,7 +523,7 @@ function initVoice() {
         scheduleModeTransition(160);
         return;
       }
-      if (lastRecognitionError === 'aborted' && commandAbortedRetries < 1) {
+      if (lastRecognitionError === 'aborted' && commandAbortedRetries < 3) {
         commandAbortedRetries += 1;
         setOrbState('listening', 'LISTENING');
         scheduleModeTransition(160);
@@ -689,7 +723,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       activateVoice();
     });
     events.addEventListener('abort_wake', () => {
-      waitingForServerListen = true;
+      setWaitingForServer(true);
       isSpeaking = false;
       clearCommandTimer();
       muteUntil = Date.now() + 9000;
@@ -701,13 +735,13 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       }
     });
     events.addEventListener('listen_command', () => {
-      waitingForServerListen = false;
+      setWaitingForServer(false);
       isSpeaking = false;
       postOrbTelemetry({ lastEvent: 'sse_listen_command' });
       startCommandListening();
     });
     events.addEventListener('stop_command', () => {
-      waitingForServerListen = false;
+      setWaitingForServer(false);
       isSpeaking = false;
       postOrbTelemetry({ lastEvent: 'sse_stop_command' });
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
@@ -720,9 +754,9 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       if (desiredMode === 'wake') scheduleModeTransition(450);
     });
     events.addEventListener('resume_wake', () => {
-      waitingForServerListen = false;
+      setWaitingForServer(false);
       isSpeaking = false;
-      muteUntil = Date.now() + 300;
+      muteUntil = Date.now() + 350;
       setOrbState('idle', idleLabel());
       resumeAfterSpeech();
     });

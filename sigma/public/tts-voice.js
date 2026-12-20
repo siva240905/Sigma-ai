@@ -122,6 +122,37 @@ export function cancelSpeech() {
   }
 }
 
+function splitSpeechChunks(text, maxLen = 190) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const chunks = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (s.length > maxLen) {
+      if (buf) { chunks.push(buf); buf = ''; }
+      let idx = 0;
+      while (idx < s.length) {
+        let end = Math.min(s.length, idx + maxLen);
+        if (end < s.length) {
+          const sp = s.lastIndexOf(' ', end);
+          if (sp > idx + 40) end = sp;
+        }
+        chunks.push(s.slice(idx, end).trim());
+        idx = end;
+      }
+    } else if (buf && buf.length + s.length + 1 > maxLen) {
+      chunks.push(buf);
+      buf = s;
+    } else {
+      buf = buf ? `${buf} ${s}` : s;
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks.filter(Boolean);
+}
+
 function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEnd, onError }) {
   if (!('speechSynthesis' in window)) {
     if (onEnd) onEnd();
@@ -138,26 +169,46 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
       if (seq !== speakSeq) return;
     }
 
+    const chunks = splitSpeechChunks(text, 190);
+    if (!chunks.length) {
+      if (onEnd) onEnd();
+      return;
+    }
+    const voice = pickSpeechVoice(requested);
     let done = false;
     let watchdog = null;
+    let started = false;
     const finish = (cb) => {
       if (done) return;
       done = true;
       if (watchdog) clearTimeout(watchdog);
       if (cb) cb();
     };
-    const utterance = new SpeechSynthesisUtterance(text);
-    const voice = pickSpeechVoice(requested);
-    if (voice) {
-      utterance.voice = voice;
-      if (voice.lang) utterance.lang = voice.lang;
-    }
-    utterance.rate = rate;
-    utterance.onstart = () => { if (onStart) onStart(); };
-    utterance.onend = () => finish(onEnd);
-    utterance.onerror = () => finish(onError || onEnd);
-    watchdog = setTimeout(() => finish(onEnd), Math.max(4500, Math.min(18000, text.length * 100)));
-    window.speechSynthesis.speak(utterance);
+    watchdog = setTimeout(() => finish(onEnd), Math.max(6000, Math.min(40000, text.length * 130)));
+
+    const speakNext = (idx) => {
+      if (done || seq !== speakSeq) return;
+      if (idx >= chunks.length) {
+        finish(onEnd);
+        return;
+      }
+      const utterance = new SpeechSynthesisUtterance(chunks[idx]);
+      if (voice) {
+        utterance.voice = voice;
+        if (voice.lang) utterance.lang = voice.lang;
+      }
+      utterance.rate = rate;
+      utterance.onstart = () => {
+        if (!started) {
+          started = true;
+          if (onStart) onStart();
+        }
+      };
+      utterance.onend = () => speakNext(idx + 1);
+      utterance.onerror = () => finish(onError || onEnd);
+      window.speechSynthesis.speak(utterance);
+    };
+    speakNext(0);
   }, 35);
 
   return true;
@@ -224,7 +275,7 @@ export function speakWithVoice({
         };
         audio.onplay = () => {
           if (!audioWatchdog) {
-            audioWatchdog = setTimeout(finishAudio, Math.max(2000, Math.min(12000, cleanText.length * 80)));
+            audioWatchdog = setTimeout(finishAudio, Math.max(4000, Math.min(35000, cleanText.length * 130)));
           }
           if (onStart) onStart();
         };
