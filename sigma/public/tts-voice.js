@@ -138,6 +138,14 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
       if (seq !== speakSeq) return;
     }
 
+    let done = false;
+    let watchdog = null;
+    const finish = (cb) => {
+      if (done) return;
+      done = true;
+      if (watchdog) clearTimeout(watchdog);
+      if (cb) cb();
+    };
     const utterance = new SpeechSynthesisUtterance(text);
     const voice = pickSpeechVoice(requested);
     if (voice) {
@@ -145,9 +153,10 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
       if (voice.lang) utterance.lang = voice.lang;
     }
     utterance.rate = rate;
-    if (onStart) utterance.onstart = onStart;
-    if (onEnd) utterance.onend = onEnd;
-    if (onError) utterance.onerror = onError;
+    utterance.onstart = () => { if (onStart) onStart(); };
+    utterance.onend = () => finish(onEnd);
+    utterance.onerror = () => finish(onError || onEnd);
+    watchdog = setTimeout(() => finish(onEnd), Math.max(4500, Math.min(18000, text.length * 100)));
     window.speechSynthesis.speak(utterance);
   }, 35);
 
@@ -199,12 +208,31 @@ export function speakWithVoice({
         const audio = new Audio(url);
         currentAudio = audio;
         currentAudioUrl = url;
-        audio.onplay = () => { if (onStart) onStart(); };
-        audio.onended = () => {
+        let audioDone = false;
+        let audioWatchdog = null;
+        const finishAudio = () => {
+          if (audioDone) return;
+          audioDone = true;
+          if (audioWatchdog) clearTimeout(audioWatchdog);
           stopActiveAudio();
           if (seq === speakSeq && onEnd) onEnd();
         };
+        audio.onloadedmetadata = () => {
+          if (audioDone || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+          if (audioWatchdog) clearTimeout(audioWatchdog);
+          audioWatchdog = setTimeout(finishAudio, Math.ceil(audio.duration * 1000) + 450);
+        };
+        audio.onplay = () => {
+          if (!audioWatchdog) {
+            audioWatchdog = setTimeout(finishAudio, Math.max(2000, Math.min(12000, cleanText.length * 80)));
+          }
+          if (onStart) onStart();
+        };
+        audio.onended = finishAudio;
         audio.onerror = () => {
+          if (audioDone) return;
+          audioDone = true;
+          if (audioWatchdog) clearTimeout(audioWatchdog);
           stopActiveAudio();
           if (seq === speakSeq) speakViaBrowser({ seq, text: cleanText, voiceName, rate, onStart, onEnd, onError });
         };

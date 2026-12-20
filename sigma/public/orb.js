@@ -78,6 +78,14 @@ async function api(url, options = {}) {
 }
 
 let lastPostedSiriState = '';
+function postOrbTelemetry(patch = {}) {
+  fetch('/api/orb/state', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch)
+  }).catch(() => {});
+}
+
 function setOrbState(state, text) {
   orb.setState(state);
   orbTriggerBtn.classList.remove('listening', 'thinking', 'speaking');
@@ -85,11 +93,7 @@ function setOrbState(state, text) {
   orbLabel.textContent = text || idleLabel();
   if (state !== lastPostedSiriState) {
     lastPostedSiriState = state;
-    fetch('/api/orb/state', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ state })
-    }).catch(() => {});
+    postOrbTelemetry({ state, detail: text || '' });
   }
 }
 
@@ -133,30 +137,39 @@ function speak(text, onDone = null) {
   speakWithVoice({
     text,
     voiceName: settings.voiceName || '',
-    useElevenLabs: Boolean(settings.hasElevenLabsVoice),
+    useElevenLabs: true,
     rate: 1.03,
     onStart: () => {
       isSpeaking = true;
       muteUntil = Date.now() + 9000;
       if (recognition && isListening) {
         activeMode = 'idle';
+        intentionalAbort = true;
         try { recognition.abort(); } catch {}
       }
       setOrbState('speaking', 'SPEAKING');
     },
     onEnd: () => {
       isSpeaking = false;
-      muteUntil = Date.now() + 450;
-      setOrbState('idle', idleLabel());
-      if (onDone) onDone();
-      else resumeAfterSpeech();
+      muteUntil = Date.now() + 300;
+      intentionalAbort = false;
+      if (onDone) {
+        onDone();
+      } else {
+        setOrbState('idle', idleLabel());
+        resumeAfterSpeech();
+      }
     },
     onError: () => {
       isSpeaking = false;
       muteUntil = Date.now() + 250;
-      setOrbState('idle', idleLabel());
-      if (onDone) onDone();
-      else resumeAfterSpeech();
+      intentionalAbort = false;
+      if (onDone) {
+        onDone();
+      } else {
+        setOrbState('idle', idleLabel());
+        resumeAfterSpeech();
+      }
     }
   });
 }
@@ -181,7 +194,10 @@ async function runCommand(text) {
   desiredMode = 'idle';
   setOrbState('thinking', 'THINKING');
   try {
-    const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ input: cmd, source: 'orb' }) });
+    const res = await api('/api/command', {
+      method: 'POST',
+      body: JSON.stringify({ input: cmd, source: 'orb', bridgeSpeak: isBridgeMode })
+    });
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
     if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
@@ -189,6 +205,20 @@ async function runCommand(text) {
       Object.assign(settings, res.settingsChanged);
     }
     const spoken = res.spokenReply || res.reply;
+    if (isBridgeMode) {
+      // Windows speaker playback and listen_command/resume_wake events are coordinated by server.js
+      if (!settings.ttsEnabled || !spoken) {
+        if (res.shutdownSigma) setTimeout(closeOrbWindow, 250);
+        else if (res.continueListening) startCommandListening();
+        else {
+          setOrbState('idle', idleLabel());
+          resumeAfterSpeech();
+        }
+      } else if (res.shutdownSigma) {
+        setTimeout(closeOrbWindow, 1400);
+      }
+      return;
+    }
     if (res.shutdownSigma) {
       speak(spoken, () => setTimeout(closeOrbWindow, 250));
       setTimeout(closeOrbWindow, 1400);
@@ -201,7 +231,7 @@ async function runCommand(text) {
     speak(spoken);
   } catch {
     setOrbState('idle', 'OFFLINE');
-    speak('Sigma server is offline. Please start Sigma.');
+    if (!isBridgeMode) speak('Sigma server is offline. Please start Sigma.');
   }
 }
 
@@ -236,7 +266,14 @@ function scheduleModeTransition(delayMs = 150) {
         recognition.continuous = false;
         recognition.interimResults = true;
         recognition.start();
-      } catch {
+      } catch (err) {
+        postOrbTelemetry({ lastEvent: 'start_catch:command', lastError: String(err?.name || err?.message || 'start_err') });
+        if (String(err?.name || '').includes('InvalidState') && commandAbortedRetries < 2) {
+          commandAbortedRetries += 1;
+          try { recognition.abort(); } catch {}
+          scheduleModeTransition(220);
+          return;
+        }
         activeMode = 'idle';
         setOrbState('idle', idleLabel());
       }
@@ -255,6 +292,7 @@ function initVoice() {
   recognition.interimResults = true;
 let commandSafetyTimer = null;
 let commandAbortedRetries = 0;
+let intentionalAbort = false;
 
 function clearCommandTimer() {
   if (commandSafetyTimer) {
@@ -267,6 +305,7 @@ function clearCommandTimer() {
     isListening = true;
     lastRecognitionError = '';
     activeMode = desiredMode === 'command' ? 'command' : 'wake';
+    postOrbTelemetry({ lastEvent: `onstart:${activeMode}`, lastError: '' });
     if (activeMode === 'command') {
       commandAbortedRetries = 0;
       clearCommandTimer();
@@ -280,6 +319,12 @@ function clearCommandTimer() {
       }, 12000);
       setOrbState('listening', 'LISTENING');
     }
+  };
+  recognition.onaudiostart = () => {
+    postOrbTelemetry({ lastEvent: `audiostart:${activeMode}` });
+  };
+  recognition.onspeechstart = () => {
+    postOrbTelemetry({ lastEvent: `speechstart:${activeMode}` });
   };
   recognition.onresult = (e) => {
     if (isSpeaking || window.speechSynthesis?.speaking) return;
@@ -296,6 +341,7 @@ function clearCommandTimer() {
         if (conf > 0 && conf < 0.45) continue;
         const hasWake = /\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma\b/i.test(trimmed);
         if (!hasWake) continue;
+        postOrbTelemetry({ lastEvent: `wake:${trimmed.slice(0, 40)}` });
         if (!isBridgeMode) bringOrbFront(true);
         const afterWake = trimmed
           .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello)\s+)?sigma[\s,.:-]*/i, '')
@@ -304,12 +350,22 @@ function clearCommandTimer() {
           !afterWake ||
           /^(?:wake\s+up|are\s+you\s+there|good\s+(?:morning|afternoon|evening|night))$/i.test(afterWake)
         ) {
-          playChime();
-          speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+          if (isBridgeMode) {
+            desiredMode = 'idle';
+            activeMode = 'idle';
+            clearCommandTimer();
+            intentionalAbort = true;
+            try { recognition.abort(); } catch {}
+            runCommand('sigma');
+          } else {
+            playChime();
+            speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
+          }
         } else {
           desiredMode = 'idle';
           activeMode = 'idle';
           clearCommandTimer();
+          intentionalAbort = true;
           try { recognition.abort(); } catch {}
           runCommand(afterWake);
         }
@@ -317,6 +373,7 @@ function clearCommandTimer() {
       }
 
       if (activeMode === 'command') {
+        postOrbTelemetry({ lastEvent: `cmd:${trimmed.slice(0, 40)}` });
         desiredMode = 'idle';
         activeMode = 'idle';
         clearCommandTimer();
@@ -328,6 +385,7 @@ function clearCommandTimer() {
   };
   recognition.onerror = (e) => {
     lastRecognitionError = String(e?.error || '');
+    postOrbTelemetry({ lastEvent: `onerror:${activeMode}`, lastError: lastRecognitionError });
     if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
       wakeBlocked = true;
       desiredMode = 'idle';
@@ -348,14 +406,21 @@ function clearCommandTimer() {
     clearCommandTimer();
 
     if (desiredMode === 'command' && !isSpeaking) {
+      if (intentionalAbort) {
+        intentionalAbort = false;
+        setOrbState('listening', 'LISTENING');
+        scheduleModeTransition(160);
+        return;
+      }
       if (lastRecognitionError === 'aborted' && commandAbortedRetries < 1) {
         commandAbortedRetries += 1;
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(80);
+        scheduleModeTransition(160);
         return;
       }
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     }
+    intentionalAbort = false;
 
     if (endedMode === 'command' || orbTriggerBtn.classList.contains('listening')) {
       setOrbState('idle', idleLabel());
@@ -374,16 +439,16 @@ function clearCommandTimer() {
 function startCommandListening() {
   if (!recognition) return;
   muteUntil = 0;
+  commandAbortedRetries = 0;
   desiredMode = 'command';
   setOrbState('listening', 'LISTENING');
   if (isListening) {
     if (activeMode === 'command') return;
+    intentionalAbort = true;
     try { recognition.abort(); } catch {}
-    // Fallback in case onend is delayed; scheduleModeTransition clears previous timer safely
-    scheduleModeTransition(220);
     return;
   }
-  scheduleModeTransition(10);
+  scheduleModeTransition(20);
 }
 
 function activateVoice() {
@@ -393,13 +458,20 @@ function activateVoice() {
     startClap();
   }
   if (!recognition) return;
+  if (isSpeaking) {
+    cancelSpeech();
+    isSpeaking = false;
+    startCommandListening();
+    return;
+  }
   if (isListening && activeMode === 'command') {
     desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     activeMode = 'idle';
+    clearCommandTimer();
     setOrbState('idle', idleLabel());
     try { recognition.stop(); } catch {}
   } else {
-    startCommandListening();
+    speak(`${getTimeGreeting()} I'm listening.`, () => startCommandListening());
   }
 }
 
@@ -518,7 +590,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   initVoices();
   initVoice();
   settings = await api('/api/settings').catch(() => settings);
-  bringOrbFront(false);
+  if (!isBridgeMode) bringOrbFront(false);
   if (settings.clapWakeEnabled) {
     startClap();
   }
@@ -530,7 +602,39 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     const events = new EventSource('/api/events?role=orb');
     events.addEventListener('ready', () => setOrbState('idle', idleLabel()));
     events.addEventListener('activate', () => {
+      postOrbTelemetry({ lastEvent: 'sse_activate' });
       activateVoice();
+    });
+    events.addEventListener('abort_wake', () => {
+      clearCommandTimer();
+      muteUntil = Date.now() + 9000;
+      if (recognition && isListening && activeMode === 'wake') {
+        activeMode = 'idle';
+        desiredMode = 'idle';
+        intentionalAbort = true;
+        try { recognition.abort(); } catch {}
+      }
+    });
+    events.addEventListener('listen_command', () => {
+      postOrbTelemetry({ lastEvent: 'sse_listen_command' });
+      startCommandListening();
+    });
+    events.addEventListener('stop_command', () => {
+      postOrbTelemetry({ lastEvent: 'sse_stop_command' });
+      desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
+      activeMode = 'idle';
+      clearCommandTimer();
+      setOrbState('idle', idleLabel());
+      if (recognition && isListening) {
+        try { recognition.stop(); } catch {}
+      }
+      if (desiredMode === 'wake') scheduleModeTransition(450);
+    });
+    events.addEventListener('resume_wake', () => {
+      isSpeaking = false;
+      muteUntil = Date.now() + 300;
+      setOrbState('idle', idleLabel());
+      resumeAfterSpeech();
     });
     events.addEventListener('settings', (ev) => {
       try {

@@ -4,7 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   addBriefing,
@@ -39,6 +39,7 @@ import {
   bringOrbToFront,
   clearConversationMemory,
   findYouTubeVideo,
+  getTimeGreeting,
   grantScreenPermission,
   observeScreenWithContext,
   openHudInDesktopBrowser,
@@ -131,6 +132,64 @@ function serveStatic(reqPath, res) {
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
+let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
+let activeSpeakProc = null;
+let speakToken = 0;
+
+function stopWindowsSpeech() {
+  speakToken += 1;
+  if (activeSpeakProc) {
+    try { activeSpeakProc.kill(); } catch {}
+    activeSpeakProc = null;
+  }
+}
+
+function speakOnWindows(text, voiceName = '') {
+  const clean = String(text || '')
+    .replace(/https?:\/\/\S+/gi, 'link')
+    .replace(/[*_`#]/g, '')
+    .trim()
+    .slice(0, 700);
+  if (!clean) return Promise.resolve();
+
+  stopWindowsSpeech();
+  const myToken = speakToken;
+  lastOrbTelemetry.state = 'speaking';
+  lastOrbTelemetry.detail = 'SPEAKING';
+  lastOrbTelemetry.updatedAt = new Date().toISOString();
+  runSiriOrb({ op: 'state', state: 'speaking' }).catch(() => {});
+
+  return new Promise((resolve) => {
+    const ps = [
+      'Add-Type -AssemblyName System.Speech',
+      '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
+      '$s.Rate=1',
+      'if($env:SIGMA_VOICE_NAME){try{$s.SelectVoice($env:SIGMA_VOICE_NAME)}catch{}}',
+      '$s.Speak($env:SIGMA_TTS_TEXT)',
+      '$s.Dispose()'
+    ].join('; ');
+    const proc = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+      {
+        windowsHide: true,
+        stdio: 'ignore',
+        env: { ...process.env, SIGMA_TTS_TEXT: clean, SIGMA_VOICE_NAME: String(voiceName || '') }
+      }
+    );
+    activeSpeakProc = proc;
+    const done = () => {
+      if (activeSpeakProc === proc) activeSpeakProc = null;
+      resolve(myToken === speakToken);
+    };
+    const guard = setTimeout(() => {
+      try { proc.kill(); } catch {}
+      done();
+    }, Math.max(4000, Math.min(25000, clean.length * 95)));
+    proc.on('exit', () => { clearTimeout(guard); done(); });
+    proc.on('error', () => { clearTimeout(guard); done(); });
+  });
+}
 
 function broadcastSse(eventName, payload) {
   const line = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -284,10 +343,28 @@ async function handleRequest(req, res) {
       const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
       if (!hasOrbBridge) {
         await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
-        await new Promise((r) => setTimeout(r, 650));
+        await new Promise((r) => setTimeout(r, 700));
       }
-      broadcastSse('activate', { timestamp: Date.now() });
-      return sendJson(res, 200, { ok: true });
+      if (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening') {
+        stopWindowsSpeech();
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.detail = 'SIGMA';
+        runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
+        broadcastSse('stop_command', { timestamp: Date.now() });
+        return sendJson(res, 200, { ok: true, toggled: 'idle' });
+      }
+      const cur = getSettings();
+      sendJson(res, 200, { ok: true, activating: true });
+      broadcastSse('abort_wake', { timestamp: Date.now() });
+      if (cur.ttsEnabled) {
+        const notCancelled = await speakOnWindows(`${getTimeGreeting(cur.userName)} I'm listening.`, cur.voiceName);
+        if (!notCancelled) return;
+      }
+      lastOrbTelemetry.state = 'listening';
+      lastOrbTelemetry.detail = 'LISTENING';
+      runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+      broadcastSse('listen_command', { timestamp: Date.now() });
+      return;
     }
 
     if (pathname === '/api/shutdown' && req.method === 'POST' && isLocalRequest(req)) {
@@ -613,7 +690,24 @@ async function handleRequest(req, res) {
           title: result.conversationTitle || ''
         });
       }
-      if (result.shutdownSigma) triggerSigmaShutdown();
+      if (result.shutdownSigma) {
+        stopWindowsSpeech();
+        triggerSigmaShutdown();
+        return;
+      }
+      if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
+        const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
+        if (!notCancelled) return;
+        if (result.continueListening) {
+          lastOrbTelemetry.state = 'listening';
+          runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+          broadcastSse('listen_command', { timestamp: Date.now() });
+        } else {
+          lastOrbTelemetry.state = 'idle';
+          runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
+          broadcastSse('resume_wake', { timestamp: Date.now() });
+        }
+      }
       return;
     }
 
@@ -626,37 +720,76 @@ async function handleRequest(req, res) {
         .replace(/[*_`#]/g, '')
         .trim()
         .slice(0, 1200);
-      if (!s.elevenLabsApiKey || !voiceId || !spokenText) {
-        return sendJson(res, 400, { error: 'ElevenLabs API key, voice ID, and text are required' });
+      if (!spokenText) {
+        return sendJson(res, 400, { error: 'Text is required' });
       }
-      const elRes = await fetch(
-        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
-        {
-          method: 'POST',
-          headers: {
-            'xi-api-key': s.elevenLabsApiKey,
-            'Content-Type': 'application/json',
-            Accept: 'audio/mpeg'
-          },
-          signal: AbortSignal.timeout(15000),
-          body: JSON.stringify({
-            text: spokenText,
-            model_id: s.elevenLabsModel || 'eleven_flash_v2_5',
-            voice_settings: { stability: 0.45, similarity_boost: 0.78 }
-          })
+
+      if (s.elevenLabsApiKey && voiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0)) {
+        try {
+          const elRes = await fetch(
+            `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+            {
+              method: 'POST',
+              headers: {
+                'xi-api-key': s.elevenLabsApiKey,
+                'Content-Type': 'application/json',
+                Accept: 'audio/mpeg'
+              },
+              signal: AbortSignal.timeout(10000),
+              body: JSON.stringify({
+                text: spokenText,
+                model_id: s.elevenLabsModel || 'eleven_flash_v2_5',
+                voice_settings: { stability: 0.45, similarity_boost: 0.78 }
+              })
+            }
+          );
+          if (elRes.ok) {
+            const audioBuf = Buffer.from(await elRes.arrayBuffer());
+            res.writeHead(200, {
+              'Content-Type': 'audio/mpeg',
+              'Content-Length': audioBuf.length,
+              'Cache-Control': 'no-store'
+            });
+            res.end(audioBuf);
+            return;
+          }
+          if (elRes.status === 401 || elRes.status === 402 || elRes.status === 429) {
+            globalThis.__sigmaElCooldownUntil = Date.now() + 600000;
+          }
+        } catch {}
+      }
+
+      // Reliable local Windows System.Speech WAV fallback
+      const cache = (globalThis.__sigmaWavCache ||= new Map());
+      let wavBuf = cache.get(spokenText);
+      if (!wavBuf) {
+        const ps = [
+          'Add-Type -AssemblyName System.Speech',
+          '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
+          '$ms=[IO.MemoryStream]::new()',
+          '$s.SetOutputToWaveStream($ms)',
+          '$s.Rate=1',
+          '$s.Speak($env:SIGMA_TTS_TEXT)',
+          '[Convert]::ToBase64String($ms.ToArray())',
+          '$s.Dispose(); $ms.Dispose()'
+        ].join('; ');
+        const { stdout } = await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+          { timeout: 10000, windowsHide: true, env: { ...process.env, SIGMA_TTS_TEXT: spokenText } }
+        );
+        wavBuf = Buffer.from(stdout.trim(), 'base64');
+        if (spokenText.length <= 120) {
+          cache.set(spokenText, wavBuf);
+          if (cache.size > 16) cache.delete(cache.keys().next().value);
         }
-      );
-      if (!elRes.ok) {
-        const msg = await elRes.text().catch(() => '');
-        return sendJson(res, elRes.status, { error: `ElevenLabs error (${elRes.status}): ${msg.slice(0, 160)}` });
       }
-      const audioBuf = Buffer.from(await elRes.arrayBuffer());
       res.writeHead(200, {
-        'Content-Type': 'audio/mpeg',
-        'Content-Length': audioBuf.length,
+        'Content-Type': 'audio/wav',
+        'Content-Length': wavBuf.length,
         'Cache-Control': 'no-store'
       });
-      res.end(audioBuf);
+      res.end(wavBuf);
       return;
     }
 
@@ -691,8 +824,22 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/orb/state' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
-      runSiriOrb({ op: 'state', state: body.state || 'idle' }).catch(() => {});
+      if (body.state) {
+        lastOrbTelemetry.state = String(body.state);
+        runSiriOrb({ op: 'state', state: body.state }).catch(() => {});
+      }
+      if (typeof body.lastEvent === 'string') lastOrbTelemetry.lastEvent = body.lastEvent;
+      if (typeof body.lastError === 'string') lastOrbTelemetry.lastError = body.lastError;
+      if (typeof body.detail === 'string') lastOrbTelemetry.detail = body.detail;
+      lastOrbTelemetry.updatedAt = new Date().toISOString();
       return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/orb/status' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ...lastOrbTelemetry,
+        orbClients: [...sseClients].filter((c) => c._sigmaRole === 'orb').length
+      });
     }
 
     if (pathname === '/api/memory/clear' && req.method === 'POST') {
@@ -867,7 +1014,24 @@ async function handleRequest(req, res) {
       const result = await processAssistantInput(transcript, { source: body.source || 'phone', mode: body.mode || '' });
       if (commandListener) commandListener(transcript, result, body.source || 'phone');
       sendJson(res, 200, { transcript, ...result });
-      if (result.shutdownSigma) triggerSigmaShutdown();
+      if (result.shutdownSigma) {
+        stopWindowsSpeech();
+        triggerSigmaShutdown();
+        return;
+      }
+      if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
+        const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
+        if (!notCancelled) return;
+        if (result.continueListening) {
+          lastOrbTelemetry.state = 'listening';
+          runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+          broadcastSse('listen_command', { timestamp: Date.now() });
+        } else {
+          lastOrbTelemetry.state = 'idle';
+          runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
+          broadcastSse('resume_wake', { timestamp: Date.now() });
+        }
+      }
       return;
     }
 

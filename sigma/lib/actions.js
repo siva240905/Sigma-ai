@@ -438,12 +438,12 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
       const args = [
         `--user-data-dir=${profileDir}`,
         `--app=${bridgeUrl}`,
-        '--window-position=-2600,120',
+        '--window-position=1740,900',
         '--window-size=160,160',
+        '--autoplay-policy=no-user-gesture-required',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-extensions',
-        '--disable-background-networking',
         '--disable-sync',
         '--disable-component-update',
         '--no-pings',
@@ -453,7 +453,10 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
       await shellExecute(browser, args);
       setTimeout(() => {
         runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
-      }, 900);
+      }, 650);
+      setTimeout(() => {
+        runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
+      }, 1500);
       return browser;
     }
   } else if (browser) {
