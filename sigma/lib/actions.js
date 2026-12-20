@@ -1896,6 +1896,11 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
+  if (/^(?:hide|close|remove|turn\s+off)\s+(?:the\s+)?(?:siri\s+)?orb$/i.test(lower)) {
+    await runSiriOrb({ op: 'hide' }).catch(() => {});
+    return { reply: `Hid the Siri Orb, ${settings.userName}. Click the tray icon or say "orb" to show it again.`, action: 'orb_hidden' };
+  }
+
   if (/^(?:new\s+chat|new\s+conversation|start\s+(?:a\s+)?(?:new|fresh)\s+(?:chat|conversation))$/i.test(lower)) {
     const nextConv = startNewConversationSession('New Conversation');
     return {

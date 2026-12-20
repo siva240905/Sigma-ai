@@ -41,9 +41,20 @@ SW_HIDE = 0
 WM_DESTROY = 0x0002
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_RBUTTONUP = 0x0205
 WM_MOUSEMOVE = 0x0200
 WM_SETCURSOR = 0x0020
 WM_TIMER = 0x0113
+
+MF_STRING = 0x0000
+MF_SEPARATOR = 0x0800
+TPM_RETURNCMD = 0x0100
+TPM_NONOTIFY = 0x0080
+TPM_RIGHTBUTTON = 0x0002
+
+CMD_ACTIVATE = 101
+CMD_HIDE_ORB = 102
+CMD_CLOSE_SIGMA = 103
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
@@ -201,11 +212,11 @@ class SiriOrbApp:
         self._render_frame()
         user32.SetTimer(self.hwnd, 1, 50, None)
 
-    def _post_activate(self):
+    def _post_local(self, route):
         def worker():
             try:
                 req = urllib.request.Request(
-                    f'http://127.0.0.1:{self.port}/api/overlay/activate',
+                    f'http://127.0.0.1:{self.port}{route}',
                     data=b'{}',
                     headers={'Content-Type': 'application/json'},
                     method='POST',
@@ -215,6 +226,42 @@ class SiriOrbApp:
             except Exception:
                 pass
         threading.Thread(target=worker, daemon=True).start()
+
+    def _post_activate(self):
+        self._post_local('/api/overlay/activate')
+
+    def _show_context_menu(self, hwnd):
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, 'Activate Voice (Listen)')
+            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Orb')
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE_SIGMA, 'Close SIGMA')
+            pt = POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)
+            cmd_id = user32.TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            )
+            if cmd_id == CMD_ACTIVATE:
+                self._post_activate()
+            elif cmd_id == CMD_HIDE_ORB:
+                self.visible = False
+                user32.ShowWindow(self.hwnd, SW_HIDE)
+            elif cmd_id == CMD_CLOSE_SIGMA:
+                self.visible = False
+                user32.ShowWindow(self.hwnd, SW_HIDE)
+                self._post_local('/api/shutdown')
+        finally:
+            user32.DestroyMenu(menu)
 
     def _render_frame(self):
         size = ORB_SIZE
@@ -372,6 +419,10 @@ class SiriOrbApp:
             self.drag_moved = False
             if not was_drag:
                 self._post_activate()
+            return 0
+
+        if msg == WM_RBUTTONUP:
+            self._show_context_menu(hwnd)
             return 0
 
         if msg == WM_TIMER:

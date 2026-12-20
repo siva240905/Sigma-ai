@@ -281,6 +281,11 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/overlay/activate' && req.method === 'POST') {
+      const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
+      if (!hasOrbBridge) {
+        await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
+        await new Promise((r) => setTimeout(r, 650));
+      }
       broadcastSse('activate', { timestamp: Date.now() });
       return sendJson(res, 200, { ok: true });
     }

@@ -495,13 +495,22 @@ def hide_orb_bridge():
     hwnd = hwnds[0]
     try:
         GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_NOACTIVATE = 0x08000000
-        HWND_BOTTOM = 1
+        LWA_ALPHA = 2
+        sw = max(200, user32.GetSystemMetrics(0))
+        sh = max(200, user32.GetSystemMetrics(1))
         ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        user32.SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        )
+        user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
         user32.ShowWindow(hwnd, SW_SHOWNA)
-        user32.SetWindowPos(hwnd, wt.HWND(HWND_BOTTOM), -2600, 120, 160, 160, SWP_NOACTIVATE)
+        user32.SetWindowPos(hwnd, wt.HWND(0), sw - 180, sh - 180, 160, 160, SWP_NOACTIVATE | SWP_SHOWWINDOW)
     except Exception:
         pass
     return {'found': True, 'hwnd': int(hwnd), 'bridged': True}
