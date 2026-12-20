@@ -1,11 +1,23 @@
 import { captureScreenContext } from '../lib/screen.js';
 import { createConfirmation } from '../lib/task-monitor.js';
 import { askGeminiVisionJson, grantScreenPermission, isScreenAuthorized } from '../lib/actions.js';
-import { runFreefallInput as runInput } from '../lib/jiwa.js';
+import { runFreefallInput as runInput, runSigmaPointer } from '../lib/jiwa.js';
 
 const REPEAT_WINDOW_MS = 15000;
 const NOTCH_WHEEL = 120; // Windows WHEEL_DELTA per notch
 let lastScroll = null; // { at, dy }
+let sigmaPointerState = { visible: false, x: 960, y: 540, movedAt: 0 };
+
+function updateSigmaPointerState(res) {
+  if (res && typeof res.x === 'number' && typeof res.y === 'number') {
+    sigmaPointerState = {
+      visible: res.visible !== false,
+      x: res.x,
+      y: res.y,
+      movedAt: Date.now()
+    };
+  }
+}
 
 function isSensitiveTarget(text) {
   return /\b(delete|remove|trash|erase|pay|buy|checkout|purchase|transfer|submit|send|confirm|password|uninstall)\b/i.test(text);
@@ -57,12 +69,13 @@ export default {
   version: '1.0.0',
   description: 'Freefall Talk-It-Clicks: instant scroll/tab/zoom/hotkey control + visual click/type/guide',
   commands: [
+    'create a pointer for sigma / sigma pointer on / off',
     'scroll down / up',
-    'next tab / previous tab',
+    'switch tab / previous tab',
     'zoom in / zoom out',
     'click <button or link>',
     'type <text>',
-    'guide me to <element>'
+    'cursor on <element> / guide me to <element>'
   ],
 
   async match(input, { settings, isMobile, taskId, screenAuthorized } = {}) {
@@ -77,6 +90,35 @@ export default {
       .trim();
 
     if (!lower) return null;
+
+    // 0. SIGMA Second Pointer Overlay (dedicated independent pointer)
+    if (
+      /^(?:(?:create|add|make|give|spawn|start|enable|show|turn\s+on|open)\s+(?:(?:me|sigma)\s+(?:for\s+)?)?(?:a\s+|an\s+|another\s+|second\s+|new\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:on|start|show))$/.test(
+        lower
+      )
+    ) {
+      const res = await runSigmaPointer({ op: 'show', label: 'SIGMA READY' });
+      updateSigmaPointerState(res);
+      return {
+        reply: `SIGMA's independent pointer is now active on screen at (${sigmaPointerState.x}, ${sigmaPointerState.y}), ${settings.userName}. Your physical mouse stays free — say "cursor on <button>", "move sigma pointer left", "sigma click", or "hide sigma pointer".`,
+        action: 'plugin_sigma_pointer_on',
+        verified: Boolean(res?.ok)
+      };
+    }
+
+    if (
+      /^(?:(?:hide|close|remove|stop|disable|turn\s+off)\s+(?:the\s+)?(?:sigma\s+)?(?:pointer|cursor)(?:\s+for\s+sigma)?|(?:sigma\s+)?(?:pointer|cursor)\s+(?:off|hide))$/.test(
+        lower
+      )
+    ) {
+      const res = await runSigmaPointer({ op: 'hide' });
+      sigmaPointerState.visible = false;
+      return {
+        reply: `Hid SIGMA's second pointer, ${settings.userName}.`,
+        action: 'plugin_sigma_pointer_off',
+        verified: Boolean(res?.ok)
+      };
+    }
 
     // 1. Instant Hotkeys (no LLM call, ~30ms)
     const hotkeyMap = [
@@ -146,30 +188,64 @@ export default {
       return { reply: 'Repeated scroll.', action: 'plugin_freefall_repeat', verified: true };
     }
 
-    // 3. Bare Pointer Click (at current cursor)
-    const bareClickMatch = lower.match(/^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there))?$/);
+    // 3. Bare Pointer Click (at SIGMA pointer when active/requested, or OS cursor)
+    const bareClickMatch = lower.match(
+      /^(?:(double|right)[\s-]+)?(?:(?:sigma\s+)?click(?:\s+(?:with\s+sigma|here|there))?|click\s+(?:with\s+sigma|there))$/
+    );
     if (bareClickMatch) {
       const mod = bareClickMatch[1];
+      const useSigmaPtr =
+        /\b(?:sigma|there)\b/.test(lower) ||
+        (sigmaPointerState.visible && Date.now() - sigmaPointerState.movedAt < 25000);
       const payload = {
         action: 'click',
         button: mod === 'right' ? 'right' : 'left',
-        count: mod === 'double' ? 2 : 1
+        count: mod === 'double' ? 2 : 1,
+        ...(useSigmaPtr ? { x: sigmaPointerState.x, y: sigmaPointerState.y, restore_cursor: true } : {})
       };
+      if (useSigmaPtr) {
+        await runSigmaPointer({
+          op: 'ripple',
+          x: sigmaPointerState.x,
+          y: sigmaPointerState.y,
+          label: `${mod ? mod.toUpperCase() + ' ' : ''}CLICK`
+        }).catch(() => {});
+      }
       const pos = await runInput(payload);
       return {
-        reply: `${mod ? `${mod} ` : ''}Clicked at (${pos.x}, ${pos.y}).`,
+        reply: `${mod ? `${mod} ` : ''}Clicked${useSigmaPtr ? ' with SIGMA pointer' : ''} at (${pos.x}, ${pos.y}).`,
         action: 'plugin_freefall_click',
         verified: true
       };
     }
 
-    // 4. Direct Curved Pointer Moves ("move mouse left/right/up/down", "move cursor to 500 300", "move mouse to center")
+    // 4. Direct Curved Pointer Moves ("move sigma pointer left/right", "move mouse left/right", "move cursor to 500 300")
     const dirMoveMatch = lower.match(
-      /^(?:please\s+)?(?:move|slide|glide)\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(left|right|up|down|center|middle)(?:\s+(\d+))?$/
+      /^(?:please\s+)?(?:move|slide|glide)\s+(?:the\s+)?(sigma\s+(?:mouse|cursor|pointer)|mouse|cursor|pointer)\s+(left|right|up|down|center|middle)(?:\s+(\d+))?$/
     );
     if (dirMoveMatch) {
-      const dir = dirMoveMatch[1];
-      const delta = Math.max(40, Math.min(800, Number(dirMoveMatch[2] || 240)));
+      const noun = dirMoveMatch[1];
+      const dir = dirMoveMatch[2];
+      const delta = Math.max(40, Math.min(800, Number(dirMoveMatch[3] || 240)));
+      const useSigma = noun.includes('sigma') || (sigmaPointerState.visible && !noun.includes('mouse'));
+      if (useSigma) {
+        const ptrPayload =
+          dir === 'center' || dir === 'middle'
+            ? { op: 'move_rel', center: true, label: 'SIGMA' }
+            : {
+                op: 'move_rel',
+                dx: dir === 'left' ? -delta : dir === 'right' ? delta : 0,
+                dy: dir === 'up' ? -delta : dir === 'down' ? delta : 0,
+                label: 'SIGMA'
+              };
+        const mv = await runSigmaPointer(ptrPayload);
+        updateSigmaPointerState(mv);
+        return {
+          reply: `Moved SIGMA pointer smoothly to (${mv.x}, ${mv.y}).`,
+          action: 'plugin_sigma_pointer_move',
+          verified: Boolean(mv?.ok)
+        };
+      }
       const payload =
         dir === 'center' || dir === 'middle'
           ? { action: 'move_rel', center: true }
@@ -187,11 +263,22 @@ export default {
     }
 
     const coordMoveMatch = lower.match(
-      /^(?:please\s+)?(?:move|point)\s+(?:the\s+)?(?:mouse|cursor|pointer)?\s*(?:to|at)?\s*(\d{1,4})[,\s]+(\d{1,4})$/
+      /^(?:please\s+)?(?:move|point)\s+(?:the\s+)?(sigma\s+(?:mouse|cursor|pointer)|mouse|cursor|pointer)?\s*(?:to|at)?\s*(\d{1,4})[,\s]+(\d{1,4})$/
     );
     if (coordMoveMatch) {
-      const tx = Number(coordMoveMatch[1]);
-      const ty = Number(coordMoveMatch[2]);
+      const noun = String(coordMoveMatch[1] || '');
+      const tx = Number(coordMoveMatch[2]);
+      const ty = Number(coordMoveMatch[3]);
+      const useSigma = noun.includes('sigma') || (sigmaPointerState.visible && !noun.includes('mouse'));
+      if (useSigma) {
+        const mv = await runSigmaPointer({ op: 'move', x: tx, y: ty, label: 'SIGMA', ripple: true });
+        updateSigmaPointerState(mv);
+        return {
+          reply: `Moved SIGMA pointer smoothly to (${tx}, ${ty}).`,
+          action: 'plugin_sigma_pointer_move',
+          verified: Boolean(mv?.ok)
+        };
+      }
       await runInput({ action: 'move', x: tx, y: ty });
       return {
         reply: `Moved cursor smoothly to (${tx}, ${ty}).`,
@@ -210,12 +297,12 @@ export default {
       }
     }
 
-    // 6. Screen-Grounded Click / Type-in-Field / Guide Mode (Curved Human Pointer Motion)
+    // 6. Screen-Grounded Click / Type-in-Field / Guide Mode (Curved SIGMA Second Pointer Motion)
     const guideMatch = clean.match(
-      /^(?:please\s+)?(?:guide\s+me\s+to|point(?:\s+(?:at|to|on))?|pointer(?:\s+(?:at|to|on|over))?|(?:move\s+(?:the\s+)?)?(?:cursor|mouse|pointer|crusher|curser)\s+(?:at|to|on|tone|over)|hover(?:\s+(?:at|to|on|over))?|where\s+is|highlight)\s+(.+)$/i
+      /^(?:please\s+)?(?:guide\s+me\s+to|point(?:\s+(?:at|to|on))?|pointer(?:\s+(?:at|to|on|over))?|sigma\s+(?:pointer|cursor)(?:\s+(?:at|to|on|over))?|(?:move\s+(?:the\s+)?)?(?:sigma\s+)?(?:cursor|mouse|pointer|crusher|curser)\s+(?:at|to|on|tone|over)|hover(?:\s+(?:at|to|on|over))?|where\s+is|highlight)\s+(.+)$/i
     );
     const clickTypeMatch = clean.match(
-      /^(?:please\s+)?(?:(double|right)[\s-]+)?(?:click|tap|press\s+(?:the\s+)?(?:button\s+)?)\s+(.+?)(?:\s+and\s+type\s+(.+))?$/i
+      /^(?:please\s+)?(?:(double|right)[\s-]+)?(?:sigma\s+)?(?:click|tap|press\s+(?:the\s+)?(?:button\s+)?)\s+(.+?)(?:\s+and\s+type\s+(.+))?$/i
     );
     const typeInMatch = clean.match(/^(?:please\s+)?type\s+["']?(.+?)["']?\s+(?:in|into|on)\s+(?:the\s+)?(.+)$/i);
 
@@ -244,9 +331,20 @@ export default {
       }
 
       if (isGuide) {
-        await runInput({ action: 'move', x: loc.x, y: loc.y });
+        const ptr = await runSigmaPointer({
+          op: 'move',
+          x: loc.x,
+          y: loc.y,
+          label: loc.label.slice(0, 22),
+          ripple: true
+        }).catch(() => null);
+        if (ptr?.ok) {
+          updateSigmaPointerState(ptr);
+        } else {
+          await runInput({ action: 'move', x: loc.x, y: loc.y });
+        }
         return {
-          reply: `Pointed cursor to "${loc.label}" at (${loc.x}, ${loc.y}). ${loc.explanation}`,
+          reply: `Pointed SIGMA pointer to "${loc.label}" at (${loc.x}, ${loc.y}). ${loc.explanation}`,
           action: 'plugin_freefall_guide',
           verified: true
         };
@@ -254,18 +352,36 @@ export default {
 
       const needsConfirm = loc.risk === 'sensitive' || isSensitiveTarget(`${targetDesc} ${followType}`);
       const performClickAndType = async () => {
-        await runInput({ action: 'click', x: loc.x, y: loc.y, button: clickButton, count: clickCount });
+        const ptr = await runSigmaPointer({
+          op: 'move',
+          x: loc.x,
+          y: loc.y,
+          label: `Clicking ${loc.label}`.slice(0, 24),
+          ripple: true
+        }).catch(() => null);
+        if (ptr?.ok) {
+          updateSigmaPointerState(ptr);
+          await new Promise((r) => setTimeout(r, 210));
+        }
+        await runInput({
+          action: 'click',
+          x: loc.x,
+          y: loc.y,
+          button: clickButton,
+          count: clickCount,
+          restore_cursor: Boolean(ptr?.ok)
+        });
         if (followType) {
           await new Promise((r) => setTimeout(r, 140));
           await runInput({ action: 'type', text: followType });
           return {
-            reply: `Clicked "${loc.label}" (${loc.x}, ${loc.y}) and typed "${followType.slice(0, 40)}".`,
+            reply: `SIGMA clicked "${loc.label}" (${loc.x}, ${loc.y}) and typed "${followType.slice(0, 40)}".`,
             action: 'plugin_freefall_click_type',
             verified: true
           };
         }
         return {
-          reply: `${clickCount === 2 ? 'Double-clicked' : clickButton === 'right' ? 'Right-clicked' : 'Clicked'} "${loc.label}" at (${loc.x}, ${loc.y}).`,
+          reply: `${clickCount === 2 ? 'Double-clicked' : clickButton === 'right' ? 'Right-clicked' : 'SIGMA clicked'} "${loc.label}" at (${loc.x}, ${loc.y}).`,
           action: 'plugin_freefall_click',
           verified: true
         };

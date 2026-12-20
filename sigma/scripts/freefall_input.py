@@ -198,11 +198,18 @@ def move_mouse(x, y, human=True):
     time.sleep(0.045)
 
 
-def click_mouse(x=None, y=None, button='left', count=1):
+def click_mouse(x=None, y=None, button='left', count=1, restore_cursor=False):
+    restore_pos = None
     if x is not None and y is not None:
-        move_mouse(int(x), int(y))
+        tx, ty = int(x), int(y)
+        if restore_cursor:
+            restore_pos = get_pointer()
+            _send_abs_move(tx, ty)
+            time.sleep(0.025)
+        else:
+            move_mouse(tx, ty)
     else:
-        x, y = get_pointer()
+        tx, ty = get_pointer()
     down_flag = MOUSEEVENTF_RIGHTDOWN if button == 'right' else MOUSEEVENTF_LEFTDOWN
     up_flag = MOUSEEVENTF_RIGHTUP if button == 'right' else MOUSEEVENTF_LEFTUP
     for i in range(max(1, int(count))):
@@ -212,7 +219,10 @@ def click_mouse(x=None, y=None, button='left', count=1):
         ])
         if i + 1 < count:
             time.sleep(0.06)
-    return int(x), int(y)
+    if restore_pos is not None:
+        time.sleep(0.02)
+        _send_abs_move(int(restore_pos[0]), int(restore_pos[1]))
+    return int(tx), int(ty)
 
 
 def scroll_mouse(dy=0, dx=0, x=None, y=None):
@@ -388,6 +398,8 @@ def _is_sigma_or_shell(title):
         'SIGMA ORB',
         'SIGMA AI',
         'SIGMA HUD',
+        'SIGMA POINTER',
+        'SIGMA POINTER OVERLAY',
         'PROGRAM MANAGER',
         'WINDOWS INPUT EXPERIENCE',
         'MICROSOFT TEXT INPUT APPLICATION',
@@ -647,7 +659,13 @@ def dispatch_cmd(cmd):
     if act == 'click':
         if cmd.get('x') is None or cmd.get('y') is None:
             focus_target_app(move_pointer_if_outside=False)
-        cx, cy = click_mouse(cmd.get('x'), cmd.get('y'), cmd.get('button', 'left'), int(cmd.get('count', 1)))
+        cx, cy = click_mouse(
+            cmd.get('x'),
+            cmd.get('y'),
+            cmd.get('button', 'left'),
+            int(cmd.get('count', 1)),
+            bool(cmd.get('restore_cursor', False)),
+        )
         return {'ok': True, 'x': cx, 'y': cy, 'button': cmd.get('button', 'left'), 'count': int(cmd.get('count', 1))}
     if act == 'scroll':
         target_title = focus_target_app(move_pointer_if_outside=(cmd.get('x') is None))
