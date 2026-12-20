@@ -1,6 +1,14 @@
 import { mountHoloOrb } from '/orb-widget.js';
 import { cancelSpeech, initVoices, speakWithVoice } from '/tts-voice.js';
 
+window.addEventListener('error', (e) => {
+  fetch('/api/orb/state', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lastEvent: 'js_error', lastError: String(e?.message || 'err') })
+  }).catch(() => {});
+});
+
 const orbCanvas = document.getElementById('orbCanvas');
 const orbTriggerBtn = document.getElementById('orbTriggerBtn');
 const orbLabel = document.getElementById('orbLabel');
@@ -31,6 +39,17 @@ let clapTimer = null;
 let clapActive = false;
 let muteUntil = 0;
 let screenShareActive = false;
+let commandSafetyTimer = null;
+let commandAbortedRetries = 0;
+let intentionalAbort = false;
+let waitingForServerListen = false;
+
+function clearCommandTimer() {
+  if (commandSafetyTimer) {
+    clearTimeout(commandSafetyTimer);
+    commandSafetyTimer = null;
+  }
+}
 
 const isBridgeMode = new URLSearchParams(window.location.search).get('bridge') === '1';
 
@@ -290,17 +309,6 @@ function initVoice() {
   recognition = new SR();
   recognition.lang = 'en-US';
   recognition.interimResults = true;
-let commandSafetyTimer = null;
-let commandAbortedRetries = 0;
-let intentionalAbort = false;
-
-function clearCommandTimer() {
-  if (commandSafetyTimer) {
-    clearTimeout(commandSafetyTimer);
-    commandSafetyTimer = null;
-  }
-}
-
   recognition.onstart = () => {
     isListening = true;
     lastRecognitionError = '';
@@ -426,7 +434,7 @@ function clearCommandTimer() {
       setOrbState('idle', idleLabel());
     }
 
-    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking) {
+    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen) {
       desiredMode = 'wake';
       const backoff = lastRecognitionError === 'network' ? 2500 : 650;
       scheduleModeTransition(backoff);
@@ -606,9 +614,11 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       activateVoice();
     });
     events.addEventListener('abort_wake', () => {
+      waitingForServerListen = true;
+      isSpeaking = false;
       clearCommandTimer();
       muteUntil = Date.now() + 9000;
-      if (recognition && isListening && activeMode === 'wake') {
+      if (recognition && isListening) {
         activeMode = 'idle';
         desiredMode = 'idle';
         intentionalAbort = true;
@@ -616,10 +626,14 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       }
     });
     events.addEventListener('listen_command', () => {
+      waitingForServerListen = false;
+      isSpeaking = false;
       postOrbTelemetry({ lastEvent: 'sse_listen_command' });
       startCommandListening();
     });
     events.addEventListener('stop_command', () => {
+      waitingForServerListen = false;
+      isSpeaking = false;
       postOrbTelemetry({ lastEvent: 'sse_stop_command' });
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
       activeMode = 'idle';
@@ -631,6 +645,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       if (desiredMode === 'wake') scheduleModeTransition(450);
     });
     events.addEventListener('resume_wake', () => {
+      waitingForServerListen = false;
       isSpeaking = false;
       muteUntil = Date.now() + 300;
       setOrbState('idle', idleLabel());
