@@ -48,6 +48,28 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
 user32 = ctypes.WinDLL('user32', use_last_error=True)
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HGLOBAL
+kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalLock.restype = wt.LPVOID
+kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalUnlock.restype = wt.BOOL
+kernel32.GlobalFree.argtypes = [wt.HGLOBAL]
+kernel32.GlobalFree.restype = wt.HGLOBAL
+
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.OpenClipboard.restype = wt.BOOL
+user32.EmptyClipboard.argtypes = []
+user32.EmptyClipboard.restype = wt.BOOL
+user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.SetClipboardData.restype = wt.HANDLE
+user32.CloseClipboard.argtypes = []
+user32.CloseClipboard.restype = wt.BOOL
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 user32.SetWindowPos.restype = wt.BOOL
 
@@ -272,6 +294,45 @@ def type_text(text):
             INPUT(type=INPUT_KEYBOARD, union=INPUT_UNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo=OUR_TAG))),
         ])
         time.sleep(0.005)
+
+
+def set_clipboard_text(text):
+    normalized = str(text or '').replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\r\n')
+    raw = (normalized + '\x00').encode('utf-16-le')
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+    if not hmem:
+        raise OSError('GlobalAlloc failed for clipboard text')
+    ptr = kernel32.GlobalLock(hmem)
+    if not ptr:
+        kernel32.GlobalFree(hmem)
+        raise OSError('GlobalLock failed for clipboard text')
+    try:
+        ctypes.memmove(ptr, raw, len(raw))
+    finally:
+        kernel32.GlobalUnlock(hmem)
+
+    opened = False
+    for _ in range(6):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
+        kernel32.GlobalFree(hmem)
+        raise OSError('OpenClipboard failed')
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            raise OSError('SetClipboardData failed')
+    finally:
+        user32.CloseClipboard()
+
+
+def paste_text(text):
+    set_clipboard_text(text)
+    time.sleep(0.03)
+    press_combo('ctrl+v')
 
 
 def resolve_vk(tok):
@@ -676,6 +737,21 @@ def dispatch_cmd(cmd):
         target_title = focus_target_app(move_pointer_if_outside=False)
         txt = str(cmd.get('text', ''))
         type_text(txt)
+        return {'ok': True, 'chars': len(txt), 'target': target_title}
+    if act == 'paste':
+        txt = str(cmd.get('text', ''))
+        x, y = cmd.get('x'), cmd.get('y')
+        target_title = ''
+        if x is not None and y is not None:
+            click_mouse(int(x), int(y), 'left', 1, bool(cmd.get('restore_cursor', False)))
+            time.sleep(0.08)
+        else:
+            target_title = focus_target_app(move_pointer_if_outside=False)
+            time.sleep(0.05)
+        if cmd.get('replace_all'):
+            press_combo('ctrl+a')
+            time.sleep(0.07)
+        paste_text(txt)
         return {'ok': True, 'chars': len(txt), 'target': target_title}
     if act == 'orb_front':
         res = bring_orb_front(activate=bool(cmd.get('activate', True)), topmost=bool(cmd.get('topmost', True)))

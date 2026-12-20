@@ -26,6 +26,84 @@ function isSensitiveTarget(text) {
   return /\b(delete|remove|trash|erase|pay|buy|checkout|purchase|transfer|submit|send|confirm|password|uninstall)\b/i.test(text);
 }
 
+function stripCodeFences(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n?```$/);
+  return m ? m[1] : s;
+}
+
+export function isAutoSolveTypeCommand(text) {
+  const s = String(text || '').trim().toLowerCase().replace(/[.!?]+$/, '').trim();
+  const stripped = s.replace(/^(?:please|can you|could you|now)\s+/i, '').trim();
+  if (/^auto[\s-]+type(?:\s+(?:it|this|that|the\s+(?:answer|solution|code)))?$/.test(stripped)) return true;
+  if (/^(?:type|write|paste|enter|put)\s+(?:it|that)(?:\s+(?:in|into|on)\s+.+)?$/.test(stripped)) return true;
+  if (
+    /^(?:(?:auto[\s-]+)?(?:type|write|enter|fill(?:\s+in)?|paste|put|insert)\s+(?:the\s+|a\s+|that\s+|this\s+)?(?:complete\s+|correct\s+|working\s+|right\s+|optimized\s+|full\s+|exact\s+)?(?:solution|answer|answers|code|program|logic|function|reply)(?:\s+(?:for|to|of)\s+(?:this|the)(?:\s+(?:problem|question|task|exercise|quiz|mail|email|form))?)?(?:\s+(?:in|into|on)\s+.+)?|solve\s+(?:this(?:\s+(?:problem|question|task|code|one))?\s+)?(?:and\s+)?(?:auto[\s-]+)?(?:type|write|fill|paste|enter|put)(?:\s+(?:it|the\s+(?:solution|answer|code))?)?|(?:complete|finish)\s+(?:this\s+)?(?:code|solution|function))$/.test(
+      stripped
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function solveAndTypeOnScreen(userCmd, ctx, settings) {
+  const winLabel = ctx?.activeWindow?.title
+    ? `${ctx.activeWindow.processName ? `[${ctx.activeWindow.processName}] ` : ''}${ctx.activeWindow.title}`
+    : 'Windows Desktop';
+  const prompt = [
+    `User request: "${userCmd}"`,
+    `Active Window: ${winLabel}`,
+    ctx.ocrText ? `Visible OCR text:\n${ctx.ocrText.slice(0, 2200)}` : '',
+    `Inspect the visible problem, question, form, or code editor on the screen.`,
+    `Generate the exact, working solution/code/answer to type directly into the visible editor or answer box.`,
+    `If a code editor (e.g. LeetCode, HackerRank, VS Code) is visible, match the exact selected language (Java, Python, C++, JS, etc.) and exact starter class/function signature shown on screen, and return the COMPLETE ready-to-compile code in "textToType" with "replaceExisting": true.`,
+    `Do NOT wrap "textToType" in markdown code fences (\`\`\`), and do NOT put explanations inside "textToType". Put a short 1-sentence summary in "explanation".`,
+    `Return JSON only: {"canSolve": boolean, "editorFound": boolean, "editorX": number, "editorY": number, "editorLabel": string, "replaceExisting": boolean, "language": string, "textToType": string, "explanation": string}.`,
+    `Use normalized coordinates editorX (0..1000 left-to-right) and editorY (0..1000 top-to-bottom) pointing inside the editable code area or text input box (NOT on problem text or Run/Submit buttons).`
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const res = await askGeminiVisionJson(
+    {
+      imageBase64: ctx.imageBase64,
+      mimeType: 'image/jpeg',
+      prompt,
+      systemText:
+        'You are a precise coding & screen-automation assistant. Solve what is visible on screen accurately and return clean raw code/text ready to paste into the target editor.'
+    },
+    settings
+  );
+
+  const cleanText = stripCodeFences(res?.textToType || '').trim();
+  if (!res?.canSolve || !cleanText) {
+    return {
+      ok: false,
+      explanation: res?.explanation || 'Could not determine a problem or answer box on screen to type into.'
+    };
+  }
+
+  let px = null;
+  let py = null;
+  if (res?.editorFound && Number.isFinite(Number(res.editorX)) && Number.isFinite(Number(res.editorY))) {
+    const bounds = ctx.captureBounds || { left: 0, top: 0, width: ctx.width || 1920, height: ctx.height || 1080 };
+    px = Math.round(bounds.left + (Math.max(0, Math.min(1000, Number(res.editorX))) / 1000) * bounds.width);
+    py = Math.round(bounds.top + (Math.max(0, Math.min(1000, Number(res.editorY))) / 1000) * bounds.height);
+  }
+
+  return {
+    ok: true,
+    x: px,
+    y: py,
+    editorLabel: String(res?.editorLabel || 'editor'),
+    replaceExisting: Boolean(res?.replaceExisting),
+    language: String(res?.language || ''),
+    textToType: cleanText,
+    explanation: String(res?.explanation || '')
+  };
+}
+
 async function locateUiElement(targetDesc, ctx, settings) {
   const winLabel = ctx?.activeWindow?.title
     ? `${ctx.activeWindow.processName ? `[${ctx.activeWindow.processName}] ` : ''}${ctx.activeWindow.title}`
@@ -302,8 +380,65 @@ export default {
       };
     }
 
-    // 5. Direct Typing (when no target field specified)
-    const directTypeMatch = clean.match(/^(?:please\s+)?type\s+["']?(.+?)["']?$/i);
+    // 5. Auto-Solve & Type Answer / Code Directly on Screen ("type solution for this problem", "type the answer", "solve and type")
+    if (isAutoSolveTypeCommand(clean)) {
+      const executeAutoSolveType = async () => {
+        const ctx = await captureScreenContext({ scope: 'full', includeOcr: true });
+        const solved = await solveAndTypeOnScreen(clean, ctx, settings);
+        if (!solved.ok) {
+          return { reply: solved.explanation, action: 'plugin_freefall_miss', verified: false };
+        }
+        if (solved.x !== null && solved.y !== null) {
+          const ptr = await runSigmaPointer({
+            op: 'move',
+            x: solved.x,
+            y: solved.y,
+            label: `Typing ${solved.language || 'Answer'}`.slice(0, 24),
+            ripple: true,
+            autoHideMs: 2600
+          }).catch(() => null);
+          if (ptr?.ok) {
+            updateSigmaPointerState(ptr, { targeted: true });
+            await new Promise((r) => setTimeout(r, 220));
+          }
+        }
+        await runInput({
+          action: 'paste',
+          ...(solved.x !== null && solved.y !== null ? { x: solved.x, y: solved.y, restore_cursor: true } : {}),
+          replace_all: solved.replaceExisting,
+          text: solved.textToType
+        });
+        const where = solved.x !== null ? ` into ${solved.editorLabel} (${solved.x}, ${solved.y})` : ' into active window';
+        const langTag = solved.language ? `${solved.language} ` : '';
+        return {
+          reply: `Typed the ${langTag}solution${where}, ${settings.userName}. ${solved.explanation}`.trim(),
+          action: 'plugin_freefall_auto_solve_type',
+          verified: true
+        };
+      };
+
+      if (!isScreenAuthorized(settings, { screenAuthorized })) {
+        const cfm = createConfirmation({
+          taskId,
+          kind: 'screen_permission',
+          prompt: `Allow SIGMA to see your screen and type the solution for "${clean}"?`,
+          execute: async () => {
+            if (!isScreenAuthorized()) grantScreenPermission({ persist: false });
+            return executeAutoSolveType();
+          }
+        });
+        return {
+          reply: `Permission needed: Allow SIGMA to see your screen to solve and type this? Reply "yes", "always allow", or "cancel".`,
+          action: 'awaiting_confirmation',
+          pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+        };
+      }
+
+      return executeAutoSolveType();
+    }
+
+    // 5b. Direct Literal Typing (when no target field specified and not a solve-request)
+    const directTypeMatch = !isAutoSolveTypeCommand(clean) && clean.match(/^(?:please\s+)?type\s+["']?(.+?)["']?$/i);
     if (directTypeMatch && !/\s+(?:in|into|on)\s+(?:the\s+|my\s+)?\S+/i.test(directTypeMatch[1])) {
       const textToType = directTypeMatch[1].trim();
       if (textToType && !/^(?:of|is|are|for|a\s+mail|email|message|sms|reply\s+to)\b/i.test(textToType)) {
