@@ -46,10 +46,10 @@ function idleLabel() {
 
 // Position Orb window cleanly in bottom-right corner above Windows taskbar
 try {
-  const w = 260;
-  const h = 260;
+  const w = 220;
+  const h = 220;
   window.resizeTo(w, h);
-  window.moveTo(Math.max(0, screen.availWidth - w - 12), Math.max(0, screen.availHeight - h - 12));
+  window.moveTo(Math.max(0, screen.availWidth - w - 16), Math.max(0, screen.availHeight - h - 16));
 } catch {}
 
 async function api(url, options = {}) {
@@ -395,7 +395,41 @@ async function startClap() {
   }
 }
 
-orbTriggerBtn.addEventListener('click', activateVoice);
+let suppressNextClick = false;
+let dragState = null;
+
+orbTriggerBtn.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  dragState = { sx: e.screenX, sy: e.screenY, moved: false };
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!dragState) return;
+  const dx = e.screenX - dragState.sx;
+  const dy = e.screenY - dragState.sy;
+  if (!dragState.moved && Math.hypot(dx, dy) > 6) {
+    dragState.moved = true;
+    suppressNextClick = true;
+  }
+  if (dragState.moved) {
+    try { window.moveBy(dx, dy); } catch {}
+    dragState.sx = e.screenX;
+    dragState.sy = e.screenY;
+  }
+});
+
+window.addEventListener('mouseup', () => {
+  dragState = null;
+});
+
+orbTriggerBtn.addEventListener('click', (e) => {
+  if (suppressNextClick) {
+    suppressNextClick = false;
+    e.preventDefault();
+    return;
+  }
+  activateVoice();
+});
 document.addEventListener('visibilitychange', () => document.body.classList.toggle('is-hidden', document.hidden));
 
 (async function boot() {

@@ -434,6 +434,60 @@ def force_foreground_hwnd(hwnd):
             user32.AttachThreadInput(cur_tid, tgt_tid, False)
 
 
+def _shape_orb_circle(hwnd):
+    try:
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_BORDER = 0x00800000
+        WS_POPUP = 0x80000000
+        WS_EX_DLGMODALFRAME = 0x00000001
+        WS_EX_WINDOWEDGE = 0x00000100
+        WS_EX_CLIENTEDGE = 0x00000200
+        SWP_FRAMECHANGED = 0x0020
+
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        new_style = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER)) | WS_POPUP
+        if new_style != style:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new_ex = ex & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE)
+        if new_ex != ex:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+
+        user32.SetWindowPos(
+            hwnd,
+            wt.HWND(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        rect = _get_rect(hwnd)
+        if rect:
+            w = max(80, rect[2] - rect[0])
+            h = max(80, rect[3] - rect[1])
+            side = min(w, h)
+            ox = (w - side) // 2
+            oy = (h - side) // 2
+            pad = 4
+            gdi32 = ctypes.windll.gdi32
+            gdi32.CreateEllipticRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            gdi32.CreateEllipticRgn.restype = wt.HRGN
+            user32.SetWindowRgn.argtypes = [wt.HWND, wt.HRGN, wt.BOOL]
+            user32.SetWindowRgn.restype = ctypes.c_int
+            rgn = gdi32.CreateEllipticRgn(ox + pad, oy + pad, ox + side - pad, oy + side - pad)
+            if rgn:
+                user32.SetWindowRgn(hwnd, rgn, True)
+    except Exception:
+        pass
+
+
 def bring_orb_front(activate=True, topmost=True):
     hwnds = find_orb_windows()
     if not hwnds:
@@ -443,6 +497,8 @@ def bring_orb_front(activate=True, topmost=True):
         user32.ShowWindow(hwnd, SW_RESTORE)
     else:
         user32.ShowWindow(hwnd, SW_SHOW if activate else SW_SHOWNA)
+
+    _shape_orb_circle(hwnd)
 
     z_hwnd = wt.HWND(HWND_TOPMOST if topmost else HWND_NOTOPMOST)
     flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (0 if activate else SWP_NOACTIVATE)

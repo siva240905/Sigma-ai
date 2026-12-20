@@ -440,7 +440,7 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
       const args = [
         `--user-data-dir=${profileDir}`,
         `--app=${url}`,
-        '--window-size=260,260',
+        '--window-size=220,220',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-extensions',

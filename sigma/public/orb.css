@@ -1,5 +1,5 @@
 :root {
-  --bg: #030911;
+  --bg: #070a0f;
   --cyan: #38d9ff;
   --amber: #ffb830;
   --mint: #34f5c5;
@@ -16,12 +16,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background:
-    radial-gradient(circle at 50% 52%, rgba(0, 145, 195, 0.24), transparent 62%),
-    linear-gradient(rgba(56, 217, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(56, 217, 255, 0.045) 1px, transparent 1px),
-    var(--bg);
-  background-size: 100% 100%, 28px 28px, 28px 28px, 100% 100%;
+  background: var(--bg);
   user-select: none;
 }
 
@@ -97,7 +92,7 @@ body {
 
 .orb-label {
   position: absolute;
-  bottom: 4px;
+  bottom: 14px;
   font-family: var(--mono);
   font-size: 0.7rem;
   letter-spacing: 0.24em;
