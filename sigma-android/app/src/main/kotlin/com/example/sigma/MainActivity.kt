@@ -110,9 +110,22 @@ class MainActivity : ComponentActivity() {
             castBtn.postDelayed({ refreshNativeBar() }, 350)
             if (!SigmaAccessibilityService.isEnabled()) {
                 AlertDialog.Builder(this)
-                    .setTitle("Enable Laptop Touch Control?")
-                    .setMessage("Your phone screen is now mirroring to your laptop. Turn on 'Sigma Remote Control' in Accessibility so your laptop mouse & keyboard can tap, swipe, and type on your phone.")
-                    .setPositiveButton("Enable Control") { _, _ ->
+                    .setTitle("Enable Laptop Touch Control")
+                    .setMessage(
+                        "Your phone screen is now mirroring.\n\n" +
+                        "If Android shows 'Restricted setting' in Accessibility:\n" +
+                        "1. Tap 'Open App Info'\n" +
+                        "2. Tap ⋮ (top-right) -> 'Allow restricted settings'\n" +
+                        "3. Return to Accessibility -> turn ON 'Sigma Remote Control'."
+                    )
+                    .setPositiveButton("Open App Info") { _, _ ->
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    .setNeutralButton("Accessibility") { _, _ ->
                         try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Throwable) {}
                     }
                     .setNegativeButton("View Only", null)

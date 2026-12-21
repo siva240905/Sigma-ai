@@ -114,9 +114,15 @@ async function pollStatus() {
     if (st.accessibility) {
       ctrlPill.textContent = 'TOUCH READY';
       ctrlPill.className = 'pill live';
+      ctrlPill.title = '';
+    } else if (st.adbReady) {
+      ctrlPill.textContent = 'ADB TOUCH';
+      ctrlPill.className = 'pill live';
+      ctrlPill.title = 'Controlling phone via ADB';
     } else {
       ctrlPill.textContent = 'VIEW ONLY';
-      ctrlPill.className = 'pill';
+      ctrlPill.className = 'pill warn';
+      ctrlPill.title = 'Phone App info -> 3 dots -> Allow restricted settings -> Accessibility -> Sigma Remote Control';
     }
   } catch {}
 }

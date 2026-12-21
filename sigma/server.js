@@ -156,6 +156,65 @@ const phoneMirror = { frame: null, width: 1080, height: 2400, accessibility: fal
 const phoneInputQueue = [];
 const phoneInputWaiters = [];
 
+function resolveAdbExe() {
+  const sdkAdb = path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk', 'platform-tools', 'adb.exe');
+  if (fs.existsSync(sdkAdb)) return sdkAdb;
+  return 'adb';
+}
+
+let cachedAdbCheck = { at: 0, ready: false };
+async function isAdbDeviceReady() {
+  const now = Date.now();
+  if (now - cachedAdbCheck.at < 3000) return cachedAdbCheck.ready;
+  try {
+    const { stdout } = await execFileAsync(resolveAdbExe(), ['devices'], { timeout: 2000, windowsHide: true });
+    const lines = String(stdout || '').split(/\r?\n/).slice(1);
+    const ready = lines.some((l) => /\tdevice\b/.test(l));
+    cachedAdbCheck = { at: now, ready };
+    return ready;
+  } catch {
+    cachedAdbCheck = { at: now, ready: false };
+    return false;
+  }
+}
+
+async function dispatchAdbMirrorInput(ev) {
+  const adb = resolveAdbExe();
+  const w = Number(phoneMirror.width || 1080);
+  const h = Number(phoneMirror.height || 2400);
+  const type = String(ev.type || '').toLowerCase();
+  let args = null;
+  if (type === 'tap') {
+    const px = Math.round(Math.max(0, Math.min(1, Number(ev.x || 0.5))) * w);
+    const py = Math.round(Math.max(0, Math.min(1, Number(ev.y || 0.5))) * h);
+    args = ['shell', 'input', 'tap', String(px), String(py)];
+  } else if (type === 'swipe') {
+    const x1 = Math.round(Math.max(0, Math.min(1, Number(ev.x1 || 0.5))) * w);
+    const y1 = Math.round(Math.max(0, Math.min(1, Number(ev.y1 || 0.7))) * h);
+    const x2 = Math.round(Math.max(0, Math.min(1, Number(ev.x2 || 0.5))) * w);
+    const y2 = Math.round(Math.max(0, Math.min(1, Number(ev.y2 || 0.3))) * h);
+    const dur = Math.round(Math.max(100, Math.min(1200, Number(ev.durationMs || 280))));
+    args = ['shell', 'input', 'swipe', String(x1), String(y1), String(x2), String(y2), String(dur)];
+  } else if (type === 'back') args = ['shell', 'input', 'keyevent', '4'];
+  else if (type === 'home') args = ['shell', 'input', 'keyevent', '3'];
+  else if (type === 'recents') args = ['shell', 'input', 'keyevent', '187'];
+  else if (type === 'notifications') args = ['shell', 'cmd', 'statusbar', 'expand-notifications'];
+  else if (type === 'vol_up') args = ['shell', 'input', 'keyevent', '24'];
+  else if (type === 'vol_down') args = ['shell', 'input', 'keyevent', '25'];
+  else if (type === 'backspace') args = ['shell', 'input', 'keyevent', '67'];
+  else if (type === 'text' && ev.text) {
+    const safe = String(ev.text).replace(/(["'\\$`!&|;()<>*?~\s])/g, '\\$1');
+    args = ['shell', 'input', 'text', safe];
+  }
+  if (!args) return false;
+  try {
+    await execFileAsync(adb, args, { timeout: 2500, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function flushPhoneInputWaiters() {
   if (!phoneInputQueue.length || !phoneInputWaiters.length) return;
   const events = phoneInputQueue.splice(0, phoneInputQueue.length);
@@ -619,11 +678,13 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/phone/mirror/status' && req.method === 'GET') {
       const ageMs = phoneMirror.updatedAt ? Date.now() - phoneMirror.updatedAt : -1;
+      const adbReady = await isAdbDeviceReady();
       return sendJson(res, 200, {
         active: Boolean(phoneMirror.frame && ageMs >= 0 && ageMs < 4000),
         width: phoneMirror.width,
         height: phoneMirror.height,
         accessibility: phoneMirror.accessibility,
+        adbReady,
         ageMs
       });
     }
@@ -631,12 +692,17 @@ async function handleRequest(req, res) {
     if (pathname === '/api/phone/input' && req.method === 'POST') {
       const body = await readBody(req);
       if (body && body.type) {
-        phoneInputQueue.push({ ...body, at: Date.now() });
-        if (phoneInputQueue.length > 32) phoneInputQueue.shift();
-        if (String(body.type) === 'stop') {
+        const t = String(body.type);
+        if (t === 'stop') {
           phoneMirror.frame = null;
           phoneMirror.updatedAt = 0;
         }
+        const canUseAdb = !phoneMirror.accessibility && t !== 'stop' && (await isAdbDeviceReady());
+        if (canUseAdb && (await dispatchAdbMirrorInput(body))) {
+          return sendJson(res, 200, { ok: true, via: 'adb' });
+        }
+        phoneInputQueue.push({ ...body, at: Date.now() });
+        if (phoneInputQueue.length > 32) phoneInputQueue.shift();
         flushPhoneInputWaiters();
       }
       return sendJson(res, 200, { ok: true });
