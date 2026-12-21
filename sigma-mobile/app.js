@@ -146,7 +146,20 @@ function hasNativeBridge() {
   return Boolean(window.SigmaNative && typeof window.SigmaNative.isNativeApp === 'function' && window.SigmaNative.isNativeApp());
 }
 
+function syncNativeConfig() {
+  if (!hasNativeBridge() || typeof window.SigmaNative.syncConfig !== 'function') return;
+  try {
+    window.SigmaNative.syncConfig(
+      JSON.stringify({
+        settings: getMobileSettings(),
+        contacts: getContacts().slice(0, 250)
+      })
+    );
+  } catch {}
+}
+
 let pendingNativeTtsDone = null;
+let nativeTtsWatchdog = null;
 
 function speak(text, onDone = null) {
   const s = getMobileSettings();
@@ -161,7 +174,12 @@ function speak(text, onDone = null) {
     isSpeaking = true;
     muteUntil = Date.now() + 9000;
     setOrb('speaking', 'SPEAKING');
-    pendingNativeTtsDone = () => {
+    if (nativeTtsWatchdog) clearTimeout(nativeTtsWatchdog);
+    const finishNativeTts = () => {
+      if (nativeTtsWatchdog) {
+        clearTimeout(nativeTtsWatchdog);
+        nativeTtsWatchdog = null;
+      }
       pendingNativeTtsDone = null;
       isSpeaking = false;
       muteUntil = Date.now() + 350;
@@ -169,9 +187,14 @@ function speak(text, onDone = null) {
       if (onDone) onDone();
       else resumeMobileWake();
     };
+    pendingNativeTtsDone = finishNativeTts;
     window.__onNativeTtsEnd = () => {
       if (pendingNativeTtsDone) pendingNativeTtsDone();
     };
+    nativeTtsWatchdog = setTimeout(
+      finishNativeTts,
+      Math.max(4500, Math.min(24000, String(text || '').length * 95))
+    );
     window.SigmaNative.speak(String(text || ''));
     return;
   }
@@ -1089,6 +1112,7 @@ function startCommandListening() {
 }
 
 function initVoice() {
+  if (hasNativeBridge()) return;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) return;
   recognition = new SR();
@@ -1438,6 +1462,7 @@ setupForm.addEventListener('submit', (e) => {
     gistToken: gistTokenInput.value.trim()
   });
   updateHeaderUi();
+  syncNativeConfig();
   initCloudBrain({ pullFull: true });
   connectPcBridge();
   setupModal.classList.add('hidden');
@@ -1494,7 +1519,8 @@ if ('serviceWorker' in navigator) {
 initVoices();
 initVoice();
 updateHeaderUi();
-initCloudBrain({ pullFull: true });
+syncNativeConfig();
+initCloudBrain({ pullFull: true }).then(() => syncNativeConfig()).catch(() => {});
 connectPcBridge();
 
 const launchParams = new URLSearchParams(window.location.search);

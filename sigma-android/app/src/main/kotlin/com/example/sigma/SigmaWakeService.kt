@@ -37,16 +37,36 @@ class SigmaWakeService : Service() {
         const val KEY_BG_ENABLED = "bg_enabled"
         const val KEY_CLAP_ENABLED = "clap_enabled"
         @Volatile var isRunning: Boolean = false
+        @Volatile var recorderReleased: Boolean = true
+        @Volatile private var activeInstance: SigmaWakeService? = null
+
+        fun pauseMicAndAwaitRelease(timeoutMs: Long = 400L) {
+            val inst = activeInstance ?: return
+            inst.pauseMicNow()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!recorderReleased && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(15L) } catch (_: Throwable) { break }
+            }
+        }
     }
 
     @Volatile private var listeningLoopActive = false
     @Volatile private var micPausedForSpeech = false
+    @Volatile private var activeRecorder: AudioRecord? = null
     private var workerThread: Thread? = null
+
+    private fun pauseMicNow() {
+        micPausedForSpeech = true
+        listeningLoopActive = false
+        try { activeRecorder?.stop() } catch (_: Throwable) {}
+        workerThread?.interrupt()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         isRunning = true
         createNotificationChannel()
     }
@@ -60,9 +80,7 @@ class SigmaWakeService : Service() {
         }
 
         if (intent?.action == ACTION_PAUSE_MIC) {
-            micPausedForSpeech = true
-            listeningLoopActive = false
-            workerThread?.interrupt()
+            pauseMicNow()
             workerThread = null
             return START_STICKY
         }
@@ -96,8 +114,10 @@ class SigmaWakeService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         isRunning = false
         listeningLoopActive = false
+        try { activeRecorder?.stop() } catch (_: Throwable) {}
         workerThread?.interrupt()
         workerThread = null
         super.onDestroy()
@@ -177,6 +197,7 @@ class SigmaWakeService : Service() {
             ).coerceAtLeast(2048)
 
             var recorder: AudioRecord? = null
+            recorderReleased = false
             try {
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -185,6 +206,7 @@ class SigmaWakeService : Service() {
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf
                 )
+                activeRecorder = recorder
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                     listeningLoopActive = false
                     return@Thread
@@ -198,7 +220,8 @@ class SigmaWakeService : Service() {
                 while (listeningLoopActive && !Thread.currentThread().isInterrupted) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read <= 0) {
-                        Thread.sleep(60)
+                        if (!listeningLoopActive) break
+                        Thread.sleep(50)
                         continue
                     }
                     var peak = 0
@@ -226,8 +249,10 @@ class SigmaWakeService : Service() {
                 }
             } catch (_: Throwable) {
             } finally {
+                if (activeRecorder === recorder) activeRecorder = null
                 try { recorder?.stop() } catch (_: Throwable) {}
                 try { recorder?.release() } catch (_: Throwable) {}
+                recorderReleased = true
                 listeningLoopActive = false
             }
         }.apply {

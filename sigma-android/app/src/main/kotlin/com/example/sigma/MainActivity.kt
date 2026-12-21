@@ -14,6 +14,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
@@ -81,6 +83,9 @@ class MainActivity : ComponentActivity() {
     private var isRecognizing = false
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var finalUtteranceId: String = ""
+    private var pendingTtsText: String = ""
+    private var ttsFocusRequest: AudioFocusRequest? = null
 
     private val voiceIntentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -181,26 +186,152 @@ class MainActivity : ComponentActivity() {
             tts?.stop()
             tts?.shutdown()
         } catch (_: Throwable) {}
+        abandonTtsAudioFocus()
         tts = null
         resumeWakeMic()
         super.onDestroy()
+    }
+
+    private fun requestTtsAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .build()
+                ttsFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun abandonTtsAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ttsFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                ttsFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun splitSpeechChunks(text: String, maxLen: Int = 200): List<String> {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.length <= maxLen) return listOf(clean)
+        val sentences = clean.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }
+        val out = mutableListOf<String>()
+        val buf = StringBuilder()
+        for (s in sentences) {
+            if (s.length > maxLen) {
+                if (buf.isNotEmpty()) {
+                    out.add(buf.toString().trim())
+                    buf.setLength(0)
+                }
+                var idx = 0
+                while (idx < s.length) {
+                    val end = (idx + maxLen).coerceAtMost(s.length)
+                    val splitAt = if (end < s.length) s.lastIndexOf(' ', end).let { if (it > idx + 40) it else end } else end
+                    out.add(s.substring(idx, splitAt).trim())
+                    idx = splitAt
+                }
+            } else if (buf.length + s.length + 1 > maxLen) {
+                out.add(buf.toString().trim())
+                buf.setLength(0)
+                buf.append(s)
+            } else {
+                if (buf.isNotEmpty()) buf.append(' ')
+                buf.append(s)
+            }
+        }
+        if (buf.isNotEmpty()) out.add(buf.toString().trim())
+        return out.filter { it.isNotBlank() }
+    }
+
+    private fun speakNativeText(raw: String) {
+        val clean = raw
+            .replace(Regex("https?://\\S+"), "link")
+            .replace(Regex("[*_`#]"), "")
+            .trim()
+            .take(1200)
+        if (clean.isBlank()) {
+            evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();")
+            return
+        }
+        if (!ttsReady || tts == null) {
+            pendingTtsText = clean
+            webView.postDelayed({
+                if (!ttsReady && pendingTtsText.isNotEmpty()) {
+                    pendingTtsText = ""
+                    evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();")
+                }
+            }, 3000L)
+            return
+        }
+        runOnUiThread {
+            if (isRecognizing) {
+                try { speechRecognizer?.cancel() } catch (_: Throwable) {}
+                isRecognizing = false
+            }
+            requestTtsAudioFocus()
+            val chunks = splitSpeechChunks(clean)
+            val stamp = System.currentTimeMillis()
+            finalUtteranceId = "sigma_${stamp}_${chunks.lastIndex}"
+            chunks.forEachIndexed { idx, part ->
+                val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val uid = "sigma_${stamp}_$idx"
+                tts?.speak(part, mode, null, uid)
+            }
+        }
     }
 
     private fun initTts() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 ttsReady = true
-                try { tts?.language = Locale.US } catch (_: Throwable) {}
+                try {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                    tts?.setAudioAttributes(attrs)
+                    tts?.language = Locale.US
+                    tts?.setSpeechRate(1.02f)
+                } catch (_: Throwable) {}
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
-                        runOnUiThread { evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();") }
+                        if (utteranceId == finalUtteranceId || finalUtteranceId.isEmpty()) {
+                            runOnUiThread {
+                                abandonTtsAudioFocus()
+                                evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();")
+                            }
+                        }
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        runOnUiThread { evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();") }
+                        if (utteranceId == finalUtteranceId || finalUtteranceId.isEmpty()) {
+                            runOnUiThread {
+                                abandonTtsAudioFocus()
+                                evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();")
+                            }
+                        }
                     }
                 })
+                if (pendingTtsText.isNotBlank()) {
+                    val queued = pendingTtsText
+                    pendingTtsText = ""
+                    speakNativeText(queued)
+                }
             }
         }
     }
@@ -273,83 +404,94 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startNativeSpeechInternal() {
-        runOnUiThread {
-            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-            if (!hasMic) {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            runOnUiThread {
                 pendingVoiceStart = true
                 requestRuntimePermissions()
-                return@runOnUiThread
             }
+            return
+        }
 
-            pauseWakeMic()
+        try { tts?.stop() } catch (_: Throwable) {}
+        abandonTtsAudioFocus()
 
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                launchSystemVoicePopup()
-                return@runOnUiThread
-            }
+        Thread {
+            SigmaWakeService.pauseMicAndAwaitRelease(420L)
+            runOnUiThread { beginSpeechRecognitionSession() }
+        }.start()
+    }
 
-            try {
-                speechRecognizer?.destroy()
-                val sr = SpeechRecognizer.createSpeechRecognizer(this)
-                speechRecognizer = sr
-                sr.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        isRecognizing = true
-                        evalJs("window.__onNativeSpeechReady && window.__onNativeSpeechReady();")
-                    }
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
-                    override fun onError(error: Int) {
-                        isRecognizing = false
-                        resumeWakeMic()
-                        val msg = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio error"
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission denied"
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error"
-                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard"
-                            SpeechRecognizer.ERROR_CLIENT -> {
-                                launchSystemVoicePopup()
-                                return
-                            }
-                            else -> "Speech error ($error)"
-                        }
-                        evalJs("window.__onNativeSpeechError && window.__onNativeSpeechError(${JSONObject.quote(msg)});")
-                    }
-                    override fun onResults(results: Bundle?) {
-                        isRecognizing = false
-                        resumeWakeMic()
-                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()?.trim().orEmpty()
-                        if (text.isNotEmpty()) {
-                            evalJs("window.__onNativeSpeechResult && window.__onNativeSpeechResult(${JSONObject.quote(text)}, true);")
-                        } else {
-                            evalJs("window.__onNativeSpeechEnd && window.__onNativeSpeechEnd();")
-                        }
-                    }
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()?.trim().orEmpty()
-                        if (text.isNotEmpty()) {
-                            evalJs("window.__onNativeSpeechResult && window.__onNativeSpeechResult(${JSONObject.quote(text)}, false);")
-                        }
-                    }
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
+    private fun beginSpeechRecognitionSession() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            launchSystemVoicePopup()
+            return
+        }
 
-                val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        try {
+            speechRecognizer?.destroy()
+            val sr = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isRecognizing = true
+                    evalJs("window.__onNativeSpeechReady && window.__onNativeSpeechReady();")
                 }
-                sr.startListening(recIntent)
-            } catch (_: Throwable) {
-                isRecognizing = false
-                launchSystemVoicePopup()
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onError(error: Int) {
+                    isRecognizing = false
+                    resumeWakeMic()
+                    val msg = when (error) {
+                        SpeechRecognizer.ERROR_AUDIO -> "Audio error"
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission denied"
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error"
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard"
+                        SpeechRecognizer.ERROR_CLIENT -> {
+                            launchSystemVoicePopup()
+                            return
+                        }
+                        else -> "Speech error ($error)"
+                    }
+                    evalJs("window.__onNativeSpeechError && window.__onNativeSpeechError(${JSONObject.quote(msg)});")
+                }
+                override fun onResults(results: Bundle?) {
+                    isRecognizing = false
+                    resumeWakeMic()
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        evalJs("window.__onNativeSpeechResult && window.__onNativeSpeechResult(${JSONObject.quote(text)}, true);")
+                    } else {
+                        evalJs("window.__onNativeSpeechEnd && window.__onNativeSpeechEnd();")
+                    }
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        evalJs("window.__onNativeSpeechResult && window.__onNativeSpeechResult(${JSONObject.quote(text)}, false);")
+                    }
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 4000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             }
+            sr.startListening(recIntent)
+        } catch (_: Throwable) {
+            isRecognizing = false
+            launchSystemVoicePopup()
         }
     }
 
@@ -589,18 +731,23 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun syncConfig(json: String) {
+            try {
+                SigmaHeadlessEngine.saveSyncedConfig(this@MainActivity, json)
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
         fun speak(text: String) {
-            if (!ttsReady || text.isBlank()) {
-                evalJs("window.__onNativeTtsEnd && window.__onNativeTtsEnd();")
-                return
-            }
-            val clean = text.replace(Regex("https?://\\S+"), "link").replace(Regex("[*_`#]"), "").trim().take(900)
-            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "sigma_${System.currentTimeMillis()}")
+            speakNativeText(text)
         }
 
         @JavascriptInterface
         fun stopSpeaking() {
+            pendingTtsText = ""
+            finalUtteranceId = ""
             try { tts?.stop() } catch (_: Throwable) {}
+            abandonTtsAudioFocus()
         }
 
         @JavascriptInterface
