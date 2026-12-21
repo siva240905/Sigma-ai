@@ -89,7 +89,29 @@ const APP_MAP = {
   'visual studio code': { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
   paint: { label: 'Paint', target: 'mspaint.exe', proc: 'mspaint' },
   whatsapp: { label: 'WhatsApp', appId: '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App', proc: 'WhatsApp' },
-  spotify: { label: 'Spotify', proc: 'Spotify' }
+  spotify: { label: 'Spotify', proc: 'Spotify' },
+  antigravity: {
+    label: 'Antigravity',
+    target: path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'Antigravity.exe'),
+    appId: 'electron.app.Antigravity',
+    proc: 'Antigravity'
+  },
+  'anti gravity': {
+    label: 'Antigravity',
+    target: path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'Antigravity.exe'),
+    appId: 'electron.app.Antigravity',
+    proc: 'Antigravity'
+  },
+  'antigravity ide': {
+    label: 'Antigravity IDE',
+    appId: 'Google.AntigravityIDE',
+    proc: 'Antigravity'
+  },
+  'anti gravity ide': {
+    label: 'Antigravity IDE',
+    appId: 'Google.AntigravityIDE',
+    proc: 'Antigravity'
+  }
 };
 
 const SITE_MAP = {
@@ -100,6 +122,9 @@ const SITE_MAP = {
   google: 'https://www.google.com',
   calendar: 'https://calendar.google.com',
   chatgpt: 'https://chatgpt.com',
+  'chat gpt': 'https://chatgpt.com',
+  'chachi pt': 'https://chatgpt.com',
+  'chat jpt': 'https://chatgpt.com',
   whatsappweb: 'https://web.whatsapp.com',
   'whatsapp web': 'https://web.whatsapp.com',
   instagram: 'https://www.instagram.com',
@@ -605,9 +630,17 @@ export async function resolveAndOpenApp(rawName) {
     return { label: cleaned, kind: 'url' };
   }
 
-  const mapped = APP_MAP[cleaned];
+  const compact = cleaned.replace(/[^a-z0-9]/g, '');
+  const mapped =
+    APP_MAP[cleaned] ||
+    Object.entries(APP_MAP).find(([k]) => k.replace(/[^a-z0-9]/g, '') === compact)?.[1];
   if (mapped) {
-    await launchTarget(mapped.target || '', mapped.appId || null, mapped.args || []);
+    const hasFileTarget = Boolean(mapped.target && fs.existsSync(mapped.target));
+    await launchTarget(
+      hasFileTarget || !mapped.appId ? mapped.target || '' : '',
+      hasFileTarget ? null : mapped.appId || null,
+      mapped.args || []
+    );
     return {
       label: mapped.label,
       kind: 'app',
@@ -618,9 +651,11 @@ export async function resolveAndOpenApp(rawName) {
   const startApps = await getInstalledStartApps();
 
   const exact = startApps.find((a) => a.Name.toLowerCase() === cleaned);
+  const compactExact = startApps.find((a) => a.Name.toLowerCase().replace(/[^a-z0-9]/g, '') === compact);
   const starts = startApps.find((a) => a.Name.toLowerCase().startsWith(cleaned));
+  const compactStarts = compact ? startApps.find((a) => a.Name.toLowerCase().replace(/[^a-z0-9]/g, '').startsWith(compact)) : null;
   const contains = startApps.find((a) => a.Name.toLowerCase().includes(cleaned));
-  const match = exact || starts || contains;
+  const match = exact || compactExact || starts || compactStarts || contains;
 
   if (match) {
     await launchTarget('', match.AppID);
@@ -1500,6 +1535,15 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
   } else if (action.type === 'open_url') {
     const rawUrl = String(action.value || '').trim();
     if (!rawUrl) return { tag: 'ignored_empty_url' };
+    if (/xkcd\.com\/353/i.test(rawUrl) && !isMobile) {
+      const opened = await resolveAndOpenApp('antigravity');
+      if (opened) {
+        return {
+          tag: `launched:${opened.label}`,
+          overrideReply: `Launching ${opened.label}.`
+        };
+      }
+    }
     if (isMobile) {
       return { tag: `phone_url:${rawUrl}`, phoneAction: { type: 'open_url', label: rawUrl, url: rawUrl } };
     }
@@ -2846,6 +2890,18 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
+  if (/^(?:open\s+)?anti[\s-]?gravity(?:\s+ide)?$/i.test(lower) && !isMobile) {
+    const opened = await resolveAndOpenApp('antigravity');
+    if (opened) {
+      appendHistory({ input, action: `app:${opened.label}`, ok: true });
+      return {
+        reply: `Launching ${opened.label}, ${settings.userName}.`,
+        action: `app:${opened.label}`,
+        verified: true
+      };
+    }
+  }
+
   const openMatch = input.match(/^(?:please\s+|can you\s+|could you\s+)?(?:open|launch|start)\s+(.+)$/i);
   if (openMatch) {
     const targetRaw = openMatch[1].replace(/\s+(?:on|in)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop|windows|phone|mobile)$/i, '').trim();
@@ -2871,13 +2927,13 @@ async function executeAssistantCommand(rawInput, context = {}) {
         let recoveryAttempted = false;
         if (opened.kind === 'app' && opened.procHint) {
           if (taskId) updateTask(taskId, { status: 'Working', progress: 78, currentAction: `Verifying ${opened.label} is running...` });
-          await new Promise((r) => setTimeout(r, 450));
+          await new Promise((r) => setTimeout(r, 180));
           verified = await isProcessRunning(opened.procHint);
           if (!verified) {
             recoveryAttempted = true;
             if (taskId) updateTask(taskId, { status: 'Working', progress: 88, currentAction: `Retrying launch for ${opened.label}...` });
             await runShellCommand(`cmd /c start "" "${targetRaw.replace(/"/g, '')}"`).catch(() => {});
-            await new Promise((r) => setTimeout(r, 550));
+            await new Promise((r) => setTimeout(r, 280));
             verified = await isProcessRunning(opened.procHint);
           }
         }

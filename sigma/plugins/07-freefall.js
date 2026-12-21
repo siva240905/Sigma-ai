@@ -244,7 +244,7 @@ export default {
 
     // 2. Instant Scroll & 15s Repeat
     const scrollMatch = lower.match(
-      /^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,2})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+lot|more))?$/
+      /^scroll(?:\s+(up|down))?(?:\s+(?:by\s+)?(\d{1,2})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+lot|more))?$/
     );
     const pageScrollMatch = lower.match(/^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(half|a|one|two|three|\d{1,2})\s+(?:full\s+|whole\s+)?(?:page|screen)s?$/) ||
       lower.match(/^page\s+(up|down)$/);
@@ -253,7 +253,7 @@ export default {
       let dir = 'down';
       let notches = 4;
       if (scrollMatch) {
-        dir = scrollMatch[1];
+        dir = scrollMatch[1] || 'down';
         if (scrollMatch[2]) notches = Math.max(1, Math.min(30, Number(scrollMatch[2])));
         else if (scrollMatch[3]?.includes('lot')) notches = 9;
         else if (scrollMatch[3]) notches = 2;

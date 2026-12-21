@@ -437,8 +437,8 @@ async function handleRequest(req, res) {
         return sendJson(res, 200, { ok: true, alreadyActive: true });
       }
       const cur = getSettings();
-      sendJson(res, 200, { ok: true, activating: true });
       const firstGreeting = cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
+      sendJson(res, 200, { ok: true, activating: true, needsGreeting: Boolean(firstGreeting) });
       if (firstGreeting) {
         broadcastSse('abort_wake', { timestamp: Date.now() });
         const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
@@ -447,7 +447,9 @@ async function handleRequest(req, res) {
       lastOrbTelemetry.state = 'listening';
       lastOrbTelemetry.detail = 'LISTENING';
       runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
-      broadcastSse('listen_command', { timestamp: Date.now() });
+      if (!body.fast || firstGreeting) {
+        broadcastSse('listen_command', { timestamp: Date.now() });
+      }
       return;
     }
 

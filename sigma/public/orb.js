@@ -74,25 +74,56 @@ function setWaitingForServer(active) {
   }
 }
 
-function triggerBridgeWakeOnly() {
+async function triggerBridgeWakeOnly() {
   clearWakeFlushTimer();
   const now = Date.now();
-  if (now - lastWakeTriggerAt < 1600) return;
+  if (now - lastWakeTriggerAt < 1200) return;
   lastWakeTriggerAt = now;
+
+  // Immediate visual feedback + fast path once daily greeting has already played
+  playChime();
+  setOrbState('listening', 'LISTENING');
+  const today = new Date().toDateString();
+  const alreadyGreetedLocally = standaloneGreetedDay === today;
+
+  if (alreadyGreetedLocally) {
+    setWaitingForServer(false);
+    startCommandListening(25);
+    fetch('/api/overlay/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'voice', fast: true })
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.needsGreeting) {
+          setWaitingForServer(true);
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
   setWaitingForServer(true);
   desiredMode = 'idle';
   activeMode = 'idle';
   clearCommandTimer();
   intentionalAbort = true;
   try { recognition.abort(); } catch {}
-  fetch('/api/overlay/activate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'voice' })
-  }).catch(() => {
+  try {
+    const res = await api('/api/overlay/activate', {
+      method: 'POST',
+      body: JSON.stringify({ source: 'voice', fast: true })
+    });
+    standaloneGreetedDay = today;
+    if (!res?.needsGreeting) {
+      setWaitingForServer(false);
+      startCommandListening(25);
+    }
+  } catch {
     setWaitingForServer(false);
-    startCommandListening();
-  });
+    startCommandListening(25);
+  }
 }
 
 function clearCommandTimer() {
@@ -319,7 +350,7 @@ async function runCommand(text) {
   }
 }
 
-function scheduleModeTransition(delayMs = 150) {
+function scheduleModeTransition(delayMs = 45) {
   if (transitionTimer) clearTimeout(transitionTimer);
   transitionTimer = setTimeout(() => {
     transitionTimer = null;
@@ -403,7 +434,7 @@ function initVoice() {
     if (isSpeaking || window.speechSynthesis?.speaking) return;
     if (activeMode !== 'command' && Date.now() < muteUntil) return;
 
-    const wakeRx = /\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+(?:sigma|cigma|sagma|stigma|seagma|signal)|(?:hey|hi|ok|okay|yo|hello)?\s*sigma)\b/i;
+    const wakeRx = /\b(?:(?:hey|hi|ok|okay|yo|hello|a|say|face)\s+(?:sigma|cigma|sagma|stigma|seagma|signal|cinema)|(?:hey|hi|ok|okay|yo|hello)?\s*sigma)\b/i;
 
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const seg = e.results[i];
@@ -415,7 +446,7 @@ function initVoice() {
           // Fast interim flush if user spoke bare "Hey Sigma" and paused
           if (wakeRx.test(trimmed)) {
             const afterInterim = trimmed
-              .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal)[\s,.:-]*/i, '')
+              .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a|say|face)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal|cinema)[\s,.:-]*/i, '')
               .trim();
             if (!afterInterim) {
               clearWakeFlushTimer();
@@ -434,7 +465,7 @@ function initVoice() {
                     }
                   }
                 }
-              }, 1050);
+              }, 260);
             } else {
               clearWakeFlushTimer();
             }
@@ -444,14 +475,14 @@ function initVoice() {
 
         clearWakeFlushTimer();
         const conf = typeof seg[0]?.confidence === 'number' ? seg[0].confidence : 1;
-        if (conf > 0 && conf < 0.42) continue;
+        if (conf > 0 && conf < 0.35) continue;
         if (!wakeRx.test(trimmed)) continue;
-        if (Date.now() - lastWakeTriggerAt < 1600) return;
+        if (Date.now() - lastWakeTriggerAt < 1200) return;
 
         postOrbTelemetry({ lastEvent: `wake:${trimmed.slice(0, 40)}` });
         if (!isBridgeMode) bringOrbFront(true);
         const afterWake = trimmed
-          .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal)[\s,.:-]*/i, '')
+          .replace(/^.*?\b(?:(?:hey|hi|ok|okay|yo|hello|a|say|face)\s+)?(?:sigma|cigma|sagma|stigma|seagma|signal|cinema)[\s,.:-]*/i, '')
           .trim();
         if (
           !afterWake ||
@@ -520,13 +551,13 @@ function initVoice() {
       if (intentionalAbort) {
         intentionalAbort = false;
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(160);
+        scheduleModeTransition(45);
         return;
       }
       if (lastRecognitionError === 'aborted' && commandAbortedRetries < 3) {
         commandAbortedRetries += 1;
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(160);
+        scheduleModeTransition(45);
         return;
       }
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
@@ -547,7 +578,7 @@ function initVoice() {
   };
 }
 
-function startCommandListening() {
+function startCommandListening(startDelayMs = 15) {
   if (!recognition) return;
   muteUntil = 0;
   commandAbortedRetries = 0;
@@ -559,7 +590,7 @@ function startCommandListening() {
     try { recognition.abort(); } catch {}
     return;
   }
-  scheduleModeTransition(20);
+  scheduleModeTransition(startDelayMs);
 }
 
 function activateVoice() {
