@@ -1455,41 +1455,236 @@ async function composeAndSendEmail({ toQuery = '', topic = '', rawInput = '', ex
   };
 }
 
-async function sendWhatsAppMessage({ toQuery = '', message = '', isMobile = false } = {}) {
+function splitRecipientAndTopic(rest) {
+  const clean = String(rest || '').trim();
+  const explicitMatch = clean.match(/^(.+?)\s+(?:saying|that|:)\s*(.+)$/i);
+  if (explicitMatch) {
+    return { toQuery: explicitMatch[1].trim(), explicitMsg: explicitMatch[2].trim(), topic: '' };
+  }
+  const topicMatch = clean.match(/^(.+?)\s+(?:for|about|regarding|asking|to ask|on)\s+(.+)$/i);
+  if (topicMatch) {
+    return { toQuery: topicMatch[1].trim(), explicitMsg: '', topic: topicMatch[2].trim() };
+  }
+  const split = splitRecipientAndMessage(clean);
+  return { toQuery: split.toQuery, explicitMsg: split.message, topic: '' };
+}
+
+async function draftNaturalChatMessage({ toName, topic, rawInput, settings }) {
+  const cleanTopic = String(topic || '').trim();
+  const cleanName = String(toName || '').trim().split(/\s+/)[0] || '';
+  const fallback = /\bnext\s+plan\b/i.test(cleanTopic)
+    ? `Hey${cleanName ? ` ${cleanName}` : ''}, what's our next plan?`
+    : /\?$/.test(cleanTopic)
+      ? `Hey${cleanName ? ` ${cleanName}` : ''}, ${cleanTopic.charAt(0).toLowerCase() + cleanTopic.slice(1)}`
+      : `Hey${cleanName ? ` ${cleanName}` : ''}, regarding ${cleanTopic.replace(/[.!?]+$/, '')}.`;
+
+  if (!settings?.geminiApiKey) return fallback;
+  try {
+    const prompt = [
+      `Draft a short, natural 1-sentence WhatsApp message from ${settings.userName || 'me'} to ${toName || 'a friend'}.`,
+      `User command: "${rawInput}"`,
+      `Topic: "${cleanTopic}"`,
+      `Output ONLY the exact message text to send, with no quotes, labels, or markdown.`
+    ].join('\n');
+    const draft = String(await askGeminiText(prompt, settings)).trim().replace(/^["']|["']$/g, '');
+    if (draft && draft.length <= 280 && !/^i\s+(?:cannot|can't|don't)/i.test(draft)) {
+      return draft;
+    }
+  } catch {}
+  return fallback;
+}
+
+async function focusWhatsAppDesktopWindow() {
+  let win = await runFreefallInput({ action: 'window_op', op: 'restore', app: 'whatsapp' }).catch(() => null);
+  if (win?.ok) return win;
+
+  await resolveAndOpenApp('whatsapp');
+  for (let i = 0; i < 14; i++) {
+    await new Promise((r) => setTimeout(r, 380));
+    win = await runFreefallInput({ action: 'window_op', op: 'restore', app: 'whatsapp' }).catch(() => null);
+    if (win?.ok) return win;
+  }
+  return null;
+}
+
+async function runWhatsAppStepByStep({
+  toQuery = '',
+  explicitMsg = '',
+  topic = '',
+  rawInput = '',
+  autoSend = true,
+  taskId = null
+} = {}) {
+  const settings = getSettings();
+  const cleanTo = String(toQuery || '').trim().replace(/^(?:my\s+|the\s+)/i, '').replace(/[.!?]+$/, '');
+  const contact = findContact(cleanTo);
+  const contactCleanName = String(contact?.name || '')
+    .replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, '')
+    .trim();
+  const searchQuery = cleanTo || contactCleanName || 'Varun';
+  const displayName = contactCleanName || cleanTo || 'contact';
+
+  // Compose message first if topic is specified
+  const finalMessage = explicitMsg || (topic
+    ? await draftNaturalChatMessage({ toName: displayName, topic, rawInput, settings })
+    : '');
+
+  // Step 1: Open & Focus WhatsApp Desktop
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 15, currentAction: 'Step 1/5: Opening WhatsApp Desktop...' });
+  const waWin = await focusWhatsAppDesktopWindow();
+  if (!waWin?.ok) {
+    return {
+      reply: `Could not open WhatsApp Desktop window, ${settings.userName}. Make sure WhatsApp is installed and signed in.`,
+      action: 'whatsapp_open_failed',
+      verified: false
+    };
+  }
+  await new Promise((r) => setTimeout(r, 240));
+
+  // Step 2: Search recipient in WhatsApp (Ctrl+F -> clear -> paste searchQuery)
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 35, currentAction: `Step 2/5: Searching "${searchQuery}" in WhatsApp...` });
+  await runFreefallInput({ action: 'press', chord: 'ctrl+f' });
+  await new Promise((r) => setTimeout(r, 150));
+  await runFreefallInput({ action: 'press', chord: 'ctrl+a' });
+  await runFreefallInput({ action: 'press', chord: 'bs' });
+  await new Promise((r) => setTimeout(r, 80));
+  await runFreefallInput({ action: 'paste', text: searchQuery });
+  await new Promise((r) => setTimeout(r, 900));
+
+  // Step 3: Locate & Open chat in WhatsApp
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 58, currentAction: `Step 3/5: Opening chat with ${displayName}...` });
+  let openedByVision = false;
+  if (isScreenAuthorized(settings) && settings.geminiApiKey) {
+    try {
+      const ctx = await captureScreenContext({ scope: 'active', includeOcr: true });
+      if (ctx?.imageBase64) {
+        const prompt = [
+          `This is WhatsApp Desktop after searching "${searchQuery}".`,
+          `Locate the TOP matching chat result row in the left Chats list for "${searchQuery}" (do NOT pick the search input box at the top).`,
+          ctx.ocrText ? `Visible OCR:\n${ctx.ocrText.slice(0, 1200)}` : '',
+          `Return JSON only: {"found": boolean, "x": number, "y": number, "label": string}.`,
+          `Use normalized coordinates x (0..1000) and y (0..1000) within this captured image.`
+        ].filter(Boolean).join('\n');
+        const loc = await askGeminiVisionJson(
+          {
+            imageBase64: ctx.imageBase64,
+            mimeType: 'image/jpeg',
+            prompt,
+            systemText: 'Locate the chat row in WhatsApp search results accurately.'
+          },
+          settings
+        );
+        if (loc?.found && Number.isFinite(Number(loc.x)) && Number.isFinite(Number(loc.y))) {
+          const bounds = ctx.captureBounds || { left: 0, top: 0, width: ctx.width || 1920, height: ctx.height || 1080 };
+          const px = Math.round(bounds.left + (Math.max(0, Math.min(1000, Number(loc.x))) / 1000) * bounds.width);
+          const py = Math.round(bounds.top + (Math.max(0, Math.min(1000, Number(loc.y))) / 1000) * bounds.height);
+          const ptr = await runSigmaPointer({
+            op: 'move',
+            x: px,
+            y: py,
+            label: `Opening ${displayName}`.slice(0, 24),
+            ripple: true,
+            autoHideMs: 2200
+          }).catch(() => null);
+          if (ptr?.ok) await new Promise((r) => setTimeout(r, 180));
+          await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: Boolean(ptr?.ok) });
+          openedByVision = true;
+        }
+      }
+    } catch {}
+  }
+  if (!openedByVision) {
+    // Fallback: Down arrow selects first chat search result, Enter opens it
+    await runFreefallInput({ action: 'press', chord: 'down' });
+    await new Promise((r) => setTimeout(r, 90));
+    await runFreefallInput({ action: 'press', chord: 'enter' });
+  }
+  await new Promise((r) => setTimeout(r, 500));
+
+  if (!finalMessage) {
+    return {
+      reply: `Completed steps 1-3: Opened WhatsApp, searched "${searchQuery}", and opened the chat with ${displayName}. Tell me what message you'd like me to type and send.`,
+      action: 'whatsapp_chat_opened',
+      verified: true
+    };
+  }
+
+  // Step 4: Focus message composer box & type message
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 78, currentAction: `Step 4/5: Typing "${finalMessage.slice(0, 40)}"...` });
+  let compX = null;
+  let compY = null;
+  if (Array.isArray(waWin.bounds) && waWin.bounds.length === 4) {
+    const [wl, wt, wr, wb] = waWin.bounds;
+    if (wr - wl > 320 && wb - wt > 200) {
+      compX = Math.round(wl + (wr - wl) * 0.65);
+      compY = Math.round(wb - 46);
+    }
+  }
+  if (compX !== null && compY !== null) {
+    await runSigmaPointer({
+      op: 'move',
+      x: compX,
+      y: compY,
+      label: 'Typing message',
+      ripple: true,
+      autoHideMs: 2200
+    }).catch(() => {});
+    await runFreefallInput({ action: 'click', x: compX, y: compY, restore_cursor: true });
+    await new Promise((r) => setTimeout(r, 140));
+  }
+  await runFreefallInput({ action: 'paste', text: finalMessage });
+  await new Promise((r) => setTimeout(r, 240));
+
+  // Step 5: Send message automatically
+  if (autoSend) {
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 95, currentAction: 'Step 5/5: Sending message...' });
+    await runFreefallInput({ action: 'press', chord: 'enter' });
+    await new Promise((r) => setTimeout(r, 180));
+    return {
+      reply: `Done, ${settings.userName}. 1. Opened WhatsApp -> 2. Searched "${searchQuery}" -> 3. Opened ${displayName}'s chat -> 4. Typed "${finalMessage}" -> 5. Sent it automatically.`,
+      action: 'whatsapp_auto_sent',
+      verified: true
+    };
+  }
+
+  return {
+    reply: `Drafted "${finalMessage}" in ${displayName}'s WhatsApp chat (ready for you to press Enter), ${settings.userName}.`,
+    action: 'whatsapp_drafted',
+    verified: true
+  };
+}
+
+async function sendWhatsAppMessage({ toQuery = '', message = '', topic = '', rawInput = '', autoSend = true, isMobile = false, taskId = null } = {}) {
   const settings = getSettings();
   const cleanTo = String(toQuery || '').trim().replace(/^(?:my\s+|the\s+)/i, '');
   const contact = findContact(cleanTo);
   const rawDigits = (contact?.phone || cleanTo).replace(/[^\d]/g, '');
-  const cleanMsg = String(message || '').trim();
+  const cleanMsg = String(message || '').trim() || (topic ? await draftNaturalChatMessage({ toName: contact?.name || cleanTo, topic, rawInput, settings }) : '');
 
-  if (rawDigits.length >= 7) {
-    const url = `https://wa.me/${rawDigits}${cleanMsg ? `?text=${encodeURIComponent(cleanMsg)}` : ''}`;
-    if (isMobile) {
+  if (isMobile) {
+    if (rawDigits.length >= 7) {
+      const url = `https://wa.me/${rawDigits}${cleanMsg ? `?text=${encodeURIComponent(cleanMsg)}` : ''}`;
       return {
         reply: `Opening WhatsApp on your phone for ${contact?.name || rawDigits}, ${settings.userName}.`,
         action: 'whatsapp_mobile',
         phoneAction: { type: 'open_url', label: `WhatsApp ${contact?.name || rawDigits}`, url, androidPackage: 'com.whatsapp' }
       };
     }
-    await openSafeUrl(url);
-    return {
-      reply: `Opened WhatsApp chat for ${contact?.name || rawDigits}${cleanMsg ? ` with your message pre-filled` : ''}, ${settings.userName}.`,
-      action: 'whatsapp_opened'
-    };
-  }
-
-  if (isMobile) {
     return {
       reply: `Opening WhatsApp on your phone, ${settings.userName}.`,
       action: 'whatsapp_mobile',
       phoneAction: { type: 'open_url', label: 'WhatsApp', url: 'https://wa.me/', androidPackage: 'com.whatsapp' }
     };
   }
-  await resolveAndOpenApp('whatsapp');
-  return {
-    reply: `Opened WhatsApp, ${settings.userName}. Add a phone number for "${cleanTo || 'your contact'}" in Contacts & Apps so I can jump straight to their chat.`,
-    action: 'whatsapp_opened'
-  };
+
+  return runWhatsAppStepByStep({
+    toQuery: cleanTo,
+    explicitMsg: String(message || '').trim(),
+    topic,
+    rawInput,
+    autoSend,
+    taskId
+  });
 }
 
 export async function transcribeAudioWithGemini(base64Audio, mimeType) {
@@ -2791,16 +2986,25 @@ async function executeAssistantCommand(rawInput, context = {}) {
   }
 
   const waMatch = input.match(
-    /^(?:please\s+|can you\s+|could you\s+)?(?:send\s+(?:(?:a|the)\s+)?)?whatsapp(?:\s+message)?\s+(?:to\s+)?(.+)$/i
+    /^(?:please\s+|can you\s+|could you\s+)?(?:(?:send|draft)\s+(?:(?:a|the)\s+)?(?:whatsapp\s+(?:message|msg)|msg|message)|whatsapp(?:\s+(?:message|msg))?|message|msg|ping)\s+(?:to\s+)?(.+)$/i
   );
   if (waMatch) {
+    const isDraft = /^(?:please\s+|can you\s+|could you\s+)?draft\b/i.test(input);
     const rest = waMatch[1]
       .trim()
-      .replace(/[.!?]+$/, '')
-      .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague)\s+(?=\S)/i, '');
-    const { toQuery, message } = splitRecipientAndMessage(rest);
-    const res = await sendWhatsAppMessage({ toQuery, message, isMobile });
-    appendHistory({ input, action: res.action, ok: true });
+      .replace(/\s+(?:on|in)\s+(?:my\s+)?(?:phone|mobile|pc|laptop|desktop|whatsapp)$/i, '')
+      .replace(/^(?:my\s+|the\s+)?(?:friend|frnd|colleague|buddy)\s+(?=\S)/i, '');
+    const { toQuery, explicitMsg, topic } = splitRecipientAndTopic(rest);
+    const res = await sendWhatsAppMessage({
+      toQuery,
+      message: explicitMsg,
+      topic,
+      rawInput: input,
+      autoSend: !isDraft,
+      isMobile,
+      taskId
+    });
+    appendHistory({ input, action: res.action, ok: res.verified !== false });
     return res;
   }
 

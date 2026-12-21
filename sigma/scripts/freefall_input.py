@@ -724,10 +724,14 @@ def perform_window_op(op, app_query=''):
     if op == 'maximize':
         user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
         return {'ok': True, 'op': op, 'target': title or proc}
-    if op == 'restore':
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if op in ('restore', 'focus'):
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
         force_foreground_hwnd(hwnd)
-        return {'ok': True, 'op': op, 'target': title or proc}
+        rect = _get_rect(hwnd)
+        return {'ok': True, 'op': op, 'target': title or proc, 'bounds': list(rect) if rect else None}
     if op == 'close_window':
         # WM_SYSCOMMAND SC_CLOSE respects save prompts cleanly
         user32.PostMessageW(hwnd, 0x0112, 0xF060, 0)

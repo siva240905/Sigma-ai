@@ -225,6 +225,8 @@ const CHAIN_VERB_RE = /^(?:open|launch|start|type|click|double[\s-]click|right[\
 export function splitChainedSteps(rawInput) {
   let clean = String(rawInput || '').trim();
   if (!clean) return [];
+  // Normalize numbered steps like "1 open whatsapp 2 search varun 3 send"
+  clean = clean.replace(/(?:^|\s)(?:step\s*)?\d+[.)]?\s+(?=(?:open|launch|start|search|type|click|send|scroll|snap|close|press|wait)\b)/gi, '; ').replace(/^;\s*/, '');
   clean = clean.replace(
     /^((?:take\s+(?:a\s+)?)?screenshot|show\s+(?:the\s+)?desktop)\s+(?=(?:open|launch|snap|type|scroll)\b)/i,
     '$1; '
