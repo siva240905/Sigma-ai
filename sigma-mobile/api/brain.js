@@ -69,6 +69,37 @@ export default async function handler(req, res) {
         return;
       }
 
+      if (action === 'transcribe') {
+        const b64 = String(body.audioBase64 || '').trim();
+        const mime = String(body.mimeType || 'audio/wav').trim();
+        if (!b64 || !creds.geminiApiKey) {
+          res.status(400).json({ error: 'Missing audio or Gemini API key' });
+          return;
+        }
+        const gRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${encodeURIComponent(creds.geminiApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { text: 'Transcribe the spoken user voice command accurately as plain text only. If silent or noise only, return empty string.' },
+                    { inlineData: { mimeType: mime, data: b64 } }
+                  ]
+                }
+              ]
+            })
+          }
+        );
+        const gJson = await gRes.json().catch(() => ({}));
+        const transcript = String(gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        res.status(200).json({ ok: gRes.ok, transcript });
+        return;
+      }
+
       if (!creds.token || !creds.gistId) {
         res.status(400).json({ error: 'Missing GitHub Gist token or gistId' });
         return;

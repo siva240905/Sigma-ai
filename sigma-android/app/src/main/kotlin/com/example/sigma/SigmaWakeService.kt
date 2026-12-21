@@ -20,7 +20,11 @@ import android.os.VibratorManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 class SigmaWakeService : Service() {
 
@@ -38,6 +42,7 @@ class SigmaWakeService : Service() {
         const val KEY_CLAP_ENABLED = "clap_enabled"
         @Volatile var isRunning: Boolean = false
         @Volatile var recorderReleased: Boolean = true
+        @Volatile private var speechCaptureCancelled: Boolean = false
         @Volatile private var activeInstance: SigmaWakeService? = null
 
         fun pauseMicAndAwaitRelease(timeoutMs: Long = 400L) {
@@ -47,6 +52,124 @@ class SigmaWakeService : Service() {
             while (!recorderReleased && System.currentTimeMillis() < deadline) {
                 try { Thread.sleep(15L) } catch (_: Throwable) { break }
             }
+        }
+
+        fun cancelSpeechCapture() {
+            speechCaptureCancelled = true
+        }
+
+        fun captureSpeechWav(maxMs: Long = 7000L, onSpeechHeard: (() -> Unit)? = null): ByteArray? {
+            pauseMicAndAwaitRelease(420L)
+            speechCaptureCancelled = false
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+
+            var rec: AudioRecord? = null
+            recorderReleased = false
+            return try {
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return null
+                rec.startRecording()
+
+                val pcmOut = ByteArrayOutputStream(sampleRate * 8)
+                val chunk = ShortArray(800) // 50ms chunks at 16kHz
+                val startedAt = System.currentTimeMillis()
+                var speechStarted = false
+                var speechStartAt = 0L
+                var lastVoiceAt = startedAt
+                var noiseRms = 180.0
+                var notifiedHeard = false
+
+                while (!speechCaptureCancelled) {
+                    val now = System.currentTimeMillis()
+                    if (now - startedAt > maxMs) break
+                    val read = rec.read(chunk, 0, chunk.size)
+                    if (read <= 0) {
+                        if (read < 0) break
+                        Thread.sleep(20)
+                        continue
+                    }
+
+                    var sumSq = 0.0
+                    var peak = 0
+                    val bytes = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until read) {
+                        val s = chunk[i]
+                        bytes.putShort(s)
+                        val a = abs(s.toInt())
+                        if (a > peak) peak = a
+                        sumSq += a.toDouble() * a.toDouble()
+                    }
+                    pcmOut.write(bytes.array())
+                    val rms = sqrt(sumSq / read)
+                    val elapsed = now - startedAt
+
+                    if (elapsed < 220L) {
+                        noiseRms = noiseRms * 0.7 + rms * 0.3
+                        continue
+                    }
+
+                    val voiceThreshold = maxOf(noiseRms * 2.1, 240.0)
+                    val isVoice = rms > voiceThreshold || peak > maxOf((noiseRms * 5.0).toInt(), 900)
+                    if (isVoice) {
+                        if (!speechStarted) {
+                            speechStarted = true
+                            speechStartAt = now
+                        }
+                        lastVoiceAt = now
+                        if (!notifiedHeard) {
+                            notifiedHeard = true
+                            onSpeechHeard?.invoke()
+                        }
+                    } else if (!speechStarted) {
+                        noiseRms = noiseRms * 0.94 + rms * 0.06
+                        if (elapsed > 3600L) break // no speech onset within 3.6s
+                    } else {
+                        // Stop ~900ms after trailing silence once at least 500ms of speech happened
+                        if (now - lastVoiceAt > 900L && (now - speechStartAt) > 500L) break
+                    }
+                }
+
+                if (!speechStarted || speechCaptureCancelled) return ByteArray(0)
+                buildWavHeaderAndData(pcmOut.toByteArray(), sampleRate)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                try { rec?.stop() } catch (_: Throwable) {}
+                try { rec?.release() } catch (_: Throwable) {}
+                recorderReleased = true
+            }
+        }
+
+        private fun buildWavHeaderAndData(pcm: ByteArray, sampleRate: Int): ByteArray {
+            val totalDataLen = pcm.size + 36
+            val byteRate = sampleRate * 2
+            val out = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
+            out.put("RIFF".toByteArray())
+            out.putInt(totalDataLen)
+            out.put("WAVE".toByteArray())
+            out.put("fmt ".toByteArray())
+            out.putInt(16) // PCM chunk size
+            out.putShort(1) // PCM format
+            out.putShort(1) // Mono
+            out.putInt(sampleRate)
+            out.putInt(byteRate)
+            out.putShort(2) // Block align
+            out.putShort(16) // Bits per sample
+            out.put("data".toByteArray())
+            out.putInt(pcm.size)
+            out.put(pcm)
+            return out.array()
         }
     }
 

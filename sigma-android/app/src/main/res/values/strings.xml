@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Sigma</string>
+    <string name="accessibility_service_description">Allows Sigma PC to tap, swipe, scroll, and type on your phone when screen mirroring is active.</string>
 </resources>

@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SIGMA // Phone Mirror</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --surface: #0b0b0b;
+      --pill: #141418;
+      --border: rgba(245, 245, 245, 0.16);
+      --text: #f5f5f5;
+      --muted: #9ca3af;
+      --mint: #34f5c5;
+      --amber: #fbbf24;
+      --violet: #c084fc;
+    }
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: radial-gradient(circle at 50% 18%, rgba(99, 102, 241, 0.12), #000000 62%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+      overflow: hidden;
+    }
+    .wrap {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      padding: 10px 12px 12px;
+      gap: 8px;
+      max-width: 520px;
+      margin: 0 auto;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+    }
+    .badges {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .pill {
+      font-size: 0.68rem;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--pill);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.live { color: var(--mint); border-color: rgba(52, 245, 197, 0.45); }
+    .pill.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+    .stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      place-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      overflow: hidden;
+      padding: 6px;
+    }
+    .phone-frame {
+      position: relative;
+      height: 100%;
+      max-width: 100%;
+      display: grid;
+      place-items: center;
+    }
+    #phoneImg {
+      max-height: 100%;
+      max-width: 100%;
+      object-fit: contain;
+      border-radius: 14px;
+      cursor: crosshair;
+      display: none;
+    }
+    #phoneImg.visible { display: block; }
+    .empty-state {
+      text-align: center;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 320px;
+    }
+    .empty-state h3 { margin: 0; font-size: 1rem; color: var(--text); letter-spacing: 0.06em; }
+    .empty-state p { margin: 0; font-size: 0.82rem; line-height: 1.5; color: var(--muted); }
+    .empty-state code {
+      display: inline-block;
+      background: #141418;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 8px;
+      color: var(--text);
+      font-size: 0.78rem;
+      user-select: text;
+    }
+    .ripple {
+      position: fixed;
+      width: 22px;
+      height: 22px;
+      margin: -11px 0 0 -11px;
+      border-radius: 50%;
+      border: 2px solid var(--text);
+      background: rgba(192, 132, 252, 0.35);
+      pointer-events: none;
+      animation: rip 0.35s ease-out forwards;
+      z-index: 99;
+    }
+    @keyframes rip {
+      from { transform: scale(0.5); opacity: 1; }
+      to { transform: scale(1.7); opacity: 0; }
+    }
+    .nav-bar {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 6px;
+    }
+    .btn {
+      background: var(--pill);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 6px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:active { transform: scale(0.95); }
+    .btn.accent {
+      background: var(--text);
+      color: #0b0b0b;
+      border-color: var(--text);
+    }
+    .btn.danger {
+      color: #ff4d6d;
+      border-color: rgba(255, 77, 109, 0.45);
+    }
+    .type-bar {
+      display: flex;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 6px;
+    }
+    .type-bar input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text);
+      font-size: 0.88rem;
+      padding: 4px 8px;
+      user-select: text;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="title">SIGMA // PHONE MIRROR</div>
+      <div class="badges">
+        <span id="streamPill" class="pill warn">WAITING</span>
+        <span id="ctrlPill" class="pill">VIEW ONLY</span>
+        <button id="stopBtn" class="btn danger" style="padding:4px 10px;">Stop</button>
+      </div>
+    </div>
+
+    <div class="stage">
+      <div class="phone-frame">
+        <img id="phoneImg" alt="Live Phone Screen" draggable="false" />
+        <div id="emptyState" class="empty-state">
+          <h3>Waiting for Phone Screen</h3>
+          <p>On your phone, open <b>Sigma Android</b> and tap <b>CAST</b> at the top right.</p>
+          <p>Ensure Sigma Mobile Setup has your PC URL:</p>
+          <code id="pcHintCode">Loading...</code>
+        </div>
+      </div>
+    </div>
+
+    <div class="nav-bar">
+      <button class="btn" data-act="back">◀ Back</button>
+      <button class="btn" data-act="home">● Home</button>
+      <button class="btn" data-act="recents">▢ Apps</button>
+      <button class="btn" data-act="notifications">▾ Shade</button>
+      <button class="btn" data-act="vol_down">Vol -</button>
+      <button class="btn" data-act="vol_up">Vol +</button>
+    </div>
+
+    <form id="typeForm" class="type-bar">
+      <input id="typeInput" type="text" placeholder="Type text onto your phone..." autocomplete="off" />
+      <button id="bkspBtn" type="button" class="btn">⌫</button>
+      <button type="submit" class="btn accent">Type</button>
+    </form>
+  </div>
+  <script type="module" src="/mirror.js"></script>
+</body>
+</html>

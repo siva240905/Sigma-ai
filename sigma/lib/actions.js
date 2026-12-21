@@ -2905,6 +2905,22 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
+  if (/\b(show|open|view|mirror|cast|display|control|access)\s+(?:my\s+)?phone(?:\s+(?:screen|display|mirror))?$|^phone\s+mirror$/i.test(lower)) {
+    const mirrorPort = Number(settings.port || 4242);
+    const mirrorUrl = `http://127.0.0.1:${mirrorPort}/mirror`;
+    const browser = findDesktopBrowser();
+    if (browser) {
+      await shellExecute(browser, [`--app=${mirrorUrl}`, '--window-size=440,860']);
+    } else {
+      await openSafeUrl(mirrorUrl);
+    }
+    appendHistory({ input, action: 'open_phone_mirror', ok: true });
+    return {
+      reply: `Opened Sigma Phone Mirror on your laptop. Tap CAST in Sigma Android on your phone to view and control your phone screen.`,
+      action: 'open_phone_mirror'
+    };
+  }
+
   if (/\b(ring|find)\s+(my\s+)?(phone|mobile)\b/.test(lower)) {
     const { delivered, queuedCloud } = dispatchPhoneAction({ type: 'ring', label: 'Find Phone' });
     const ok = delivered > 0 || Boolean(queuedCloud);

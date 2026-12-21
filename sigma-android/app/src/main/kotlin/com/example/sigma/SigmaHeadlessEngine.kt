@@ -16,15 +16,23 @@ import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.view.KeyEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.math.roundToInt
 
 object SigmaHeadlessEngine {
@@ -60,6 +68,104 @@ object SigmaHeadlessEngine {
     fun isTtsEnabled(context: Context): Boolean {
         val s = loadConfig(context).optJSONObject("settings")
         return s?.optBoolean("ttsEnabled", true) ?: true
+    }
+
+    fun getPcUrl(context: Context): String {
+        val s = loadConfig(context).optJSONObject("settings")
+        return (s?.optString("pcUrl", "") ?: "").trim().trimEnd('/')
+    }
+
+    fun getPcPin(context: Context): String {
+        val s = loadConfig(context).optJSONObject("settings")
+        return (s?.optString("pcPin", "3757") ?: "3757").trim()
+    }
+
+    fun hasTranscriptionRoute(context: Context): Boolean {
+        val s = loadConfig(context).optJSONObject("settings") ?: return false
+        val hasGem = s.optString("geminiApiKey", "").trim().isNotEmpty()
+        val hasPc = s.optString("pcUrl", "").trim().isNotEmpty()
+        val hasCloudPin = s.optString("pcPin", "").trim().isNotEmpty()
+        return hasGem || hasPc || hasCloudPin
+    }
+
+    fun openPcOrLanConnection(urlStr: String): HttpURLConnection {
+        val url = URL(urlStr)
+        val conn = url.openConnection() as HttpURLConnection
+        val host = url.host ?: ""
+        val isLanIp = host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("172.") || host == "127.0.0.1"
+        if (conn is HttpsURLConnection && isLanIp) {
+            val tm = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            })
+            val sc = SSLContext.getInstance("TLS")
+            sc.init(null, tm, SecureRandom())
+            conn.sslSocketFactory = sc.socketFactory
+            conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+        }
+        return conn
+    }
+
+    fun transcribeAudioWav(context: Context, wavBytes: ByteArray): String? {
+        if (wavBytes.size <= 44) return ""
+        val cfg = loadConfig(context)
+        val settings = cfg.optJSONObject("settings") ?: JSONObject()
+        val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+
+        val apiKey = settings.optString("geminiApiKey", "").trim()
+        if (apiKey.isNotEmpty()) {
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put("role", "user").put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", "Transcribe the spoken user voice command accurately as plain text only. If silent or noise only, return empty string."))
+                                .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "audio/wav").put("data", b64)))
+                        )
+                    )
+                )
+            }.toString()
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
+            val (code, resp) = httpPostJson(url, payload, timeoutMs = 8000)
+            if (code in 200..299) {
+                val txt = try {
+                    JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                        ?.optString("text", "")?.trim()
+                } catch (_: Throwable) { null }
+                if (txt != null) return txt
+            }
+        }
+
+        val pcUrl = settings.optString("pcUrl", "").trim().trimEnd('/')
+        val pcPin = settings.optString("pcPin", "3757").trim()
+        if (pcUrl.isNotEmpty()) {
+            val pcPayload = JSONObject().put("audioBase64", b64).put("mimeType", "audio/wav").put("source", "phone").toString()
+            val (code, resp) = httpPostJson("$pcUrl/api/voice/audio", pcPayload, if (pcPin.isNotEmpty()) mapOf("x-sigma-pin" to pcPin) else emptyMap(), 8000)
+            if (code in 200..299) {
+                val txt = try { JSONObject(resp).optString("transcript", "").trim() } catch (_: Throwable) { null }
+                if (!txt.isNullOrEmpty()) return txt
+            }
+        }
+
+        if (pcPin.isNotEmpty()) {
+            val cloudPayload = JSONObject().put("action", "transcribe").put("audioBase64", b64).put("mimeType", "audio/wav").toString()
+            val (code, resp) = httpPostJson(
+                "https://sigma-ai-sigma-mobile.vercel.app/api/brain",
+                cloudPayload,
+                mapOf("x-sigma-pin" to pcPin),
+                9000
+            )
+            if (code in 200..299) {
+                val txt = try { JSONObject(resp).optString("transcript", "").trim() } catch (_: Throwable) { null }
+                if (txt != null) return txt
+            }
+        }
+
+        return null
     }
 
     private fun loadContacts(cfg: JSONObject): List<SyncedContact> {
@@ -234,7 +340,7 @@ object SigmaHeadlessEngine {
 
     private fun httpPostJson(urlStr: String, body: String, headers: Map<String, String> = emptyMap(), timeoutMs: Int = 9000): Pair<Int, String> {
         return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val conn = openPcOrLanConnection(urlStr).apply {
                 requestMethod = "POST"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

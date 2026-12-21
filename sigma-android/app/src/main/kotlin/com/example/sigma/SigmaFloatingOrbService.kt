@@ -64,6 +64,7 @@ class SigmaFloatingOrbService : Service() {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isRecognizing = false
+    private var isCapturingAudio = false
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isSpeaking = false
@@ -301,6 +302,14 @@ class SigmaFloatingOrbService : Service() {
             scheduleCaptionHide(400L)
             return
         }
+        if (isCapturingAudio) {
+            isCapturingAudio = false
+            SigmaWakeService.cancelSpeechCapture()
+            orbView?.setOrbState("idle")
+            resumeWakeServiceMic()
+            scheduleCaptionHide(400L)
+            return
+        }
         if (isRecognizing) {
             stopOverlayVoice()
             orbView?.setOrbState("idle")
@@ -326,8 +335,49 @@ class SigmaFloatingOrbService : Service() {
 
     private fun beginOverlayVoiceSession() {
         orbView?.setOrbState("listening")
-        showCaption("Listening...")
+        showCaption("Speak now...")
         Thread {
+            if (SigmaHeadlessEngine.hasTranscriptionRoute(applicationContext)) {
+                isCapturingAudio = true
+                val wav = SigmaWakeService.captureSpeechWav(7000L) {
+                    mainHandler.post {
+                        if (isCapturingAudio) showCaption("Listening...")
+                    }
+                }
+                val wasCancelled = !isCapturingAudio
+                isCapturingAudio = false
+                if (wasCancelled) return@Thread
+
+                if (wav != null && wav.size > 44) {
+                    mainHandler.post {
+                        orbView?.setOrbState("thinking")
+                        showCaption("Understanding...")
+                    }
+                    val transcript = SigmaHeadlessEngine.transcribeAudioWav(applicationContext, wav)
+                    if (!transcript.isNullOrBlank()) {
+                        mainHandler.post {
+                            showCaption("> $transcript")
+                            runOverlayCommand(transcript)
+                        }
+                        return@Thread
+                    }
+                    if (transcript == "") {
+                        mainHandler.post {
+                            orbView?.setOrbState("idle")
+                            resumeWakeServiceMic()
+                            showCaption("No speech heard", 2200L)
+                        }
+                        return@Thread
+                    }
+                } else if (wav != null && wav.isEmpty()) {
+                    mainHandler.post {
+                        orbView?.setOrbState("idle")
+                        resumeWakeServiceMic()
+                        showCaption("No speech heard", 2200L)
+                    }
+                    return@Thread
+                }
+            }
             SigmaWakeService.pauseMicAndAwaitRelease(420L)
             mainHandler.post { startOverlayRecognizer() }
         }.start()

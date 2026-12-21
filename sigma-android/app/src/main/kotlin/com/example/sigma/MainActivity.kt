@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -18,6 +19,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.RingtoneManager
+import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -54,6 +56,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var bgBtn: Button
     private lateinit var bubbleBtn: Button
+    private lateinit var castBtn: Button
     private lateinit var statusLabel: TextView
     private var pendingPermissionRequest: PermissionRequest? = null
     private var pendingVoiceStart = false
@@ -86,6 +90,37 @@ class MainActivity : ComponentActivity() {
     private var finalUtteranceId: String = ""
     private var pendingTtsText: String = ""
     private var ttsFocusRequest: AudioFocusRequest? = null
+
+    private val mirrorIntentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            val svc = Intent(this, SigmaScreenMirrorService::class.java).apply {
+                action = SigmaScreenMirrorService.ACTION_START
+                putExtra(SigmaScreenMirrorService.EXTRA_RESULT_CODE, res.resultCode)
+                putExtra(SigmaScreenMirrorService.EXTRA_DATA_INTENT, res.data)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc)
+                } else {
+                    startService(svc)
+                }
+            } catch (_: Throwable) {}
+            castBtn.postDelayed({ refreshNativeBar() }, 350)
+            if (!SigmaAccessibilityService.isEnabled()) {
+                AlertDialog.Builder(this)
+                    .setTitle("Enable Laptop Touch Control?")
+                    .setMessage("Your phone screen is now mirroring to your laptop. Turn on 'Sigma Remote Control' in Accessibility so your laptop mouse & keyboard can tap, swipe, and type on your phone.")
+                    .setPositiveButton("Enable Control") { _, _ ->
+                        try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Throwable) {}
+                    }
+                    .setNegativeButton("View Only", null)
+                    .show()
+            }
+        }
+        refreshNativeBar()
+    }
 
     private val voiceIntentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -508,6 +543,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun toggleScreenMirror() {
+        if (SigmaScreenMirrorService.isMirroring) {
+            val stopSvc = Intent(this, SigmaScreenMirrorService::class.java).apply {
+                action = SigmaScreenMirrorService.ACTION_STOP
+            }
+            try { startService(stopSvc) } catch (_: Throwable) {}
+            castBtn.postDelayed({ refreshNativeBar() }, 250)
+            return
+        }
+        val pcUrl = SigmaHeadlessEngine.getPcUrl(this)
+        if (pcUrl.isEmpty()) {
+            Toast.makeText(this, "Enter your PC URL + PIN in SETUP first", Toast.LENGTH_LONG).show()
+            return
+        }
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mirrorIntentLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
     private fun toggleFloatingBubble() {
         if (!Settings.canDrawOverlays(this)) {
             val intent = Intent(
@@ -602,14 +655,16 @@ class MainActivity : ComponentActivity() {
         }
 
         bubbleBtn = makePill("ORB") { toggleFloatingBubble() }
+        castBtn = makePill("CAST") { toggleScreenMirror() }
         val asstBtn = makePill("ASST") { openAssistantSettings() }
 
         val gap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(8)
+            marginStart = dp(6)
         }
         bar.addView(statusLabel)
         bar.addView(bgBtn)
         bar.addView(bubbleBtn, gap)
+        bar.addView(castBtn, gap)
         bar.addView(asstBtn, gap)
 
         val divider = View(this).apply {
@@ -704,12 +759,15 @@ class MainActivity : ComponentActivity() {
     private fun refreshNativeBar() {
         val bgOn = SigmaWakeService.isRunning || isBgEnabled()
         val orbOn = SigmaFloatingOrbService.isShowing
-        bgBtn.text = if (bgOn) "BG ON" else "BG OFF"
+        val castOn = SigmaScreenMirrorService.isMirroring
+        bgBtn.text = if (bgOn) "BG ON" else "BG"
         stylePill(bgBtn, bgOn)
         bubbleBtn.text = if (orbOn) "ORB ON" else "ORB"
         stylePill(bubbleBtn, orbOn)
-        statusLabel.text = if (bgOn) "● CLAP WAKE READY" else "○ BG PAUSED"
-        statusLabel.setTextColor(Color.parseColor(if (bgOn) "#F5F5F5" else "#9CA3AF"))
+        castBtn.text = if (castOn) "CAST ON" else "CAST"
+        stylePill(castBtn, castOn)
+        statusLabel.text = if (castOn) "● MIRRORING" else if (bgOn) "● SIGMA READY" else "○ BG PAUSED"
+        statusLabel.setTextColor(Color.parseColor(if (castOn || bgOn) "#F5F5F5" else "#9CA3AF"))
     }
 
     inner class SigmaBridge {
@@ -735,6 +793,20 @@ class MainActivity : ComponentActivity() {
             try {
                 SigmaHeadlessEngine.saveSyncedConfig(this@MainActivity, json)
             } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
+        fun startScreenMirror() {
+            runOnUiThread {
+                if (!SigmaScreenMirrorService.isMirroring) toggleScreenMirror()
+            }
+        }
+
+        @JavascriptInterface
+        fun stopScreenMirror() {
+            runOnUiThread {
+                if (SigmaScreenMirrorService.isMirroring) toggleScreenMirror()
+            }
         }
 
         @JavascriptInterface
@@ -890,6 +962,7 @@ class MainActivity : ComponentActivity() {
                     "display" -> Settings.ACTION_DISPLAY_SETTINGS
                     "sound" -> Settings.ACTION_SOUND_SETTINGS
                     "dnd" -> Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+                    "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
                     else -> Settings.ACTION_SETTINGS
                 }
                 startActivity(Intent(act).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

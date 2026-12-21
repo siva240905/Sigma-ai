@@ -112,7 +112,14 @@ function isLocalRequest(req) {
 }
 
 function serveStatic(reqPath, res) {
-  const safePath = reqPath === '/' ? '/index.html' : reqPath === '/phone' ? '/phone.html' : reqPath;
+  const safePath =
+    reqPath === '/'
+      ? '/index.html'
+      : reqPath === '/phone'
+        ? '/phone.html'
+        : reqPath === '/mirror' || reqPath === '/phone-mirror'
+          ? '/mirror.html'
+          : reqPath;
   const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
   if (!resolved.startsWith(PUBLIC_DIR)) {
     sendJson(res, 403, { error: 'Forbidden' });
@@ -130,9 +137,33 @@ function serveStatic(reqPath, res) {
   fs.createReadStream(resolved).pipe(res);
 }
 
+async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error('Payload too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
+const mirrorStreamClients = new Set();
+const phoneMirror = { frame: null, width: 1080, height: 2400, accessibility: false, updatedAt: 0 };
+const phoneInputQueue = [];
+const phoneInputWaiters = [];
+
+function flushPhoneInputWaiters() {
+  if (!phoneInputQueue.length || !phoneInputWaiters.length) return;
+  const events = phoneInputQueue.splice(0, phoneInputQueue.length);
+  while (phoneInputWaiters.length) {
+    const resolve = phoneInputWaiters.shift();
+    try { resolve(events); } catch {}
+  }
+}
 let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
@@ -527,6 +558,108 @@ async function handleRequest(req, res) {
       if (!s.phonePin || pin !== String(s.phonePin)) {
         return sendJson(res, 401, { error: 'Phone PIN required' });
       }
+    }
+
+    if (pathname === '/api/phone/screen-frame' && req.method === 'POST') {
+      const buf = await readRawBody(req);
+      if (buf.length > 0) {
+        phoneMirror.frame = buf;
+        phoneMirror.width = Number(req.headers['x-screen-w'] || phoneMirror.width) || 1080;
+        phoneMirror.height = Number(req.headers['x-screen-h'] || phoneMirror.height) || 2400;
+        phoneMirror.accessibility = String(req.headers['x-accessibility'] || '') === '1';
+        phoneMirror.updatedAt = Date.now();
+        const header = Buffer.from(
+          `--sigmaframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`
+        );
+        const footer = Buffer.from('\r\n');
+        for (const client of mirrorStreamClients) {
+          try {
+            client.write(header);
+            client.write(buf);
+            client.write(footer);
+          } catch {
+            mirrorStreamClients.delete(client);
+          }
+        }
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/phone/screen-frame.jpg' && req.method === 'GET') {
+      if (!phoneMirror.frame) return sendJson(res, 404, { error: 'No frame yet' });
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': phoneMirror.frame.length,
+        'Cache-Control': 'no-store'
+      });
+      res.end(phoneMirror.frame);
+      return;
+    }
+
+    if (pathname === '/api/phone/screen-stream' && req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'multipart/x-mixed-replace; boundary=sigmaframe',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      mirrorStreamClients.add(res);
+      if (phoneMirror.frame && Date.now() - phoneMirror.updatedAt < 4000) {
+        try {
+          res.write(
+            `--sigmaframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${phoneMirror.frame.length}\r\n\r\n`
+          );
+          res.write(phoneMirror.frame);
+          res.write('\r\n');
+        } catch {}
+      }
+      req.on('close', () => mirrorStreamClients.delete(res));
+      return;
+    }
+
+    if (pathname === '/api/phone/mirror/status' && req.method === 'GET') {
+      const ageMs = phoneMirror.updatedAt ? Date.now() - phoneMirror.updatedAt : -1;
+      return sendJson(res, 200, {
+        active: Boolean(phoneMirror.frame && ageMs >= 0 && ageMs < 4000),
+        width: phoneMirror.width,
+        height: phoneMirror.height,
+        accessibility: phoneMirror.accessibility,
+        ageMs
+      });
+    }
+
+    if (pathname === '/api/phone/input' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (body && body.type) {
+        phoneInputQueue.push({ ...body, at: Date.now() });
+        if (phoneInputQueue.length > 32) phoneInputQueue.shift();
+        if (String(body.type) === 'stop') {
+          phoneMirror.frame = null;
+          phoneMirror.updatedAt = 0;
+        }
+        flushPhoneInputWaiters();
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/phone/input/poll' && req.method === 'GET') {
+      if (phoneInputQueue.length > 0) {
+        return sendJson(res, 200, { events: phoneInputQueue.splice(0, phoneInputQueue.length) });
+      }
+      const events = await new Promise((resolve) => {
+        let settled = false;
+        const done = (evs) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const idx = phoneInputWaiters.indexOf(done);
+          if (idx >= 0) phoneInputWaiters.splice(idx, 1);
+          resolve(evs);
+        };
+        const timer = setTimeout(() => done([]), 12000);
+        phoneInputWaiters.push(done);
+      });
+      return sendJson(res, 200, { events });
     }
 
     if (pathname === '/api/events' && req.method === 'GET') {
