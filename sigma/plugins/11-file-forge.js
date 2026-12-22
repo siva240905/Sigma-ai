@@ -117,12 +117,18 @@ export default {
   ],
 
   async match(input, context = {}) {
-    const clean = String(input || '').trim();
+    const clean = String(input || '')
+      .trim()
+      .replace(/^(?:hey\s+sigma|sigma|please|can\s+you|could\s+you)\s+/i, '')
+      .replace(/[.!?]+$/, '')
+      .trim();
     const lower = clean.toLowerCase();
     const userName = userNameOf(context);
 
     // 1. List folder files
-    const listMatch = clean.match(/^(?:list|show)\s+(?:files\s+(?:in|inside|of)\s+|all\s+)?(.+?)(?:\s+files)?$/i);
+    const listMatch =
+      clean.match(/^(?:list|show|check)\s+(?:files\s+(?:in|inside|of)\s+|all\s+|the\s+|my\s+)?(.+?)(?:\s+files)?$/i) ||
+      clean.match(/^(?:the\s+|my\s+)?(desktop|downloads?|documents?|pictures|music|videos)\s+files$/i);
     if (listMatch && /(?:desktop|downloads?|documents?|pictures|music|videos|temp|\\|\/|:)/i.test(clean) && /\bfiles?\b/i.test(clean)) {
       const targetDir = resolveKnownFolder(listMatch[1].replace(/\bfiles?\b/gi, '').trim());
       if (!fs.existsSync(targetDir)) return { reply: `Folder not found: ${targetDir}`, action: 'error' };
@@ -138,7 +144,7 @@ export default {
     }
 
     // 2. Organize folder by category + save undo log
-    const orgMatch = clean.match(/^organize\s+(?:my\s+)?(.+?)(?:\s+folder)?$/i);
+    const orgMatch = clean.match(/^organi[sz]e(?:d|s|ing)?\s+(?:the\s+|my\s+)?(.+?)(?:\s+folder)?$/i);
     if (orgMatch && !/^protocols?$/i.test(orgMatch[1])) {
       const folder = resolveKnownFolder(orgMatch[1]);
       if (!fs.existsSync(folder)) return { reply: `Folder not found: ${folder}`, action: 'error' };
@@ -349,7 +355,7 @@ export default {
       };
     }
 
-    if (/^recycle\s+bin\s+status$/i.test(lower)) {
+    if (/^(?:re)?cycle\s+bin\s+status$/i.test(lower)) {
       const ps = `$shell = New-Object -ComObject Shell.Application; $rb = $shell.NameSpace(0xA); $items = @($rb.Items()); $bytes = ($items | Measure-Object -Property Size -Sum).Sum; "$($items.Count) items, $([math]::Round($bytes/1MB,1)) MB"`;
       const out = await runShellCommand(ps);
       return { reply: `Recycle Bin: ${out.stdout || 'empty'}.`, action: 'recycle_status', verified: true };
