@@ -7,7 +7,10 @@ import time
 import cv2
 import numpy as np
 
-DATA_DIR = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
+OP = sys.argv[1] if len(sys.argv) > 1 else 'status'
+DATA_DIR = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+if OP.endswith('data') or os.path.isdir(OP):
+    DATA_DIR, OP = OP, (sys.argv[2] if len(sys.argv) > 2 else 'status')
 PROFILE_PATH = os.path.join(DATA_DIR, 'face_profile.npz')
 SNAP_PATH = os.path.join(DATA_DIR, 'webcam_snap.jpg')
 
@@ -87,10 +90,11 @@ def verify():
             vec = _preprocess(gray[y:y+h, x:x+w])
             scores = stored @ vec
             best_score = max(best_score, float(np.max(scores)))
+    threshold = 0.78
     if not face_seen:
-        return {'ok': True, 'enrolled': True, 'face_detected': False, 'matched': False, 'score': 0.0}
-    matched = best_score >= 0.78
-    return {'ok': True, 'enrolled': True, 'face_detected': True, 'matched': matched, 'score': round(best_score, 3)}
+        return {'ok': True, 'enrolled': True, 'face_detected': False, 'matched': False, 'score': 0.0, 'similarity': 0.0, 'threshold': threshold}
+    matched = best_score >= threshold
+    return {'ok': True, 'enrolled': True, 'face_detected': True, 'matched': matched, 'score': round(best_score, 3), 'similarity': round(best_score, 3), 'threshold': threshold}
 
 
 def snap():
@@ -116,14 +120,13 @@ def clear():
 
 
 if __name__ == '__main__':
-    op = sys.argv[2] if len(sys.argv) > 2 else 'status'
-    if op == 'enroll':
+    if OP == 'enroll':
         res = enroll()
-    elif op == 'verify':
+    elif OP == 'verify':
         res = verify()
-    elif op == 'snap':
+    elif OP == 'snap':
         res = snap()
-    elif op == 'clear':
+    elif OP == 'clear':
         res = clear()
     else:
         res = status()

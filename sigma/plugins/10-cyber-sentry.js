@@ -69,7 +69,11 @@ export default {
   ],
 
   async match(input, context = {}) {
-    const clean = String(input || '').trim();
+    const clean = String(input || '')
+      .trim()
+      .replace(/^(?:hey\s+sigma|sigma|please|can\s+you|could\s+you)\s+/i, '')
+      .replace(/[.!?]+$/, '')
+      .trim();
     const lower = clean.toLowerCase();
     const userName = userNameOf(context);
 
@@ -193,9 +197,13 @@ export default {
     }
 
     // 5. Webcam Biometric Face ID & Snapshots (via ultron_vision.py)
-    if (/^(?:enroll|register|save)\s+(?:my\s+)?face(?:\s+id)?$/i.test(lower)) {
+    if (
+      /^(?:(?:face\s+)?(?:id\s+)?(?:enroll|register|save)|(?:enroll|register|save)\s+(?:my\s+|the\s+)?(?:face|space)(?:\s+id)?)(?:\s+face)?$/i.test(
+        lower
+      )
+    ) {
       try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['enroll', DATA_DIR], { parseJson: true, timeout: 15000 });
+        const { parsed } = await runPythonScript(VISION_SCRIPT, ['enroll', DATA_DIR], { parseJson: true, timeout: 25000 });
         return {
           reply: parsed?.ok
             ? `Biometric Face ID enrolled (${parsed.samples} samples saved), ${userName}.`
@@ -208,14 +216,23 @@ export default {
       }
     }
 
-    if (/^(?:verify|check|scan)\s+(?:my\s+)?face(?:\s+id)?$|^face\s+(?:id|unlock)$/i.test(lower)) {
+    if (/^(?:verify|check|scan|authenticate)\s+(?:my\s+)?(?:face|space)(?:\s+id)?$|^face\s+(?:id|unlock|verify)$/i.test(lower)) {
       try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['verify', DATA_DIR], { parseJson: true, timeout: 15000 });
+        const { parsed } = await runPythonScript(VISION_SCRIPT, ['verify', DATA_DIR], { parseJson: true, timeout: 25000 });
         if (!parsed?.ok) return { reply: `Face verification failed: ${parsed?.error || 'unknown error'}.`, action: 'error' };
+        if (parsed.face_detected === false) {
+          return {
+            reply: `No face was visible in front of the webcam, ${userName}. Look at the camera and try again.`,
+            action: 'face_verify',
+            verified: false
+          };
+        }
+        const simPct = Math.round(Number(parsed.similarity ?? parsed.score ?? 0) * 100);
+        const thrPct = Math.round(Number(parsed.threshold ?? 0.78) * 100);
         return {
           reply: parsed.matched
-            ? `Identity verified (${parsed.similarity} match), welcome back ${userName}.`
-            : `Face mismatch (${parsed.similarity} similarity, threshold ${parsed.threshold}). Intruder alert logged.`,
+            ? `Identity verified (${simPct}% match), welcome back ${userName}.`
+            : `Face mismatch (${simPct}% similarity, threshold ${thrPct}%). Intruder alert logged.`,
           action: 'face_verify',
           verified: Boolean(parsed.matched)
         };
@@ -224,9 +241,9 @@ export default {
       }
     }
 
-    if (/^(?:take\s+)?(?:webcam\s+snap|webcam\s+photo|camera\s+snap|sentry\s+snapshot)$/i.test(lower)) {
+    if (/^(?:take\s+(?:a\s+)?)?(?:webcam\s+snap|webcam\s+photo|camera\s+snap|camera\s+photo|sentry\s+snapshot|snap\s+webcam)$/i.test(lower)) {
       try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['snap', DATA_DIR], { parseJson: true, timeout: 12000 });
+        const { parsed } = await runPythonScript(VISION_SCRIPT, ['snap', DATA_DIR], { parseJson: true, timeout: 20000 });
         return {
           reply: parsed?.ok
             ? `Webcam snapshot captured cleanly to ${parsed.path}, ${userName}.`
@@ -239,8 +256,8 @@ export default {
       }
     }
 
-    if (/^(?:face\s+status|biometric\s+status)$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VISION_SCRIPT, ['status', DATA_DIR], { parseJson: true, timeout: 8000 });
+    if (/^(?:face\s+status|biometric\s+status|check\s+face\s+status)$/i.test(lower)) {
+      const { parsed } = await runPythonScript(VISION_SCRIPT, ['status', DATA_DIR], { parseJson: true, timeout: 10000 });
       return {
         reply: parsed?.enrolled
           ? `Face ID is enrolled (${parsed.samples} biometric samples stored).`
@@ -250,8 +267,8 @@ export default {
       };
     }
 
-    if (/^(?:clear|reset|delete)\s+face(?:\s+profile|\s+id)?$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VISION_SCRIPT, ['clear', DATA_DIR], { parseJson: true, timeout: 8000 });
+    if (/^(?:clear|reset|delete|remove)\s+(?:my\s+)?face(?:\s+profile|\s+id)?$/i.test(lower)) {
+      const { parsed } = await runPythonScript(VISION_SCRIPT, ['clear', DATA_DIR], { parseJson: true, timeout: 10000 });
       return {
         reply: parsed?.ok ? `Cleared saved Face ID profile, ${userName}.` : 'Could not clear Face ID profile.',
         action: 'face_clear',
