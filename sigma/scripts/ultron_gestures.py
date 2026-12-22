@@ -144,7 +144,45 @@ def map_to_screen(nx, ny, sw, sh):
     y_min, y_max = 0.14, 0.82
     ux = max(0.0, min(1.0, (nx - x_min) / (x_max - x_min)))
     uy = max(0.0, min(1.0, (ny - y_min) / (y_max - y_min)))
-    return int(ux * (sw - 1)), int(uy * (sh - 1))
+    return ux * (sw - 1), uy * (sh - 1)
+
+
+class OneEuroFilter:
+    """Adaptive low-pass filter: ultra-steady when still, fast with zero lag when sweeping."""
+
+    def __init__(self, min_cutoff=0.85, beta=0.04, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    def _alpha(self, dt, cutoff):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / max(1e-4, dt))
+
+    def reset(self, value=None, now=None):
+        self.x_prev = value
+        self.dx_prev = 0.0
+        self.t_prev = now
+
+    def __call__(self, x, now):
+        if self.x_prev is None or self.t_prev is None:
+            self.x_prev = float(x)
+            self.t_prev = now
+            return float(x)
+        dt = max(1e-3, now - self.t_prev)
+        self.t_prev = now
+        dx = (x - self.x_prev) / dt
+        a_d = self._alpha(dt, self.d_cutoff)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+        self.dx_prev = dx_hat
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(dt, cutoff)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = x_hat
+        return x_hat
 
 
 def create_landmarker():
@@ -154,9 +192,9 @@ def create_landmarker():
         base_options=mp.tasks.BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=mp.tasks.vision.RunningMode.VIDEO,
         num_hands=1,
-        min_hand_detection_confidence=0.58,
-        min_hand_presence_confidence=0.58,
-        min_tracking_confidence=0.58,
+        min_hand_detection_confidence=0.68,
+        min_hand_presence_confidence=0.68,
+        min_tracking_confidence=0.68,
     )
     return mp.tasks.vision.HandLandmarker.create_from_options(opts)
 
@@ -182,13 +220,19 @@ def main():
 
     sw, sh = get_screen_size()
     smooth_x, smooth_y = get_cursor_pos()
+    filter_x = OneEuroFilter(min_cutoff=0.85, beta=0.045)
+    filter_y = OneEuroFilter(min_cutoff=0.85, beta=0.045)
+
+    left_pinch_frames = 0
     pinch_active = False
     pinch_started_at = 0.0
     dragging = False
     last_click_release_at = 0.0
     pending_single_click = False
 
+    right_pinch_frames = 0
     right_pinch_active = False
+    two_finger_frames = 0
     prev_scroll_y = None
     prev_zoom_y = None
     swipe_hist_x = collections.deque(maxlen=7)
@@ -227,6 +271,9 @@ def main():
                     user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
                     dragging = False
                     emit_event('drag_end')
+                left_pinch_frames = 0
+                right_pinch_frames = 0
+                two_finger_frames = 0
                 pinch_active = False
                 right_pinch_active = False
                 prev_scroll_y = None
@@ -243,73 +290,101 @@ def main():
             pinch_idx = dist2d(lm[4], lm[8]) / hand_scale
             pinch_mid = dist2d(lm[4], lm[12]) / hand_scale
 
-            # 1. Right Click: Thumb + Middle pinch (when not scrolling/swiping)
-            if pinch_mid < 0.35 and not right_pinch_active and (now - cooldowns.get('rclick', 0)) > 0.75:
-                right_pinch_active = True
-                cooldowns['rclick'] = now
-                mouse_click('right')
-                cx, cy = get_cursor_pos()
-                emit_event('right_click', x=cx, y=cy, label='RIGHT CLICK')
-            elif pinch_mid > 0.48:
-                right_pinch_active = False
+            # 1. Right Click: intentional Thumb + Middle pinch with middle extended forward (never curled in palm!)
+            middle_forward = dist2d(lm[0], lm[12]) > hand_scale * 0.96 and lm[12].y < lm[9].y + 0.03
+            is_right_pinch_pose = (
+                pinch_mid < 0.28
+                and pinch_idx > 0.44
+                and index_up
+                and middle_forward
+                and not ring_up
+                and not pinky_up
+                and not dragging
+                and not pinch_active
+            )
+            if is_right_pinch_pose:
+                right_pinch_frames += 1
+                if right_pinch_frames >= 2 and not right_pinch_active and (now - cooldowns.get('rclick', 0)) > 0.85:
+                    right_pinch_active = True
+                    cooldowns['rclick'] = now
+                    mouse_click('right')
+                    cx, cy = get_cursor_pos()
+                    emit_event('right_click', x=cx, y=cy, label='RIGHT CLICK')
+            else:
+                right_pinch_frames = 0
+                if pinch_mid > 0.44 or not middle_forward:
+                    right_pinch_active = False
 
-            # 2. Left Click / Double-Click / Drag: Thumb + Index pinch (ring & pinky folded so palm/3-finger never misclick)
-            if pinch_idx < 0.35 and not pinch_active and not middle_up and not ring_up and not pinky_up:
-                pinch_active = True
-                pinch_started_at = now
-                if pending_single_click and (now - last_click_release_at) <= 0.45:
-                    # Immediate double-click on second pinch
-                    pending_single_click = False
-                    mouse_click('left')
-                    cx, cy = get_cursor_pos()
-                    emit_event('double_click', x=cx, y=cy, label='DOUBLE CLICK')
-                    last_click_release_at = 0.0
-                else:
-                    mouse_click('left')
-                    pending_single_click = True
-                    cx, cy = get_cursor_pos()
-                    emit_event('click', x=cx, y=cy, label='CLICK')
-            elif pinch_active:
-                if not dragging and (now - pinch_started_at) >= 0.55 and pinch_idx < 0.44:
-                    dragging = True
-                    pending_single_click = False
-                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                    emit_event('drag_start', label='DRAGGING')
-                elif pinch_idx > 0.48:
-                    pinch_active = False
-                    if dragging:
-                        dragging = False
-                        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                        emit_event('drag_end', label='DROP')
+            # 2. Left Click / Double-Click / Drag: tight Thumb + Index pinch (2-frame debounce)
+            is_left_pinch_pose = (
+                pinch_idx < 0.29
+                and pinch_mid > 0.38
+                and not middle_up
+                and not ring_up
+                and not pinky_up
+                and not right_pinch_active
+            )
+            if is_left_pinch_pose and not pinch_active:
+                left_pinch_frames += 1
+                if left_pinch_frames >= 2:
+                    pinch_active = True
+                    pinch_started_at = now
+                    if pending_single_click and (now - last_click_release_at) <= 0.48:
+                        pending_single_click = False
+                        mouse_click('left')
+                        cx, cy = get_cursor_pos()
+                        emit_event('double_click', x=cx, y=cy, label='DOUBLE CLICK')
+                        last_click_release_at = 0.0
                     else:
-                        last_click_release_at = now
+                        mouse_click('left')
+                        pending_single_click = True
+                        cx, cy = get_cursor_pos()
+                        emit_event('click', x=cx, y=cy, label='CLICK')
+            else:
+                if not is_left_pinch_pose:
+                    left_pinch_frames = 0
+                if pinch_active:
+                    if not dragging and (now - pinch_started_at) >= 0.55 and pinch_idx < 0.40:
+                        dragging = True
+                        pending_single_click = False
+                        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                        emit_event('drag_start', label='DRAGGING')
+                    elif pinch_idx > 0.44:
+                        pinch_active = False
+                        if dragging:
+                            dragging = False
+                            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                            emit_event('drag_end', label='DROP')
+                        else:
+                            last_click_release_at = now
 
-            # 3. Air Mouse Cursor Movement (1 finger up: Index, or dragging while pinched)
+            # 3. Air Mouse Cursor Movement (One-Euro filtered + cursor freeze during pinch click)
             if (index_up and not middle_up and not ring_up and not pinky_up) or dragging:
+                two_finger_frames = 0
                 prev_scroll_y = None
                 prev_zoom_y = None
                 swipe_hist_x.clear()
                 hold_name = None
 
-                # Slight freeze for 110ms right when pinching to prevent click jitter
-                if not (pinch_active and not dragging and (now - pinch_started_at) < 0.14):
-                    tx, ty = map_to_screen(lm[8].x, lm[8].y, sw, sh)
-                    dx = tx - smooth_x
-                    dy = ty - smooth_y
-                    step_dist = math.hypot(dx, dy)
-                    if step_dist > 2.2:
-                        alpha = 0.55 if step_dist > 45 else 0.30
-                        smooth_x = int(smooth_x + dx * alpha)
-                        smooth_y = int(smooth_y + dy * alpha)
+                # Freeze cursor briefly right around pinch onset/click so button aim stays locked
+                if not ((left_pinch_frames > 0 or pinch_active) and not dragging and (now - pinch_started_at) < 0.22):
+                    rx, ry = map_to_screen(lm[8].x, lm[8].y, sw, sh)
+                    fx = int(filter_x(rx, now))
+                    fy = int(filter_y(ry, now))
+                    if math.hypot(fx - smooth_x, fy - smooth_y) >= 1.5:
+                        smooth_x, smooth_y = fx, fy
                         user32.SetCursorPos(smooth_x, smooth_y)
                 time.sleep(0.015)
                 continue
 
-            # 4. Two-Finger Trackpad Mode (Index + Middle up, Ring & Pinky down):
-            #    Slide vertically = smooth Scroll | Flick horizontally = Swipe Left / Right!
-            if index_up and middle_up and not ring_up and not pinky_up:
+            # 4. Two-Finger Trackpad Mode (2-frame settle before scrolling/swiping)
+            if index_up and middle_up and not ring_up and not pinky_up and pinch_idx > 0.40 and pinch_mid > 0.40:
+                two_finger_frames += 1
                 prev_zoom_y = None
                 hold_name = None
+                if two_finger_frames < 2:
+                    time.sleep(0.02)
+                    continue
                 mid_x = (lm[8].x + lm[12].x) * 0.5
                 mid_y = (lm[8].y + lm[12].y) * 0.5
                 swipe_hist_x.append((now, mid_x))
@@ -333,15 +408,16 @@ def main():
 
                 if prev_scroll_y is not None:
                     dy = mid_y - prev_scroll_y
-                    if abs(dy) > 0.008:
-                        wheel = int(-dy * 1650)
-                        wheel = max(-360, min(360, wheel))
+                    if abs(dy) > 0.009:
+                        wheel = int(-dy * 1550)
+                        wheel = max(-320, min(320, wheel))
                         if abs(wheel) >= 18:
                             mouse_scroll(wheel)
                 prev_scroll_y = mid_y
                 time.sleep(0.02)
                 continue
 
+            two_finger_frames = 0
             prev_scroll_y = None
 
             # 5. Three-Finger Precision Mode (Index + Middle + Ring up, Pinky down):
