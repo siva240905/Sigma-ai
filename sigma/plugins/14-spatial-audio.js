@@ -27,32 +27,63 @@ export default {
   ],
 
   async match(input, context = {}) {
-    const clean = String(input || '').trim();
+    const clean = String(input || '')
+      .trim()
+      .replace(/^(?:hey\s+sigma|sigma|please|can\s+you|could\s+you)\s+/i, '')
+      .replace(/[.!?]+$/, '')
+      .trim();
     const lower = clean.toLowerCase();
     const userName = userNameOf(context);
 
     // 1. Project Minority Touchless Gestures
-    if (/^(?:start|enable|activate)\s+(?:hand\s+)?gestures(?:\s+control)?$|^gesture\s+control\s+on$/i.test(lower)) {
+    if (
+      /^(?:(?:start|enable|activate|turn\s+on)\s+(?:the\s+)?(?:hand\s+)?gestures?(?:\s+control)?|gesture(?:\s+control)?\s+on)$/i.test(
+        lower
+      )
+    ) {
       if (gestureDaemon && gestureDaemon.exitCode === null) {
         return { reply: `Touchless hand gesture control is already running, ${userName}.`, action: 'gestures_already_on' };
       }
       const port = Number(context.settings?.port || 4242);
-      gestureDaemon = spawnPythonDaemon(GESTURE_SCRIPT, [`http://127.0.0.1:${port}`]);
-      let statusLine = '';
-      gestureDaemon.stdout.once('data', (chunk) => { statusLine = chunk.toString().trim(); });
-      await new Promise((r) => setTimeout(r, 900));
-      if (gestureDaemon.exitCode !== null) {
+      const proc = spawnPythonDaemon(GESTURE_SCRIPT, [String(port)]);
+      gestureDaemon = proc;
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      const startup = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        };
+        const timer = setTimeout(() => finish({ ok: proc.exitCode === null, timeout: true }), 5000);
+        proc.stdout.on('data', (chunk) => {
+          stdoutBuf += chunk.toString();
+          if (stdoutBuf.includes('"ready": true') || stdoutBuf.includes('"ready":true')) {
+            finish({ ok: true });
+          }
+        });
+        proc.stderr.on('data', (chunk) => { stderrBuf += chunk.toString(); });
+        proc.once('exit', (code) => finish({ ok: false, code }));
+      });
+      if (!startup.ok || proc.exitCode !== null) {
         gestureDaemon = null;
-        return { reply: `Could not start webcam gesture daemon (${statusLine || 'check camera availability'}).`, action: 'error' };
+        const reason = stderrBuf.trim() || stdoutBuf.trim() || 'check camera availability';
+        return { reply: `Could not start webcam gesture daemon (${reason}).`, action: 'error' };
       }
       return {
-        reply: `Project Minority activated, ${userName}: open palm wakes Sigma, peace toggles play/pause, thumb up/down adjusts volume, fist locks PC.`,
+        reply: `Project Minority activated, ${userName}: open palm wakes Sigma, peace toggles play/pause, swipe left/right changes tracks, vertical movement adjusts volume, fist locks PC.`,
         action: 'gestures_started',
         verified: true
       };
     }
 
-    if (/^(?:stop|disable|deactivate)\s+(?:hand\s+)?gestures(?:\s+control)?$|^gesture\s+control\s+off$/i.test(lower)) {
+    if (
+      /^(?:(?:stop|disable|deactivate|turn\s+off)\s+(?:the\s+)?(?:hand\s+)?gestures?(?:\s+control)?|gesture(?:\s+control)?\s+off)$/i.test(
+        lower
+      )
+    ) {
       if (!gestureDaemon || gestureDaemon.exitCode !== null) {
         gestureDaemon = null;
         return { reply: `Touchless gesture control is not currently active, ${userName}.`, action: 'gestures_already_off' };
@@ -62,7 +93,7 @@ export default {
       return { reply: `Stopped Project Minority hand gesture tracking, ${userName}.`, action: 'gestures_stopped', verified: true };
     }
 
-    if (/^gesture\s+status$/i.test(lower)) {
+    if (/^(?:check\s+)?gesture(?:\s+control)?\s+status$/i.test(lower)) {
       const running = Boolean(gestureDaemon && gestureDaemon.exitCode === null);
       return {
         reply: `Touchless Gesture Daemon is ${running ? 'ACTIVE' : 'OFF'}.`,

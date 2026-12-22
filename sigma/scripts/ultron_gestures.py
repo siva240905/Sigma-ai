@@ -5,11 +5,16 @@ import ctypes
 import json
 import sys
 import time
+import urllib.parse
 import urllib.request
 import cv2
 import numpy as np
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 4242
+RAW_ARG = sys.argv[1] if len(sys.argv) > 1 else '4242'
+if RAW_ARG.startswith('http://') or RAW_ARG.startswith('https://'):
+    PORT = urllib.parse.urlparse(RAW_ARG).port or 4242
+else:
+    PORT = int(RAW_ARG)
 PID_FILE = sys.argv[2] if len(sys.argv) > 2 else ''
 
 user32 = ctypes.windll.user32
@@ -101,8 +106,10 @@ def main():
         cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         sys.stderr.write('No webcam available\n')
+        sys.stderr.flush()
         sys.exit(1)
 
+    print(json.dumps({'ok': True, 'ready': True, 'port': PORT}), flush=True)
     history_x = collections.deque(maxlen=10)
     history_y = collections.deque(maxlen=10)
     cooldowns = {}
