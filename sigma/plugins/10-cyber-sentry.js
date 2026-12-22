@@ -198,7 +198,7 @@ export default {
 
     // 5. Webcam Biometric Face ID & Snapshots (via ultron_vision.py)
     if (
-      /^(?:(?:face\s+)?(?:id\s+)?(?:enroll|register|save)|(?:enroll|register|save)\s+(?:my\s+|the\s+)?(?:face|space)(?:\s+id)?)(?:\s+face)?$/i.test(
+      /^(?:(?:face\s+|id\s+)?(?:enroll|register|save)\s+(?:my\s+|the\s+)?(?:face|space|face\s+id|id)|(?:face(?:\s+id)?)\s+(?:enroll|register|save))$/i.test(
         lower
       )
     ) {
