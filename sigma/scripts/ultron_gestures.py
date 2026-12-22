@@ -84,11 +84,15 @@ def detect_gesture(frame, history_x, history_y):
 
     hull = cv2.convexHull(largest, returnPoints=False)
     if hull is not None and len(hull) > 3:
-        defects = cv2.convexityDefects(largest, hull)
+        try:
+            defects = cv2.convexityDefects(largest, hull)
+        except Exception:
+            defects = None
         fingers = 0
         if defects is not None:
-            for i in range(defects.shape[0]):
-                _, _, _, d = defects[i, 0]
+            rows = np.asarray(defects).reshape(-1, 4)
+            for row in rows:
+                d = int(row[3])
                 if d > 12000:
                     fingers += 1
         if fingers >= 4:
@@ -120,7 +124,10 @@ def main():
                 time.sleep(0.1)
                 continue
             frame = cv2.flip(frame, 1)
-            g = detect_gesture(frame, history_x, history_y)
+            try:
+                g = detect_gesture(frame, history_x, history_y)
+            except Exception:
+                g = None
             now = time.time()
             if g and now - cooldowns.get(g, 0) > 2.2:
                 cooldowns[g] = now
