@@ -109,7 +109,7 @@ export function writeDataJson(filename, data) {
  */
 export function resolveKnownFolder(raw = '') {
   const clean = String(raw || '').trim().replace(/^["']|["']$/g, '');
-  const lower = clean.toLowerCase();
+  const lower = clean.toLowerCase().replace(/\s+folder$/i, '').trim();
   const home = os.homedir();
   const map = {
     desktop: path.join(home, 'Desktop'),
@@ -126,6 +126,17 @@ export function resolveKnownFolder(raw = '') {
     home
   };
   if (map[lower]) return map[lower];
+  const subPathMatch = lower.match(/^(desktop|downloads?|documents?|docs|pictures|music|videos|home|project|sigma)[\\\/\s]+(.+)$/i);
+  if (subPathMatch) {
+    const baseKey = subPathMatch[1].toLowerCase();
+    const subRel = clean.slice(subPathMatch[1].length).replace(/^[\\\/\s]+/, '');
+    if (map[baseKey] && subRel) return path.join(map[baseKey], subRel);
+  }
+  const nestedInMatch = clean.match(/^(.+?)\s+(?:in|inside|of)\s+(?:my\s+)?(desktop|downloads?|documents?|docs|pictures|music|videos)$/i);
+  if (nestedInMatch) {
+    const parent = map[nestedInMatch[2].toLowerCase()];
+    if (parent) return path.join(parent, nestedInMatch[1].trim());
+  }
   if (!clean) return path.join(home, 'Desktop');
   if (clean.startsWith('~')) return path.join(home, clean.slice(1));
   return path.resolve(clean);

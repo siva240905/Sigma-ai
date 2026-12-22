@@ -13,23 +13,66 @@ import {
 } from '../lib/ultron-utils.js';
 
 const FILE_UNDO_LOG = 'file_forge_undo.json';
+const FILE_STATE_LOG = 'file_forge_state.json';
 const PURGE_SAFETY_MARGIN_MS = 15 * 60 * 1000;
 
 const ORGANIZE_CATEGORIES = {
+  PDF: ['.pdf'],
+  Word: ['.docx', '.doc', '.rtf', '.odt'],
+  Excel: ['.xlsx', '.xls', '.csv', '.ods'],
+  PowerPoint: ['.pptx', '.ppt', '.odp'],
+  Text: ['.txt', '.md', '.log'],
   Images: ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico'],
-  Documents: ['.pdf', '.docx', '.doc', '.txt', '.md', '.xlsx', '.xls', '.csv', '.pptx'],
   Archives: ['.zip', '.rar', '.7z', '.tar', '.gz'],
   Installers: ['.exe', '.msi', '.apk', '.dmg'],
-  Code: ['.js', '.ts', '.py', '.java', '.cpp', '.c', '.html', '.css', '.json'],
+  Code: ['.js', '.ts', '.py', '.java', '.cpp', '.c', '.html', '.css', '.json', '.xml', '.sql', '.sh', '.bat', '.ps1'],
   Media: ['.mp3', '.wav', '.mp4', '.mkv', '.mov', '.avi']
 };
 
-function categoryForExt(ext) {
-  const lower = ext.toLowerCase();
+function categoryForFile(fileName, options = {}) {
+  const lowerName = String(fileName || '').toLowerCase();
+  if (options.separateResume && /\b(?:resume|cv)\b|[_-]resume|resume[_-]/i.test(lowerName)) {
+    return 'Resume';
+  }
+  const lowerExt = path.extname(lowerName);
   for (const [cat, exts] of Object.entries(ORGANIZE_CATEGORIES)) {
-    if (exts.includes(lower)) return cat;
+    if (exts.includes(lowerExt)) return cat;
   }
   return 'Misc';
+}
+
+function getLastActiveFolder() {
+  const st = readDataJson(FILE_STATE_LOG, {});
+  return st.lastFolder && fs.existsSync(st.lastFolder) ? st.lastFolder : '';
+}
+
+function setLastActiveFolder(folder) {
+  if (folder && fs.existsSync(folder)) {
+    writeDataJson(FILE_STATE_LOG, { lastFolder: folder, updatedAt: new Date().toISOString() });
+  }
+}
+
+function resolveOrganizeTarget(rawTarget) {
+  const trimmed = String(rawTarget || '').trim();
+  const home = os.homedir();
+  const isContextRef = !trimmed || /^(?:this|that|the|same|current)?\s*(?:folders?|directory|it)$/i.test(trimmed);
+  if (!isContextRef) {
+    return resolveKnownFolder(trimmed);
+  }
+  const last = getLastActiveFolder() || path.join(home, 'Downloads');
+  const hasLoose = (dir) => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.isFile() && !e.name.startsWith('.') && !/\.lnk$/i.test(e.name));
+    } catch {
+      return false;
+    }
+  };
+  if (hasLoose(last)) return last;
+  const subDocs = path.join(last, 'Documents');
+  if (fs.existsSync(subDocs) && hasLoose(subDocs)) return subDocs;
+  const dlDocs = path.join(home, 'Downloads', 'Documents');
+  if (fs.existsSync(dlDocs) && hasLoose(dlDocs)) return dlDocs;
+  return last;
 }
 
 async function extractDocumentText(filePath) {
@@ -132,6 +175,7 @@ export default {
     if (listMatch && /(?:desktop|downloads?|documents?|pictures|music|videos|temp|\\|\/|:)/i.test(clean) && /\bfiles?\b/i.test(clean)) {
       const targetDir = resolveKnownFolder(listMatch[1].replace(/\bfiles?\b/gi, '').trim());
       if (!fs.existsSync(targetDir)) return { reply: `Folder not found: ${targetDir}`, action: 'error' };
+      setLastActiveFolder(targetDir);
       const entries = fs.readdirSync(targetDir, { withFileTypes: true }).slice(0, 25);
       const formatted = entries.map((e) => (e.isDirectory() ? `[DIR] ${e.name}` : e.name));
       return {
@@ -143,16 +187,41 @@ export default {
       };
     }
 
-    // 2. Organize folder by category + save undo log
-    const orgMatch = clean.match(/^organi[sz]e(?:d|s|ing)?\s+(?:the\s+|my\s+)?(.+?)(?:\s+folder)?$/i);
-    if (orgMatch && !/^protocols?$/i.test(orgMatch[1])) {
-      const folder = resolveKnownFolder(orgMatch[1]);
+    // 2. Organize folder by category (PDF, Word, Excel, PowerPoint, Text, Resume, etc.) + save undo log
+    const explicitPathMatch = clean.match(/([A-Za-z]:\\[^,"\r\n]+?(?=\s+(?:by|into|separated|separate|organize|organise)\b|$))/i);
+    const hasOrganizeIntent =
+      /\borgani[sz]e(?:d|s|ing)?\b/i.test(clean) ||
+      /\bseparate(?:\s+the)?\s+folders?\b/i.test(clean) ||
+      (/\bseparate\b/i.test(clean) && /\b(?:pdf|words?|excels?|documents?|resumes?)\b/i.test(clean));
+    if (hasOrganizeIntent && !/\bprotocols?\b/i.test(lower)) {
+      let targetRaw = '';
+      if (explicitPathMatch) {
+        targetRaw = explicitPathMatch[1].trim();
+      } else {
+        const directOrg = clean.match(
+          /(?:organi[sz]e(?:d|s|ing)?|separate(?:\s+into)?|sort)\s+(?:the\s+|my\s+|their\s+|these\s+)?(.+?)(?=\s+(?:by|into|with|separated|for)\s+|\s+folder$|$)/i
+        );
+        const cand = directOrg ? directOrg[1].replace(/\s+folders?$/i, '').trim() : '';
+        const isGenericOrCats =
+          !cand ||
+          /^(?:folders?|it|files?|them|separate|their|these|this)$/i.test(cand) ||
+          /^(?:folders?\s+)?(?:pdf|words?|excels?|documents?|resumes?|powerpoints?|ppt)/i.test(cand);
+        if (!isGenericOrCats) {
+          targetRaw = cand;
+        } else {
+          const inFolder = clean.match(/\bin\s+(?:the\s+|my\s+)?(this\s+folder|that\s+folder|downloads?(?:[\\\/]documents?)?|desktop|documents?)(?:\s+folder)?/i);
+          if (inFolder) targetRaw = inFolder[1];
+        }
+      }
+      const folder = resolveOrganizeTarget(targetRaw);
       if (!fs.existsSync(folder)) return { reply: `Folder not found: ${folder}`, action: 'error' };
+      const separateResume = /\bresumes?\b|\bcv\b/i.test(clean);
       const entries = fs.readdirSync(folder, { withFileTypes: true }).filter((e) => e.isFile());
       const moves = [];
+      const bucketCounts = {};
       for (const ent of entries) {
         if (ent.name.startsWith('.') || /\.lnk$/i.test(ent.name)) continue;
-        const cat = categoryForExt(path.extname(ent.name));
+        const cat = categoryForFile(ent.name, { separateResume });
         const destDir = path.join(folder, cat);
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
         const src = path.join(folder, ent.name);
@@ -164,12 +233,17 @@ export default {
         try {
           fs.renameSync(src, dst);
           moves.push({ from: src, to: dst });
+          bucketCounts[cat] = (bucketCounts[cat] || 0) + 1;
         } catch {}
       }
+      setLastActiveFolder(folder);
       if (moves.length) writeDataJson(FILE_UNDO_LOG, { timestamp: new Date().toISOString(), moves });
+      const breakdown = Object.entries(bucketCounts)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
       return {
         reply: moves.length
-          ? `Organized ${moves.length} file(s) in ${folder} into category folders, ${userName}. Say "undo file action" to revert.`
+          ? `Organized ${moves.length} file(s) in ${folder} into separate folders (${breakdown}), ${userName}. Say "undo file action" to revert.`
           : `No loose files needed organizing in ${folder}, ${userName}.`,
         action: 'folder_organized',
         verified: true
