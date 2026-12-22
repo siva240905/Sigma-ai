@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runShellCommand } from '../lib/actions.js';
+import { runSigmaPointer } from '../lib/jiwa.js';
 import { ROOT_DIR } from '../lib/storage.js';
 import { runPythonScript, spawnPythonDaemon, userNameOf } from '../lib/ultron-utils.js';
 
@@ -37,7 +38,7 @@ export default {
 
     // 1. Project Minority Touchless Gestures
     if (
-      /^(?:(?:start|enable|activate|turn\s+on)\s+(?:the\s+)?(?:hand\s+)?gestures?(?:\s+control)?|gesture(?:\s+control)?\s+on)$/i.test(
+      /^(?:(?:start|enable|activate|turn\s+on)\s+(?:the\s+)?(?:(?:hand\s+)?gestures?|air\s+mouse|sigma\s+mouse|hand\s+mouse)(?:\s+control)?|(?:gesture|air\s+mouse|sigma\s+mouse)(?:\s+control)?\s+on)$/i.test(
         lower
       )
     ) {
@@ -57,30 +58,48 @@ export default {
           clearTimeout(timer);
           resolve(res);
         };
-        const timer = setTimeout(() => finish({ ok: proc.exitCode === null, timeout: true }), 5000);
+        const timer = setTimeout(() => finish({ ok: proc.exitCode === null, timeout: true }), 8000);
         proc.stdout.on('data', (chunk) => {
-          stdoutBuf += chunk.toString();
-          if (stdoutBuf.includes('"ready": true') || stdoutBuf.includes('"ready":true')) {
-            finish({ ok: true });
+          const text = chunk.toString();
+          stdoutBuf += text;
+          for (const rawLine of text.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            try {
+              const evt = JSON.parse(line);
+              if (evt.ready) finish({ ok: true });
+              else if (evt.event && evt.label) {
+                runSigmaPointer({
+                  op: 'ripple',
+                  ...(typeof evt.x === 'number' && typeof evt.y === 'number' ? { x: evt.x, y: evt.y } : {}),
+                  label: evt.label,
+                  autoHideMs: 2400
+                }).catch(() => {});
+              }
+            } catch {}
           }
         });
         proc.stderr.on('data', (chunk) => { stderrBuf += chunk.toString(); });
-        proc.once('exit', (code) => finish({ ok: false, code }));
+        proc.once('exit', (code) => {
+          if (gestureDaemon === proc) gestureDaemon = null;
+          finish({ ok: false, code });
+        });
       });
       if (!startup.ok || proc.exitCode !== null) {
         gestureDaemon = null;
         const reason = stderrBuf.trim() || stdoutBuf.trim() || 'check camera availability';
-        return { reply: `Could not start webcam gesture daemon (${reason}).`, action: 'error' };
+        return { reply: `Could not start webcam Air Mouse daemon (${reason}).`, action: 'error' };
       }
+      runSigmaPointer({ op: 'show', label: 'AIR MOUSE READY', autoHideMs: 2200 }).catch(() => {});
       return {
-        reply: `Project Minority activated, ${userName}: open palm wakes Sigma, peace toggles play/pause, swipe left/right changes tracks, vertical movement adjusts volume, fist locks PC.`,
+        reply: `Sigma Air Mouse activated, ${userName}: 1-finger moves cursor, pinch clicks/double-clicks/drags, thumb+middle pinch right-clicks, 2-finger slides scroll or swipe left/right, 3-finger zooms or switches tabs, open palm wakes Sigma (PC lock disabled).`,
         action: 'gestures_started',
         verified: true
       };
     }
 
     if (
-      /^(?:(?:stop|disable|deactivate|turn\s+off)\s+(?:the\s+)?(?:hand\s+)?gestures?(?:\s+control)?|gesture(?:\s+control)?\s+off)$/i.test(
+      /^(?:(?:stop|disable|deactivate|turn\s+off)\s+(?:the\s+)?(?:hand\s+|air\s+)?(?:gestures?|mouse)(?:\s+control)?|gesture(?:\s+control)?\s+off)$/i.test(
         lower
       )
     ) {
@@ -90,7 +109,8 @@ export default {
       }
       try { gestureDaemon.kill(); } catch {}
       gestureDaemon = null;
-      return { reply: `Stopped Project Minority hand gesture tracking, ${userName}.`, action: 'gestures_stopped', verified: true };
+      runSigmaPointer({ op: 'hide' }).catch(() => {});
+      return { reply: `Stopped Sigma Air Mouse & hand gesture tracking, ${userName}.`, action: 'gestures_stopped', verified: true };
     }
 
     if (/^(?:check\s+)?gesture(?:\s+control)?\s+status$/i.test(lower)) {

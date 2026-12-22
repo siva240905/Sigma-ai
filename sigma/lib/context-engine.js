@@ -131,7 +131,7 @@ export function analyzeFollowUp(input, conv, recentMessages = []) {
     hasHistory &&
       (hasPriorCode || hasPriorProject) &&
       (isContinue || isModificationVerb || hasAnaphora) &&
-      !/\b(notepad|chrome|youtube|whatsapp|gmail|leetcode|bluetooth|volume|brightness|battery|pc performance|lock pc|shutdown|gestures?|webcam|face|bounty|bounties|cerebro|protocol|preset|monitors?|purge|temp|recycle|downloads?|desktop|documents?|folders?|files?|wallpaper|sfx|sound effects?|steam|adb|clipboard|process|lights?|room theme|war room|sentry|ports?|ssl|dns|meeting|evolved tools?)\b/i.test(lower)
+      !/\b(notepad|chrome|youtube|whatsapp|gmail|leetcode|bluetooth|volume|brightness|battery|pc performance|lock pc|shutdown|gestures?|air mouse|sigma mouse|hand mouse|webcam|face|bounty|bounties|cerebro|protocol|preset|monitors?|purge|temp|recycle|downloads?|desktop|documents?|folders?|files?|wallpaper|sfx|sound effects?|steam|adb|clipboard|process|lights?|room theme|war room|sentry|ports?|ssl|dns|meeting|evolved tools?)\b/i.test(lower)
   );
 
   const isFollowUp = Boolean(
