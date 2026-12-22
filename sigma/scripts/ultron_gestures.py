@@ -253,9 +253,8 @@ def main():
             elif pinch_mid > 0.48:
                 right_pinch_active = False
 
-            # 2. Left Click / Double-Click / Drag: Thumb + Index pinch
-            is_pointing_pose = index_up and not ring_up and not pinky_up
-            if pinch_idx < 0.36 and not pinch_active and not middle_up:
+            # 2. Left Click / Double-Click / Drag: Thumb + Index pinch (ring & pinky folded so palm/3-finger never misclick)
+            if pinch_idx < 0.35 and not pinch_active and not middle_up and not ring_up and not pinky_up:
                 pinch_active = True
                 pinch_started_at = now
                 if pending_single_click and (now - last_click_release_at) <= 0.45:
