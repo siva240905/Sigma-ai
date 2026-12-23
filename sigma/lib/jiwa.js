@@ -439,12 +439,35 @@ export function parseExtendedShortcut(lower) {
   return null;
 }
 
+const DEFAULT_WORKFLOWS = {
+  'leetcode solving': {
+    name: 'leetcode solving',
+    action: 'leetcode_solve_workflow',
+    steps: [
+      'open leetcode in chrome',
+      'click daily question & find answer',
+      'type the answer',
+      'click submit button'
+    ],
+    fields: [],
+    updatedAt: '2026-12-23T08:38:00.000Z'
+  }
+};
+
 export function loadWorkflows() {
   try {
-    if (!fs.existsSync(WORKFLOWS_FILE)) return {};
-    return JSON.parse(fs.readFileSync(WORKFLOWS_FILE, 'utf8')) || {};
+    if (!fs.existsSync(WORKFLOWS_FILE)) {
+      writeWorkflows(DEFAULT_WORKFLOWS);
+      return structuredClone(DEFAULT_WORKFLOWS);
+    }
+    const parsed = JSON.parse(fs.readFileSync(WORKFLOWS_FILE, 'utf8')) || {};
+    if (Object.keys(parsed).length === 0) {
+      writeWorkflows(DEFAULT_WORKFLOWS);
+      return structuredClone(DEFAULT_WORKFLOWS);
+    }
+    return parsed;
   } catch {
-    return {};
+    return structuredClone(DEFAULT_WORKFLOWS);
   }
 }
 
