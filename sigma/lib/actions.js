@@ -1709,7 +1709,7 @@ export async function transcribeAudioWithGemini(base64Audio, mimeType) {
   return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
 }
 
-async function executeStructuredAction(action, { isMobile = false } = {}) {
+async function executeStructuredAction(action, { isMobile = false, input = '' } = {}) {
   if (!action || !action.type) return { tag: null };
   if (action.type === 'open_app') {
     if (isMobile) {
@@ -1746,7 +1746,9 @@ async function executeStructuredAction(action, { isMobile = false } = {}) {
     if (!/^https?:\/\//i.test(normalizedUrl)) {
       return { tag: 'ignored_non_http_url' };
     }
-    await openSafeUrl(normalizedUrl);
+    const bm = String(input || '').match(/\b(?:in|on|with|using)\s+(?:google\s+)?(chrome|brave|edge)\b/i);
+    const reqBrowser = bm ? (bm[1].toLowerCase() === 'edge' ? 'msedge' : bm[1].toLowerCase()) : '';
+    await openSafeUrl(normalizedUrl, reqBrowser ? { browser: reqBrowser } : {});
     return { tag: `opened_url:${normalizedUrl}` };
   } else if (action.type === 'play_song' && action.value) {
     const video = await findYouTubeVideo(String(action.value));
@@ -2097,7 +2099,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
       };
     }
 
-    const runWfMatch = input.match(/^run\s+workflow\s+(.+)$/i);
+    const runWfMatch = input.match(/^run\s+workflow\s+(?:for\s+)?(.+)$/i);
     if (runWfMatch) {
       const rawArg = runWfMatch[1].trim();
       const parts = rawArg.split(/\s+/);
@@ -3228,7 +3230,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         liveContextText: liveCtx?.contextText || ''
       });
       if (ai && ai.reply) {
-        const execResult = await executeStructuredAction(ai.action, { isMobile });
+        const execResult = await executeStructuredAction(ai.action, { isMobile, input });
         appendHistory({ input, action: execResult.tag || 'gemini', ok: true });
         return {
           reply: execResult.overrideReply || ai.reply,

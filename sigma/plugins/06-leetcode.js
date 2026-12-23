@@ -102,23 +102,32 @@ export default {
   async match(input, context = {}) {
     const { isMobile, askGemini, settings = {}, taskId = '', screenAuthorized } = context;
     const clean = input.trim();
-    const lower = clean.toLowerCase().replace(/[.!?]+$/, '');
+    const lower = clean
+      .toLowerCase()
+      .replace(/^(?:please\s+|can\s+you\s+|could\s+you\s+)+/i, '')
+      .replace(/[.!?]+$/, '')
+      .trim()
+      .replace(/\blead\s*code\b|\bleet\s+code\b/g, 'leetcode');
+    const browserMatch = lower.match(/\b(?:in|on|with|using)\s+(?:google\s+)?(chrome|brave|edge)\b/i);
+    const reqBrowser = browserMatch ? (browserMatch[1].toLowerCase() === 'edge' ? 'msedge' : browserMatch[1].toLowerCase()) : '';
+    const lowerNoBrowser = lower.replace(/\s+(?:in|on|with|using)\s+(?:google\s+)?(?:chrome|brave(?:\s+browser)?|microsoft\s+edge|edge)\b/gi, '').trim();
 
     // 4-Step Automated LeetCode Solving Workflow (Open Chrome -> Daily Question & Solve -> Type Answer -> Submit)
     if (
       !isMobile &&
-      /^(?:(?:please\s+)?(?:start|run|execute|launch|do)?\s*(?:the\s+)?(?:leetcode\s+(?:daily\s+)?solv(?:e|ing)(?:\s+workflow)?|solve\s+(?:today'?s?\s+)?leetcode(?:\s+daily)?(?:\s+(?:question|problem))?(?:\s+in\s+chrome)?(?:\s+(?:workflow|and\s+submit))?|leetcode\s+workflow))$/i.test(
-        lower
+      /^(?:(?:start|run|execute|launch|do)?\s*(?:the\s+)?(?:leetcode(?:\s+daily)?\s+solv(?:e|ing)(?:\s+workflow)?|solve\s+(?:today'?s?\s+)?(?:daily\s+)?leetcode(?:\s+daily)?(?:\s+(?:question|problem))?(?:\s+(?:workflow|and\s+submit))?|leetcode\s+workflow))$/i.test(
+        lowerNoBrowser
       )
     ) {
+      const targetBrowser = reqBrowser || 'chrome';
       const executeWorkflow = async () => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const stepsDone = [];
 
         // Step 1: Open LeetCode in Chrome
-        if (taskId) updateTask(taskId, { status: 'Working', progress: 18, currentAction: 'Step 1/4: Opening LeetCode in Chrome...' });
-        await openSafeUrl('https://leetcode.com/problemset/', { browser: 'chrome' });
-        stepsDone.push('1. Opened LeetCode in Chrome');
+        if (taskId) updateTask(taskId, { status: 'Working', progress: 18, currentAction: `Step 1/4: Opening LeetCode in ${targetBrowser}...` });
+        await openSafeUrl('https://leetcode.com/problemset/', { browser: targetBrowser });
+        stepsDone.push(`1. Opened LeetCode in ${targetBrowser}`);
         await sleep(3600);
 
         // Step 2: Click Daily Question (with GraphQL Daily URL fallback) and open problem page
@@ -138,8 +147,8 @@ export default {
           await sleep(4000);
         } else {
           const daily = await getLeetCodeDaily();
-          await openSafeUrl(daily.url, { browser: 'chrome' });
-          stepsDone.push(`2a. Opened Daily Challenge #${daily.id} (${daily.title}) in Chrome`);
+          await openSafeUrl(daily.url, { browser: targetBrowser });
+          stepsDone.push(`2a. Opened Daily Challenge #${daily.id} (${daily.title}) in ${targetBrowser}`);
           await sleep(4200);
         }
 
@@ -240,8 +249,8 @@ export default {
       };
     }
 
-    const openDaily = /^(?:open|solve|launch)\s+(?:leetcode\s+)?daily(?:\s+challenge)?$/i.test(lower);
-    const getDaily = /^(?:leetcode\s+daily|daily\s+challenge|leetcode\s+challenge|today'?s?\s+leetcode)$/i.test(lower);
+    const openDaily = /^(?:open|solve|launch)\s+(?:(?:today'?s?\s+)?(?:daily\s+)?(?:leetcode\s+)?daily|daily\s+leetcode)(?:\s+challenge)?$/i.test(lowerNoBrowser);
+    const getDaily = /^(?:leetcode\s+daily|daily\s+(?:leetcode\s+)?challenge|leetcode\s+challenge|today'?s?\s+leetcode)$/i.test(lowerNoBrowser);
     if (openDaily || getDaily) {
       const p = await getLeetCodeDaily();
       const summary = `LeetCode Daily Challenge (${p.date}): #${p.id} "${p.title}" [${p.difficulty} • AC ${p.acRate}% • ${p.tags.join(', ')}] -> ${p.url}`;
@@ -253,7 +262,7 @@ export default {
             phoneAction: { type: 'open_url', label: `LeetCode #${p.id}`, url: p.url }
           };
         }
-        await openSafeUrl(p.url);
+        await openSafeUrl(p.url, reqBrowser ? { browser: reqBrowser } : {});
       }
       return { reply: summary, action: 'plugin_leetcode_daily' };
     }
