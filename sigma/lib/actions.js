@@ -2108,8 +2108,18 @@ async function executeAssistantCommand(rawInput, context = {}) {
       if (!wf) {
         return { reply: `Workflow "${rawArg}" not found. Say "list workflows" to view saved workflows.`, action: 'jiwa_workflow_miss', verified: false };
       }
+      if (wf.action === 'leetcode_solve_workflow') {
+        return executeAssistantCommand('solve leetcode daily workflow', { ...context, skipChain: true });
+      }
       const stepReplies = [];
       for (let i = 0; i < wf.steps.length; i++) {
+        const waitMatch = wf.steps[i].match(/^wait\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?)?$/i);
+        if (waitMatch) {
+          const val = Number(waitMatch[1]);
+          const ms = waitMatch[2] && !waitMatch[2].toLowerCase().startsWith('ms') ? val * 1000 : val;
+          await new Promise((r) => setTimeout(r, Math.max(100, Math.min(15000, ms))));
+          continue;
+        }
         const res = await executeAssistantCommand(wf.steps[i], { ...context, skipChain: true });
         if (res?.reply) stepReplies.push(res.reply);
         if (i + 1 < wf.steps.length) await new Promise((r) => setTimeout(r, 320));

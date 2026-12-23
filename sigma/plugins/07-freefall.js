@@ -47,7 +47,7 @@ export function isAutoSolveTypeCommand(text) {
   return false;
 }
 
-async function solveAndTypeOnScreen(userCmd, ctx, settings) {
+export async function solveAndTypeOnScreen(userCmd, ctx, settings) {
   const winLabel = ctx?.activeWindow?.title
     ? `${ctx.activeWindow.processName ? `[${ctx.activeWindow.processName}] ` : ''}${ctx.activeWindow.title}`
     : 'Windows Desktop';
@@ -104,7 +104,7 @@ async function solveAndTypeOnScreen(userCmd, ctx, settings) {
   };
 }
 
-async function locateUiElement(targetDesc, ctx, settings) {
+export async function locateUiElement(targetDesc, ctx, settings) {
   const winLabel = ctx?.activeWindow?.title
     ? `${ctx.activeWindow.processName ? `[${ctx.activeWindow.processName}] ` : ''}${ctx.activeWindow.title}`
     : 'Windows Desktop';
