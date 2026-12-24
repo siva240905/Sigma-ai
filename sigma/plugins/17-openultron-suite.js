@@ -8,6 +8,7 @@ import {
   processAssistantInput,
   transcribeAudioWithGemini
 } from '../lib/actions.js';
+import { runSigmaPointer } from '../lib/jiwa.js';
 import { DATA_DIR, getSettings, ROOT_DIR, updateSettings } from '../lib/storage.js';
 import {
   readDataJson,
@@ -158,6 +159,29 @@ export default {
     const lower = clean.toLowerCase();
     const userName = userNameOf(context);
     const settings = context.settings || getSettings();
+
+    // 0. OpenUltron PC Pilot Mode ("pilot mode", "pilot on/off", "pilot <goal>")
+    if (/^(?:pilot(?:\s+mode)?|start\s+pilot|pilot\s+(?:on|off))$/i.test(lower)) {
+      const isOff = /\boff$/.test(lower);
+      await runSigmaPointer(
+        isOff ? { op: 'hide' } : { op: 'show', label: 'PILOT READY', autoHideMs: 2800 }
+      ).catch(() => {});
+      return {
+        reply: isOff
+          ? `PC Pilot Mode paused, ${userName}.`
+          : `PC Pilot Mode ready, ${userName}. Command actions like "click Submit", "scroll down", "solve this and type the answer", "start air mouse", or "pilot open notepad and type hello".`,
+        action: isOff ? 'pilot_mode_off' : 'pilot_mode_on',
+        verified: true
+      };
+    }
+
+    const pcPilotGoal = clean.match(/^pilot(?:\s+mode)?[:\s]+(.+)$/i);
+    if (pcPilotGoal && !context._inPilot) {
+      const goal = pcPilotGoal[1].trim();
+      if (goal) {
+        return processAssistantInput(goal, { ...context, _inPilot: true });
+      }
+    }
 
     // 1. Voiceprint Owner Lock (ultron_voice_id.py)
     if (/^(?:enroll|register|save)\s+(?:my\s+)?voice(?:\s+id|\s+print)?$/i.test(lower)) {

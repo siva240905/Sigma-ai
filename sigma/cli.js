@@ -347,16 +347,25 @@ async function handleLine(rawLine) {
   }
 
   try {
-    let result;
-    if (serverOwned) {
-      result = await processAssistantInput(line);
-    } else {
+    const sendHttpCmd = async () => {
       const res = await fetch(`http://127.0.0.1:${port}/api/command`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: line, source: 'cli' })
       });
-      result = await res.json();
+      return res.json();
+    };
+    let result;
+    if (serverOwned) {
+      result = await processAssistantInput(line);
+    } else {
+      try {
+        result = await sendHttpCmd();
+      } catch {
+        // Server stopped externally: reclaim port & start server cleanly, or re-attach
+        await bootServerOrAttach();
+        result = serverOwned ? await processAssistantInput(line) : await sendHttpCmd();
+      }
     }
     console.log(`${C.green}[SIGMA] ${result.reply}${C.reset}`);
     if (result.shutdownSigma) {

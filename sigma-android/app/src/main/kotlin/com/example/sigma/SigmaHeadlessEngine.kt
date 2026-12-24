@@ -544,6 +544,13 @@ object SigmaHeadlessEngine {
             return CommandResult(SigmaPilotEngine.requestStop())
         }
 
+        if (Regex("^(?:pilot(?:\\s+mode)?|start\\s+pilot)$").matches(lower)) {
+            if (!SigmaAccessibilityService.isEnabled()) {
+                return CommandResult(SigmaPilotEngine.runGoal(context, "check status"))
+            }
+            return CommandResult("Android Pilot Mode is ready, $userName. Say e.g. \"pilot scroll down\" or \"pilot open clock and set alarm for 7\", or say \"stop pilot\" anytime.", keepListening = true)
+        }
+
         // OpenUltron Android Pilot multi-step UI automation
         val pilotMatch = Regex("^(?:pilot(?:\\s+mode)?[:\\s]+)(.+)$", RegexOption.IGNORE_CASE).find(input)
         if (pilotMatch != null) {
