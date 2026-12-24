@@ -38,12 +38,15 @@ function getLanAddresses() {
 }
 
 async function getTailscaleIp() {
-  try {
-    const { stdout } = await execFileAsync('tailscale', ['ip', '-4'], { timeout: 2500, windowsHide: true });
-    return String(stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
-  } catch {
-    return '';
+  const candidates = ['tailscale', 'C:\\Program Files\\Tailscale\\tailscale.exe'];
+  for (const bin of candidates) {
+    try {
+      const { stdout } = await execFileAsync(bin, ['ip', '-4'], { timeout: 2500, windowsHide: true });
+      const ip = String(stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
+      if (ip) return ip;
+    } catch {}
   }
+  return '';
 }
 
 async function sendTelegramReply(token, chatId, text) {
