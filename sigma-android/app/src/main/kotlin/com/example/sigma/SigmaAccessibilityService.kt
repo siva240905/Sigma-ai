@@ -3,6 +3,7 @@ package com.example.sigma
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
@@ -16,6 +17,12 @@ class SigmaAccessibilityService : AccessibilityService() {
         @Volatile var instance: SigmaAccessibilityService? = null
         fun isEnabled(): Boolean = instance != null
     }
+
+    data class PilotScreenState(
+        val packageName: String,
+        val nodesText: String,
+        val hasPasswordField: Boolean
+    )
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -77,6 +84,84 @@ class SigmaAccessibilityService : AccessibilityService() {
 
     fun openNotifications() {
         performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    }
+
+    fun performScroll(down: Boolean = true) {
+        if (down) {
+            dispatchSwipe(0.5f, 0.78f, 0.5f, 0.25f, 260L)
+        } else {
+            dispatchSwipe(0.5f, 0.28f, 0.5f, 0.78f, 260L)
+        }
+    }
+
+    fun clickNodeByText(query: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var best: AccessibilityNodeInfo? = null
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
+            if (label.isNotEmpty() && !node.isPassword) {
+                val lower = label.lowercase()
+                if (lower == q || lower.contains(q)) {
+                    best = node
+                    if (lower == q) break
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        val target = best ?: return false
+        if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            val (w, h) = screenSize()
+            dispatchTap(rect.centerX().toFloat() / w, rect.centerY().toFloat() / h)
+            return true
+        }
+        return false
+    }
+
+    fun dumpInteractiveTree(scrubSensitive: Boolean = true): PilotScreenState {
+        val root = rootInActiveWindow ?: return PilotScreenState("", "", false)
+        val pkg = root.packageName?.toString() ?: ""
+        val (w, h) = screenSize()
+        val lines = mutableListOf<String>()
+        var hasPwd = false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        while (queue.isNotEmpty() && lines.size < 45) {
+            val node = queue.removeFirst()
+            if (node.isPassword) hasPwd = true
+            val rawLabel = (node.text?.toString() ?: node.contentDescription?.toString() ?: node.hintText?.toString() ?: "").trim()
+            val interesting = node.isClickable || node.isEditable || node.isScrollable || rawLabel.isNotEmpty()
+            if (interesting && !node.isPassword) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 6 && rect.height() > 6) {
+                    val nx = ((rect.centerX().toFloat() / w) * 1000).toInt().coerceIn(0, 1000)
+                    val ny = ((rect.centerY().toFloat() / h) * 1000).toInt().coerceIn(0, 1000)
+                    val clean = if (scrubSensitive) SigmaPilotEngine.scrubSensitive(rawLabel) else rawLabel
+                    val tag = buildString {
+                        if (node.isEditable) append("INPUT")
+                        else if (node.isClickable) append("BTN")
+                        else append("TXT")
+                    }
+                    if (clean.isNotEmpty() || node.isEditable) {
+                        lines.add("[$tag ($nx,$ny)] ${clean.take(70)}")
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return PilotScreenState(pkg, lines.joinToString("\n"), hasPwd)
     }
 
     fun typeText(text: String) {

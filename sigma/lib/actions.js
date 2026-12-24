@@ -22,6 +22,7 @@ import {
 import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
 import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
 import { listPlugins, loadPlugins, runPluginMatch, setPluginEnabled } from './plugins.js';
+import { scrubSensitiveText } from './security-guard.js';
 import { formatTelemetrySummary, getTelemetry } from './telemetry.js';
 import { captureScreenContext } from './screen.js';
 import { isLocalWakeRunning, startLocalWakeEngine, stopLocalWakeEngine } from './local-wake.js';
@@ -927,8 +928,9 @@ export async function sendMediaKey(charCode) {
 
 async function askGeminiText(prompt, settings = getSettings()) {
   if (!settings?.geminiApiKey) return '';
+  const safePrompt = scrubSensitiveText(prompt);
   const res = await postGeminiWithFallback(settings, {
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    contents: [{ role: 'user', parts: [{ text: safePrompt }] }],
     generationConfig: { temperature: 0.4 }
   });
   const data = await res.json();
@@ -939,13 +941,14 @@ export async function askGeminiVisionJson({ imageBase64, mimeType = 'image/jpeg'
   if (!settings?.geminiApiKey) {
     throw new Error('Add a Gemini API key in Settings for visual UI grounding.');
   }
+  const safePrompt = scrubSensitiveText(prompt);
   const payload = {
     ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
     contents: [
       {
         role: 'user',
         parts: [
-          { text: prompt },
+          { text: safePrompt },
           { inlineData: { mimeType, data: imageBase64 } }
         ]
       }

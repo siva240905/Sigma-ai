@@ -38,6 +38,7 @@ import kotlin.math.roundToInt
 object SigmaHeadlessEngine {
 
     const val KEY_SYNCED_CONFIG = "synced_mobile_config"
+    const val KEY_PHONE_MEMORIES = "sigma_phone_memories"
 
     data class CommandResult(
         val reply: String,
@@ -55,7 +56,7 @@ object SigmaHeadlessEngine {
             .apply()
     }
 
-    private fun loadConfig(context: Context): JSONObject {
+    internal fun loadConfig(context: Context): JSONObject {
         val raw = context.getSharedPreferences(SigmaWakeService.PREFS, Context.MODE_PRIVATE)
             .getString(KEY_SYNCED_CONFIG, "") ?: ""
         return try {
@@ -338,7 +339,7 @@ object SigmaHeadlessEngine {
         }
     }
 
-    private fun httpPostJson(urlStr: String, body: String, headers: Map<String, String> = emptyMap(), timeoutMs: Int = 9000): Pair<Int, String> {
+    internal fun httpPostJson(urlStr: String, body: String, headers: Map<String, String> = emptyMap(), timeoutMs: Int = 9000): Pair<Int, String> {
         return try {
             val conn = openPcOrLanConnection(urlStr).apply {
                 requestMethod = "POST"
@@ -373,52 +374,142 @@ object SigmaHeadlessEngine {
         return "Weather in $name: ${cur.optDouble("temperature_2m")}°C, humidity ${cur.optInt("relative_humidity_2m")}%, wind ${cur.optDouble("wind_speed_10m")} km/h."
     }
 
-    private fun askGemini(input: String, settings: JSONObject, contacts: List<SyncedContact>, userName: String): String? {
-        val apiKey = settings.optString("geminiApiKey", "").trim()
-        if (apiKey.isEmpty()) return null
-        val preferred = settings.optString("geminiModel", "gemini-3.1-flash-lite").ifBlank { "gemini-3.1-flash-lite" }
-        val models = listOf(preferred, "gemini-3-flash-preview", "gemini-flash-lite-latest").distinct()
+    private fun loadPhoneMemories(context: Context): MutableList<String> {
+        val raw = context.getSharedPreferences(SigmaWakeService.PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PHONE_MEMORIES, "[]") ?: "[]"
+        val out = mutableListOf<String>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "").trim()
+                if (item.isNotEmpty()) out.add(item)
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
 
-        val contents = JSONArray()
-        for ((u, a) in memoryTurns.takeLast(6)) {
-            contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", u))))
-            contents.put(JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", a))))
+    private fun savePhoneMemories(context: Context, items: List<String>) {
+        val arr = JSONArray()
+        items.take(40).forEach { arr.put(it) }
+        context.getSharedPreferences(SigmaWakeService.PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_PHONE_MEMORIES, arr.toString()).apply()
+    }
+
+    private fun containsBlockedSecret(text: String): Boolean {
+        if (Regex("\\b(password|passcode|otp|cvv|pin\\s+is|atm\\s+pin)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
+        return Regex("\\b(?:\\d[ -]?){13,19}\\b").containsMatchIn(text)
+    }
+
+    private fun fetchGoogleNews(topic: String): String {
+        val q = topic.trim().ifBlank { "India technology" }
+        val url = "https://news.google.com/rss/search?q=${URLEncoder.encode(q, "UTF-8")}&hl=en-IN&gl=IN&ceid=IN:en"
+        val xml = httpGetJson(url, 6000) ?: return "Could not fetch live news right now."
+        val titles = Regex("<title><!\\[CDATA\\[(.+?)]]></title>|<title>([^<]+)</title>")
+            .findAll(xml)
+            .map { (it.groupValues[1].ifBlank { it.groupValues[2] }).trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("Google News", ignoreCase = true) && !it.contains(" - Google News") }
+            .distinct()
+            .take(4)
+            .toList()
+        return if (titles.isNotEmpty()) {
+            "Top news${if (topic.isNotBlank()) " on $topic" else ""}: ${titles.joinToString(" | ")}"
+        } else {
+            "No recent headlines found for $q."
         }
-        contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", input))))
+    }
 
+    private fun fetchWikipediaSummary(topic: String): String? {
+        val slug = URLEncoder.encode(topic.trim().replace(Regex("\\s+"), "_"), "UTF-8")
+        val raw = httpGetJson("https://en.wikipedia.org/api/rest_v1/page/summary/$slug", 5000) ?: return null
+        return try {
+            val extract = JSONObject(raw).optString("extract", "").trim()
+            if (extract.isEmpty()) null else extract.split(Regex("(?<=[.!?])\\s+")).take(2).joinToString(" ")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun askGemini(context: Context, input: String, settings: JSONObject, contacts: List<SyncedContact>, userName: String): String? {
+        val safeInput = SigmaPilotEngine.scrubSensitive(input)
+        val phoneMemories = loadPhoneMemories(context)
         val sysText = buildString {
             append("You are Sigma, a concise J.A.R.V.I.S.-style voice assistant floating over the user's Android phone. ")
             append("User name: $userName. Current time: ${Date()}. ")
             val profile = settings.optString("profileText", "").trim()
             if (profile.isNotEmpty()) append("Profile: ${profile.take(400)}. ")
+            if (phoneMemories.isNotEmpty()) {
+                append("On-phone saved memories: ${phoneMemories.take(12).joinToString("; ")}. ")
+            }
             if (contacts.isNotEmpty()) {
                 append("Contacts sample: ${contacts.take(10).joinToString("; ") { "${it.name}[${it.phone}]" }}. ")
             }
             append("Keep voice answers crisp (1-3 sentences) and plain spoken text.")
         }
 
-        val payload = JSONObject().apply {
-            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
-            put("contents", contents)
-            put("generationConfig", JSONObject().put("temperature", 0.6))
-        }.toString()
+        val apiKey = settings.optString("geminiApiKey", "").trim()
+        if (apiKey.isNotEmpty()) {
+            val preferred = settings.optString("geminiModel", "gemini-3.1-flash-lite").ifBlank { "gemini-3.1-flash-lite" }
+            val models = listOf(preferred, "gemini-3-flash-preview", "gemini-flash-lite-latest").distinct()
 
-        for (model in models) {
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
-            val (code, text) = httpPostJson(url, payload)
+            val contents = JSONArray()
+            for ((u, a) in memoryTurns.takeLast(6)) {
+                contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", u))))
+                contents.put(JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", a))))
+            }
+            contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", safeInput))))
+
+            val payload = JSONObject().apply {
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                put("contents", contents)
+                put("generationConfig", JSONObject().put("temperature", 0.6))
+            }.toString()
+
+            for (model in models) {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
+                val (code, text) = httpPostJson(url, payload)
+                if (code in 200..299) {
+                    val reply = try {
+                        JSONObject(text).optJSONArray("candidates")?.optJSONObject(0)
+                            ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                            ?.optString("text", "")?.trim()
+                    } catch (_: Throwable) { null }
+                    if (!reply.isNullOrEmpty()) {
+                        memoryTurns.add(safeInput to reply)
+                        if (memoryTurns.size > 10) memoryTurns.removeAt(0)
+                        return reply
+                    }
+                }
+                if (code !in setOf(404, 429, 500, 502, 503, 504)) break
+            }
+        }
+
+        // OpenUltron-style OpenRouter / NVIDIA free-key fallback
+        val orKey = settings.optString("openrouterApiKey", "").trim()
+        val nvKey = settings.optString("nvidiaApiKey", "").trim()
+        val providers = listOfNotNull(
+            if (orKey.isNotEmpty()) Triple("https://openrouter.ai/api/v1/chat/completions", orKey, "google/gemini-2.0-flash-exp:free") else null,
+            if (nvKey.isNotEmpty()) Triple("https://integrate.api.nvidia.com/v1/chat/completions", nvKey, "meta/llama-3.1-8b-instruct") else null
+        )
+        for ((endpoint, key, modelId) in providers) {
+            val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", sysText))
+            for ((u, a) in memoryTurns.takeLast(4)) {
+                msgs.put(JSONObject().put("role", "user").put("content", u))
+                msgs.put(JSONObject().put("role", "assistant").put("content", a))
+            }
+            msgs.put(JSONObject().put("role", "user").put("content", safeInput))
+            val body = JSONObject().put("model", modelId).put("messages", msgs).put("temperature", 0.6).toString()
+            val (code, resp) = httpPostJson(endpoint, body, mapOf("Authorization" to "Bearer $key"), 9000)
             if (code in 200..299) {
                 val reply = try {
-                    JSONObject(text).optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
-                        ?.optString("text", "")?.trim()
+                    JSONObject(resp).optJSONArray("choices")?.optJSONObject(0)
+                        ?.optJSONObject("message")?.optString("content", "")?.trim()
                 } catch (_: Throwable) { null }
                 if (!reply.isNullOrEmpty()) {
-                    memoryTurns.add(input to reply)
+                    memoryTurns.add(safeInput to reply)
                     if (memoryTurns.size > 10) memoryTurns.removeAt(0)
                     return reply
                 }
             }
-            if (code !in setOf(404, 429, 500, 502, 503, 504)) break
         }
         return null
     }
@@ -438,6 +529,167 @@ object SigmaHeadlessEngine {
 
         val input = trimmed.replace(Regex("^(?:hey\\s+|ok\\s+|hi\\s+)?sigma[,:\\s]+", RegexOption.IGNORE_CASE), "").trim()
         val lower = input.lowercase().replace(Regex("[.!?]+$"), "").trim()
+
+        // Pending Pilot confirmation ("yes" / "cancel")
+        if (SigmaPilotEngine.hasPendingConfirmation()) {
+            if (Regex("^(?:yes|y|yeah|ok|okay|confirm|do it|proceed)$").matches(lower)) {
+                return CommandResult(SigmaPilotEngine.confirmAndContinue(context))
+            }
+            if (Regex("^(?:no|n|cancel|stop|abort|deny)$").matches(lower)) {
+                return CommandResult(SigmaPilotEngine.cancelPendingConfirmation())
+            }
+        }
+
+        if (Regex("^(?:stop|cancel|abort)\\s+pilot$").matches(lower)) {
+            return CommandResult(SigmaPilotEngine.requestStop())
+        }
+
+        // OpenUltron Android Pilot multi-step UI automation
+        val pilotMatch = Regex("^(?:pilot(?:\\s+mode)?[:\\s]+)(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (pilotMatch != null) {
+            return CommandResult(SigmaPilotEngine.runGoal(context, pilotMatch.groupValues[1].trim()))
+        }
+
+        // Direct Android Accessibility navigation / scroll / tap
+        if (Regex("^(?:scroll\\s+down|page\\s+down)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
+            a11y.performScroll(down = true)
+            return CommandResult("Scrolled down, $userName.")
+        }
+        if (Regex("^(?:scroll\\s+up|page\\s+up)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
+            a11y.performScroll(down = false)
+            return CommandResult("Scrolled up, $userName.")
+        }
+        if (Regex("^(?:go\\s+back|navigate\\s+back)$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performBack()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Went back, $userName.")
+        }
+        if (Regex("^(?:go\\s+home|home\\s+screen)$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performHome()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Opened Home screen, $userName.")
+        }
+        if (Regex("^(?:open|show)\\s+notifications$").matches(lower)) {
+            SigmaAccessibilityService.instance?.openNotifications()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Opened notifications.")
+        }
+        val tapMatch = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (tapMatch != null) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to tap buttons.")
+            val target = tapMatch.groupValues[1].trim()
+            val ok = a11y.clickNodeByText(target)
+            return CommandResult(if (ok) "Tapped \"$target\", $userName." else "Could not find \"$target\" on screen.")
+        }
+
+        // OpenUltron Orb color theme on Android
+        val themeMatch = Regex("^(?:orb\\s+(?:theme|color|colour)|set\\s+orb\\s+(?:theme|color))\\s+(cyan|crimson|red|emerald|green|amber|gold|violet|purple|frost|silver|ultron)$").find(lower)
+        if (themeMatch != null) {
+            val theme = themeMatch.groupValues[1]
+            try {
+                context.startService(
+                    Intent(context, SigmaFloatingOrbService::class.java).apply {
+                        action = SigmaFloatingOrbService.ACTION_SET_THEME
+                        putExtra(SigmaFloatingOrbService.EXTRA_THEME, theme)
+                    }
+                )
+            } catch (_: Throwable) {}
+            return CommandResult("Switched phone Orb theme to $theme, $userName.")
+        }
+
+        // On-Phone Personal Memory ("remember that I park on level 3" / "what do you remember" / "forget ...")
+        val remMemMatch = Regex("^remember\\s+(?:that\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (remMemMatch != null) {
+            val fact = remMemMatch.groupValues[1].trim()
+            if (containsBlockedSecret(fact)) {
+                return CommandResult("For your privacy, Sigma never stores passwords, OTPs, PINs, or card numbers.")
+            }
+            val list = loadPhoneMemories(context)
+            list.removeAll { it.equals(fact, ignoreCase = true) }
+            list.add(0, fact)
+            savePhoneMemories(context, list)
+            return CommandResult("Remembered on phone: \"$fact\", $userName.")
+        }
+        if (Regex("^(?:what\\s+do\\s+you\\s+remember|list\\s+(?:phone\\s+)?memor(?:y|ies)|my\\s+memories)$").matches(lower)) {
+            val list = loadPhoneMemories(context)
+            return CommandResult(
+                if (list.isEmpty()) "No saved phone memories yet, $userName. Say \"remember that I park on level 3\"."
+                else "Saved memories (${list.size}): ${list.take(8).joinToString(" | ")}"
+            )
+        }
+        val forgetMatch = Regex("^forget\\s+(?:where\\s+|about\\s+|that\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (forgetMatch != null) {
+            val q = forgetMatch.groupValues[1].trim().lowercase()
+            val list = loadPhoneMemories(context)
+            val before = list.size
+            list.removeAll { it.lowercase().contains(q) }
+            savePhoneMemories(context, list)
+            val removed = before - list.size
+            return CommandResult(if (removed > 0) "Forgot $removed matching memory item(s), $userName." else "No saved memory matched \"$q\".")
+        }
+        if (Regex("^clear\\s+(?:phone\\s+)?memor(?:y|ies)$").matches(lower)) {
+            savePhoneMemories(context, emptyList())
+            return CommandResult("Cleared on-phone memories, $userName.")
+        }
+
+        // OpenUltron Timer & Quick Countdown Reminder (no AI key needed)
+        val timerMatch = Regex("(?:set\\s+(?:a\\s+)?timer|remind\\s+me\\s+in)\\s+(?:for\\s+)?(\\d+)\\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)(?:\\s+(?:for|to|named)\\s+(.+))?$").find(lower)
+        if (timerMatch != null) {
+            val qty = timerMatch.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: 1
+            val unit = timerMatch.groupValues[2]
+            val mult = when {
+                unit.startsWith("h") -> 3600
+                unit.startsWith("m") -> 60
+                else -> 1
+            }
+            val secs = (qty * mult).coerceIn(1, 86400)
+            val label = timerMatch.groupValues[3].ifBlank { "Sigma Timer" }
+            try {
+                val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(i)
+                return CommandResult("Started $qty$unit timer ($label), $userName.")
+            } catch (_: Throwable) {}
+        }
+
+        // System Settings quick shortcuts
+        val settingsMatch = Regex("^open\\s+(wifi|wi-fi|bluetooth|display|sound|accessibility|dnd|battery)\\s+settings$").find(lower)
+        if (settingsMatch != null) {
+            val act = when (settingsMatch.groupValues[1]) {
+                "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                "display" -> Settings.ACTION_DISPLAY_SETTINGS
+                "sound" -> Settings.ACTION_SOUND_SETTINGS
+                "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+                "dnd" -> Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+                "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+                else -> Settings.ACTION_SETTINGS
+            }
+            try {
+                context.startActivity(Intent(act).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return CommandResult("Opened ${settingsMatch.groupValues[1]} settings, $userName.")
+            } catch (_: Throwable) {}
+        }
+
+        // Standalone Google News & Wikipedia (no PC / no AI key required)
+        val newsMatch = Regex("^(?:what(?:'?s| is)\\s+(?:in\\s+)?(?:the\\s+)?news|news(?:\\s+(?:about|on|for)\\s+(.+))?)$").find(lower)
+        if (newsMatch != null) {
+            return CommandResult(fetchGoogleNews(newsMatch.groupValues[1]))
+        }
+        val wikiMatch = Regex("^(?:wikipedia|wiki)\\s+(.+)$").find(lower)
+        if (wikiMatch != null) {
+            val summary = fetchWikipediaSummary(wikiMatch.groupValues[1])
+            return CommandResult(summary ?: "No Wikipedia summary found for ${wikiMatch.groupValues[1]}.")
+        }
 
         // PC Remote command forward if in PC mode or user says "on pc"
         val pcUrl = settings.optString("pcUrl", "").trim().trimEnd('/')
@@ -617,8 +869,8 @@ object SigmaHeadlessEngine {
             return CommandResult(fetchWeather(weatherMatch.groupValues[1].ifBlank { settings.optString("city", "") }))
         }
 
-        // Gemini AI / Cloud Brain fallback
-        val aiReply = askGemini(input, settings, contacts, userName)
+        // Gemini AI / OpenRouter / NVIDIA fallback
+        val aiReply = askGemini(context, input, settings, contacts, userName)
         if (!aiReply.isNullOrEmpty()) return CommandResult(aiReply)
 
         return CommandResult("I heard $input, $userName. Add your Gemini API key in Sigma Setup for full AI answers.")

@@ -1245,6 +1245,35 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun startPilot(goal: String): String {
+            return SigmaPilotEngine.runGoal(this@MainActivity, goal)
+        }
+
+        @JavascriptInterface
+        fun stopPilot(): String {
+            return SigmaPilotEngine.requestStop()
+        }
+
+        @JavascriptInterface
+        fun isAccessibilityEnabled(): Boolean {
+            return SigmaAccessibilityService.isEnabled()
+        }
+
+        @JavascriptInterface
+        fun setOrbTheme(theme: String): Boolean {
+            return try {
+                val i = Intent(this@MainActivity, SigmaFloatingOrbService::class.java).apply {
+                    action = SigmaFloatingOrbService.ACTION_SET_THEME
+                    putExtra(SigmaFloatingOrbService.EXTRA_THEME, theme)
+                }
+                startService(i)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
         fun fetchLeetCodeDaily(): String {
             return try {
                 val conn = (URL("https://leetcode.com/graphql").openConnection() as HttpURLConnection).apply {

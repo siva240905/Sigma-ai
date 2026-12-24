@@ -51,7 +51,9 @@ class SigmaFloatingOrbService : Service() {
         const val ACTION_HIDE = "com.example.sigma.ACTION_HIDE_ORB"
         const val ACTION_TOGGLE = "com.example.sigma.ACTION_TOGGLE_ORB"
         const val ACTION_SET_STATE = "com.example.sigma.ACTION_SET_ORB_STATE"
+        const val ACTION_SET_THEME = "com.example.sigma.ACTION_SET_ORB_THEME"
         const val EXTRA_STATE = "orb_state"
+        const val EXTRA_THEME = "orb_theme"
         @Volatile var isShowing: Boolean = false
     }
 
@@ -98,12 +100,22 @@ class SigmaFloatingOrbService : Service() {
                 orbView?.setOrbState(state)
                 return if (isShowing) START_STICKY else START_NOT_STICKY
             }
+            ACTION_SET_THEME -> {
+                val theme = intent.getStringExtra(EXTRA_THEME) ?: "cyan"
+                getSharedPreferences(SigmaWakeService.PREFS, Context.MODE_PRIVATE)
+                    .edit().putString("orb_theme", theme).apply()
+                orbView?.setTheme(theme)
+                return if (isShowing) START_STICKY else START_NOT_STICKY
+            }
         }
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
         showOrb()
+        val savedTheme = getSharedPreferences(SigmaWakeService.PREFS, Context.MODE_PRIVATE)
+            .getString("orb_theme", "cyan") ?: "cyan"
+        orbView?.setTheme(savedTheme)
         return START_STICKY
     }
 
@@ -628,13 +640,81 @@ class SigmaFloatingOrbService : Service() {
             val freqA: Float, val freqB: Float, val phase: Float, val sizeRatio: Float
         )
 
-        private val lobes = listOf(
+        private var lobes = listOf(
             Lobe(34, 211, 238, 1.15f, 0.90f, 0.2f, 0.92f),  // cyan
             Lobe(99, 102, 241, 0.82f, 1.24f, 1.7f, 0.88f),  // indigo
             Lobe(139, 92, 246, 1.35f, 0.78f, 3.1f, 0.84f),  // violet
             Lobe(236, 72, 153, 0.96f, 1.12f, 4.4f, 0.78f),  // pink
             Lobe(45, 212, 191, 1.28f, 0.88f, 5.5f, 0.72f)   // mint
         )
+        private var haloPrimary = intArrayOf(139, 92, 246)
+        private var haloSecondary = intArrayOf(56, 217, 255)
+
+        fun setTheme(name: String) {
+            when (name.lowercase()) {
+                "crimson", "red", "ultron" -> {
+                    haloPrimary = intArrayOf(239, 68, 68); haloSecondary = intArrayOf(249, 115, 22)
+                    lobes = listOf(
+                        Lobe(239, 68, 68, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(220, 38, 38, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(249, 115, 22, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(244, 63, 94, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(251, 146, 60, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+                "emerald", "green" -> {
+                    haloPrimary = intArrayOf(16, 185, 129); haloSecondary = intArrayOf(52, 211, 153)
+                    lobes = listOf(
+                        Lobe(16, 185, 129, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(5, 150, 105, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(52, 211, 153, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(20, 184, 166, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(110, 231, 183, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+                "amber", "gold" -> {
+                    haloPrimary = intArrayOf(245, 158, 11); haloSecondary = intArrayOf(251, 191, 36)
+                    lobes = listOf(
+                        Lobe(245, 158, 11, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(217, 119, 6, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(251, 191, 36, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(249, 115, 22, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(253, 224, 71, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+                "violet", "purple" -> {
+                    haloPrimary = intArrayOf(139, 92, 246); haloSecondary = intArrayOf(217, 70, 239)
+                    lobes = listOf(
+                        Lobe(139, 92, 246, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(168, 85, 247, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(217, 70, 239, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(99, 102, 241, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(236, 72, 153, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+                "frost", "silver" -> {
+                    haloPrimary = intArrayOf(226, 232, 240); haloSecondary = intArrayOf(148, 163, 184)
+                    lobes = listOf(
+                        Lobe(241, 245, 249, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(203, 213, 225, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(148, 163, 184, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(226, 232, 240, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(186, 230, 253, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+                else -> {
+                    haloPrimary = intArrayOf(139, 92, 246); haloSecondary = intArrayOf(56, 217, 255)
+                    lobes = listOf(
+                        Lobe(34, 211, 238, 1.15f, 0.90f, 0.2f, 0.92f),
+                        Lobe(99, 102, 241, 0.82f, 1.24f, 1.7f, 0.88f),
+                        Lobe(139, 92, 246, 1.35f, 0.78f, 3.1f, 0.84f),
+                        Lobe(236, 72, 153, 0.96f, 1.12f, 4.4f, 0.78f),
+                        Lobe(45, 212, 191, 1.28f, 0.88f, 5.5f, 0.72f)
+                    )
+                }
+            }
+            invalidate()
+        }
 
         private val ticker = object : Runnable {
             override fun run() {
@@ -688,8 +768,8 @@ class SigmaFloatingOrbService : Service() {
             paint.shader = RadialGradient(
                 cx, cy, r * 1.48f,
                 intArrayOf(
-                    Color.argb((105 + energy * 75).toInt().coerceIn(0, 255), 139, 92, 246),
-                    Color.argb((60 + energy * 45).toInt().coerceIn(0, 255), 56, 217, 255),
+                    Color.argb((105 + energy * 75).toInt().coerceIn(0, 255), haloPrimary[0], haloPrimary[1], haloPrimary[2]),
+                    Color.argb((60 + energy * 45).toInt().coerceIn(0, 255), haloSecondary[0], haloSecondary[1], haloSecondary[2]),
                     Color.TRANSPARENT
                 ),
                 floatArrayOf(0.45f, 0.78f, 1f),
