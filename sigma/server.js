@@ -117,9 +117,7 @@ function serveStatic(reqPath, res) {
       ? '/index.html'
       : reqPath === '/phone'
         ? '/phone.html'
-        : reqPath === '/mirror' || reqPath === '/phone-mirror'
-          ? '/mirror.html'
-          : reqPath;
+        : reqPath;
   const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
   if (!resolved.startsWith(PUBLIC_DIR)) {
     sendJson(res, 403, { error: 'Forbidden' });
@@ -151,78 +149,6 @@ async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
-const mirrorStreamClients = new Set();
-const phoneMirror = { frame: null, width: 1080, height: 2400, accessibility: false, updatedAt: 0 };
-const phoneInputQueue = [];
-const phoneInputWaiters = [];
-
-function resolveAdbExe() {
-  const sdkAdb = path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk', 'platform-tools', 'adb.exe');
-  if (fs.existsSync(sdkAdb)) return sdkAdb;
-  return 'adb';
-}
-
-let cachedAdbCheck = { at: 0, ready: false };
-async function isAdbDeviceReady() {
-  const now = Date.now();
-  if (now - cachedAdbCheck.at < 3000) return cachedAdbCheck.ready;
-  try {
-    const { stdout } = await execFileAsync(resolveAdbExe(), ['devices'], { timeout: 2000, windowsHide: true });
-    const lines = String(stdout || '').split(/\r?\n/).slice(1);
-    const ready = lines.some((l) => /\tdevice\b/.test(l));
-    cachedAdbCheck = { at: now, ready };
-    return ready;
-  } catch {
-    cachedAdbCheck = { at: now, ready: false };
-    return false;
-  }
-}
-
-async function dispatchAdbMirrorInput(ev) {
-  const adb = resolveAdbExe();
-  const w = Number(phoneMirror.width || 1080);
-  const h = Number(phoneMirror.height || 2400);
-  const type = String(ev.type || '').toLowerCase();
-  let args = null;
-  if (type === 'tap') {
-    const px = Math.round(Math.max(0, Math.min(1, Number(ev.x || 0.5))) * w);
-    const py = Math.round(Math.max(0, Math.min(1, Number(ev.y || 0.5))) * h);
-    args = ['shell', 'input', 'tap', String(px), String(py)];
-  } else if (type === 'swipe') {
-    const x1 = Math.round(Math.max(0, Math.min(1, Number(ev.x1 || 0.5))) * w);
-    const y1 = Math.round(Math.max(0, Math.min(1, Number(ev.y1 || 0.7))) * h);
-    const x2 = Math.round(Math.max(0, Math.min(1, Number(ev.x2 || 0.5))) * w);
-    const y2 = Math.round(Math.max(0, Math.min(1, Number(ev.y2 || 0.3))) * h);
-    const dur = Math.round(Math.max(100, Math.min(1200, Number(ev.durationMs || 280))));
-    args = ['shell', 'input', 'swipe', String(x1), String(y1), String(x2), String(y2), String(dur)];
-  } else if (type === 'back') args = ['shell', 'input', 'keyevent', '4'];
-  else if (type === 'home') args = ['shell', 'input', 'keyevent', '3'];
-  else if (type === 'recents') args = ['shell', 'input', 'keyevent', '187'];
-  else if (type === 'notifications') args = ['shell', 'cmd', 'statusbar', 'expand-notifications'];
-  else if (type === 'vol_up') args = ['shell', 'input', 'keyevent', '24'];
-  else if (type === 'vol_down') args = ['shell', 'input', 'keyevent', '25'];
-  else if (type === 'backspace') args = ['shell', 'input', 'keyevent', '67'];
-  else if (type === 'text' && ev.text) {
-    const safe = String(ev.text).replace(/(["'\\$`!&|;()<>*?~\s])/g, '\\$1');
-    args = ['shell', 'input', 'text', safe];
-  }
-  if (!args) return false;
-  try {
-    await execFileAsync(adb, args, { timeout: 2500, windowsHide: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function flushPhoneInputWaiters() {
-  if (!phoneInputQueue.length || !phoneInputWaiters.length) return;
-  const events = phoneInputQueue.splice(0, phoneInputQueue.length);
-  while (phoneInputWaiters.length) {
-    const resolve = phoneInputWaiters.shift();
-    try { resolve(events); } catch {}
-  }
-}
 let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
@@ -487,7 +413,7 @@ async function handleRequest(req, res) {
 
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sigma-pin');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sigma-pin, X-Ultron-Phone, Authorization');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
 
   if (req.method === 'OPTIONS') {
@@ -562,7 +488,22 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/sigma.apk' && req.method === 'GET') {
-      const apkPath = path.resolve(ROOT_DIR, '..', 'sigma-android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+      const apkPath = path.resolve(
+        ROOT_DIR,
+        '..',
+        'sigma-android',
+        'android',
+        'src-tauri',
+        'gen',
+        'android',
+        'app',
+        'build',
+        'outputs',
+        'apk',
+        'arm64',
+        'debug',
+        'app-arm64-debug.apk'
+      );
       if (!fs.existsSync(apkPath)) return sendJson(res, 404, { error: 'Sigma Android APK not built yet' });
       const stat = fs.statSync(apkPath);
       res.writeHead(200, {
@@ -611,121 +552,179 @@ async function handleRequest(req, res) {
       return;
     }
 
+    if (pathname.startsWith('/v1/')) {
+      const s = getSettings();
+      const authHeader = String(req.headers['authorization'] || '').trim();
+      const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      const pin = String(req.headers['x-sigma-pin'] || req.headers['x-ultron-phone'] || bearer || '').trim();
+      if (!isLocalRequest(req) && (!s.phonePin || pin !== String(s.phonePin))) {
+        return sendJson(res, 401, { error: { message: 'Sigma PC PIN required' } });
+      }
+
+      if (pathname === '/v1/ultron/phone' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, assistant: 'Sigma', brain: 'sigma-pc', hasGeminiKey: Boolean(s.geminiApiKey) });
+      }
+
+      if (pathname === '/v1/ultron/phone/keys' && req.method === 'GET') {
+        // Keep API keys safely on the PC; the phone calls /v1/chat/completions through Sigma PC Brain.
+        return sendJson(res, 200, {});
+      }
+
+      if (pathname === '/v1/ultron/history' && req.method === 'GET') {
+        return sendJson(res, 200, { entries: [] });
+      }
+
+      if (pathname === '/v1/ultron/history' && req.method === 'POST') {
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (pathname === '/v1/chat/completions' && req.method === 'POST') {
+        const body = await readBody(req);
+        if (!s.geminiApiKey) {
+          return sendJson(res, 400, {
+            error: { message: 'Sigma PC has no Gemini API key configured. Add it in Sigma PC Settings.' }
+          });
+        }
+        const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+        const systemParts = [];
+        const contents = [];
+        for (const msg of rawMessages) {
+          if (!msg || typeof msg !== 'object') continue;
+          const role = String(msg.role || 'user');
+          const parts = [];
+          if (typeof msg.content === 'string') {
+            if (msg.content) parts.push({ text: msg.content });
+          } else if (Array.isArray(msg.content)) {
+            for (const c of msg.content) {
+              if (!c || typeof c !== 'object') continue;
+              if (c.type === 'text' && c.text) {
+                parts.push({ text: String(c.text) });
+              } else if (c.type === 'image_url' && c.image_url?.url) {
+                const match = String(c.image_url.url).match(/^data:([^;]+);base64,(.+)$/);
+                if (match) parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+              }
+            }
+          }
+          if (!parts.length) continue;
+          if (role === 'system') {
+            for (const p of parts) if (p.text) systemParts.push(p.text);
+          } else {
+            contents.push({ role: role === 'assistant' ? 'model' : 'user', parts });
+          }
+        }
+        if (!contents.length) {
+          contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
+        }
+
+        const gemBody = {
+          contents,
+          generationConfig: {
+            temperature: typeof body.temperature === 'number' ? body.temperature : 0.4,
+            maxOutputTokens: Number(body.max_completion_tokens || body.max_tokens || 800)
+          }
+        };
+        if (systemParts.length) {
+          gemBody.systemInstruction = { parts: [{ text: systemParts.join('\n\n') }] };
+        }
+
+        const preferred = String(s.geminiModel || 'gemini-3.1-flash-lite').trim() || 'gemini-3.1-flash-lite';
+        const candidates = [...new Set([preferred, 'gemini-2.5-flash', 'gemini-2.0-flash'])];
+        let lastStatus = 502;
+        let lastErr = 'Gemini request failed';
+        let replyText = '';
+        let usedModel = preferred;
+
+        for (const model of candidates) {
+          try {
+            const gemUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(s.geminiApiKey)}`;
+            const gemRes = await fetch(gemUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(gemBody),
+              signal: AbortSignal.timeout(25000)
+            });
+            const rawText = await gemRes.text();
+            if (!gemRes.ok) {
+              lastStatus = gemRes.status;
+              try {
+                const parsedErr = JSON.parse(rawText);
+                lastErr = parsedErr?.error?.message || `Gemini HTTP ${gemRes.status}`;
+              } catch {
+                lastErr = `Gemini HTTP ${gemRes.status}`;
+              }
+              if (gemRes.status === 404 || gemRes.status === 400 || gemRes.status === 429 || gemRes.status >= 500) {
+                continue;
+              }
+              break;
+            }
+            const data = JSON.parse(rawText);
+            const parts = data?.candidates?.[0]?.content?.parts || [];
+            replyText = parts.map((p) => p?.text || '').join('').trim();
+            usedModel = model;
+            lastStatus = 200;
+            break;
+          } catch (err) {
+            lastErr = err?.message || 'Network error calling Gemini';
+          }
+        }
+
+        if (lastStatus !== 200) {
+          return sendJson(res, lastStatus === 401 || lastStatus === 403 ? 401 : lastStatus === 429 ? 429 : 502, {
+            error: { message: lastErr }
+          });
+        }
+
+        if (body.stream) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive'
+          });
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl-sigma-${Date.now()}`,
+              object: 'chat.completion.chunk',
+              model: usedModel,
+              choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }]
+            })}\n\n`
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl-sigma-${Date.now()}`,
+              object: 'chat.completion.chunk',
+              model: usedModel,
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        return sendJson(res, 200, {
+          id: `chatcmpl-sigma-${Date.now()}`,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: usedModel,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: replyText },
+              finish_reason: 'stop'
+            }
+          ]
+        });
+      }
+
+      return sendJson(res, 404, { error: { message: 'Unknown Sigma PC Brain endpoint' } });
+    }
+
     if (pathname.startsWith('/api/') && !isLocalRequest(req)) {
       const s = getSettings();
       const pin = String(req.headers['x-sigma-pin'] || '').trim();
       if (!s.phonePin || pin !== String(s.phonePin)) {
         return sendJson(res, 401, { error: 'Phone PIN required' });
       }
-    }
-
-    if (pathname === '/api/phone/screen-frame' && req.method === 'POST') {
-      const buf = await readRawBody(req);
-      if (buf.length > 0) {
-        phoneMirror.frame = buf;
-        phoneMirror.width = Number(req.headers['x-screen-w'] || phoneMirror.width) || 1080;
-        phoneMirror.height = Number(req.headers['x-screen-h'] || phoneMirror.height) || 2400;
-        phoneMirror.accessibility = String(req.headers['x-accessibility'] || '') === '1';
-        phoneMirror.updatedAt = Date.now();
-        const header = Buffer.from(
-          `--sigmaframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`
-        );
-        const footer = Buffer.from('\r\n');
-        for (const client of mirrorStreamClients) {
-          try {
-            client.write(header);
-            client.write(buf);
-            client.write(footer);
-          } catch {
-            mirrorStreamClients.delete(client);
-          }
-        }
-      }
-      return sendJson(res, 200, { ok: true });
-    }
-
-    if (pathname === '/api/phone/screen-frame.jpg' && req.method === 'GET') {
-      if (!phoneMirror.frame) return sendJson(res, 404, { error: 'No frame yet' });
-      res.writeHead(200, {
-        'Content-Type': 'image/jpeg',
-        'Content-Length': phoneMirror.frame.length,
-        'Cache-Control': 'no-store'
-      });
-      res.end(phoneMirror.frame);
-      return;
-    }
-
-    if (pathname === '/api/phone/screen-stream' && req.method === 'GET') {
-      res.writeHead(200, {
-        'Content-Type': 'multipart/x-mixed-replace; boundary=sigmaframe',
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no'
-      });
-      mirrorStreamClients.add(res);
-      if (phoneMirror.frame && Date.now() - phoneMirror.updatedAt < 4000) {
-        try {
-          res.write(
-            `--sigmaframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${phoneMirror.frame.length}\r\n\r\n`
-          );
-          res.write(phoneMirror.frame);
-          res.write('\r\n');
-        } catch {}
-      }
-      req.on('close', () => mirrorStreamClients.delete(res));
-      return;
-    }
-
-    if (pathname === '/api/phone/mirror/status' && req.method === 'GET') {
-      const ageMs = phoneMirror.updatedAt ? Date.now() - phoneMirror.updatedAt : -1;
-      const adbReady = await isAdbDeviceReady();
-      return sendJson(res, 200, {
-        active: Boolean(phoneMirror.frame && ageMs >= 0 && ageMs < 4000),
-        width: phoneMirror.width,
-        height: phoneMirror.height,
-        accessibility: phoneMirror.accessibility,
-        adbReady,
-        ageMs
-      });
-    }
-
-    if (pathname === '/api/phone/input' && req.method === 'POST') {
-      const body = await readBody(req);
-      if (body && body.type) {
-        const t = String(body.type);
-        if (t === 'stop') {
-          phoneMirror.frame = null;
-          phoneMirror.updatedAt = 0;
-        }
-        const canUseAdb = !phoneMirror.accessibility && t !== 'stop' && (await isAdbDeviceReady());
-        if (canUseAdb && (await dispatchAdbMirrorInput(body))) {
-          return sendJson(res, 200, { ok: true, via: 'adb' });
-        }
-        phoneInputQueue.push({ ...body, at: Date.now() });
-        if (phoneInputQueue.length > 32) phoneInputQueue.shift();
-        flushPhoneInputWaiters();
-      }
-      return sendJson(res, 200, { ok: true });
-    }
-
-    if (pathname === '/api/phone/input/poll' && req.method === 'GET') {
-      if (phoneInputQueue.length > 0) {
-        return sendJson(res, 200, { events: phoneInputQueue.splice(0, phoneInputQueue.length) });
-      }
-      const events = await new Promise((resolve) => {
-        let settled = false;
-        const done = (evs) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const idx = phoneInputWaiters.indexOf(done);
-          if (idx >= 0) phoneInputWaiters.splice(idx, 1);
-          resolve(evs);
-        };
-        const timer = setTimeout(() => done([]), 12000);
-        phoneInputWaiters.push(done);
-      });
-      return sendJson(res, 200, { events });
     }
 
     if (pathname === '/api/events' && req.method === 'GET') {
