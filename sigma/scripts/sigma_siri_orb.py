@@ -270,7 +270,9 @@ class SiriOrbApp:
         self.stdin_thread = threading.Thread(target=self._read_stdin, daemon=True)
         self.stdin_thread.start()
 
-        # Render initial frame cleanly (hidden until 'show')
+        # Consume Windows STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide) cleanly,
+        # render initial frame, and wait for 'show'.
+        user32.ShowWindow(self.hwnd, SW_HIDE)
         self._render_frame()
         user32.SetTimer(self.hwnd, 1, 50, None)
 
@@ -537,6 +539,7 @@ class SiriOrbApp:
                 self.port = int(cmd['port'])
             self.topmost = bool(cmd.get('topmost', True))
             self.visible = True
+            user32.ShowWindow(self.hwnd, SW_SHOWNA)
             user32.ShowWindow(self.hwnd, SW_SHOWNA)
             user32.SetWindowPos(
                 self.hwnd,
