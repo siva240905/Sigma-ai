@@ -12,6 +12,7 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -36,6 +37,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -52,17 +54,23 @@ class SigmaFloatingOrbService : Service() {
         const val ACTION_TOGGLE = "com.example.sigma.ACTION_TOGGLE_ORB"
         const val ACTION_SET_STATE = "com.example.sigma.ACTION_SET_ORB_STATE"
         const val ACTION_SET_THEME = "com.example.sigma.ACTION_SET_ORB_THEME"
+        const val ACTION_SHOW_PILOT_BAR = "com.example.sigma.ACTION_SHOW_PILOT_BAR"
+        const val ACTION_HIDE_PILOT_BAR = "com.example.sigma.ACTION_HIDE_PILOT_BAR"
+        const val ACTION_TOGGLE_PILOT_BAR = "com.example.sigma.ACTION_TOGGLE_PILOT_BAR"
         const val EXTRA_STATE = "orb_state"
         const val EXTRA_THEME = "orb_theme"
         @Volatile var isShowing: Boolean = false
+        @Volatile var isPilotBarShowing: Boolean = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var orbView: SiriPlasmaOrbView? = null
     private var captionView: TextView? = null
+    private var pilotBarView: LinearLayout? = null
     private var orbParams: WindowManager.LayoutParams? = null
     private var captionParams: WindowManager.LayoutParams? = null
+    @Volatile private var dictateToTypeMode: Boolean = false
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isRecognizing = false
@@ -106,6 +114,27 @@ class SigmaFloatingOrbService : Service() {
                     .edit().putString("orb_theme", theme).apply()
                 orbView?.setTheme(theme)
                 return if (isShowing) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_SHOW_PILOT_BAR -> {
+                if (!Settings.canDrawOverlays(this)) return START_NOT_STICKY
+                showOrb()
+                showPilotBar()
+                return START_STICKY
+            }
+            ACTION_HIDE_PILOT_BAR -> {
+                hidePilotBar()
+                return if (isShowing) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PILOT_BAR -> {
+                if (!Settings.canDrawOverlays(this)) return START_NOT_STICKY
+                if (isPilotBarShowing) {
+                    hidePilotBar()
+                    return if (isShowing) START_STICKY else START_NOT_STICKY
+                } else {
+                    showOrb()
+                    showPilotBar()
+                    return START_STICKY
+                }
             }
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -470,6 +499,21 @@ class SigmaFloatingOrbService : Service() {
     }
 
     private fun runOverlayCommand(text: String) {
+        if (dictateToTypeMode) {
+            dictateToTypeMode = false
+            val a11y = SigmaAccessibilityService.instance
+            if (a11y == null) {
+                orbView?.setOrbState("idle")
+                showCaption("Enable Sigma Remote Control in Accessibility to type", 2600L)
+                resumeWakeServiceMic()
+                return
+            }
+            val ok = a11y.typeText(text)
+            orbView?.setOrbState("idle")
+            showCaption(if (ok) "Typed: $text" else "Tap an input box first, then tap TYPE", 2400L)
+            resumeWakeServiceMic()
+            return
+        }
         orbView?.setOrbState("thinking")
         showCaption("Thinking...")
         Thread {
@@ -604,7 +648,148 @@ class SigmaFloatingOrbService : Service() {
         }
     }
 
+    private fun makePilotBtn(label: String, isAccent: Boolean = false, onClick: () -> Unit): TextView {
+        val bg = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            if (isAccent) {
+                setColor(Color.parseColor("#F5F5F5"))
+            } else {
+                setColor(Color.parseColor("#18181D"))
+                setStroke(dp(1), Color.parseColor("#2CF5F5F5"))
+            }
+        }
+        return TextView(this).apply {
+            text = label
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (isAccent) "#0B0B0B" else "#F5F5F5"))
+            background = bg
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                pulseTinyVibration()
+                onClick()
+            }
+        }
+    }
+
+    private fun showPilotBar() {
+        if (pilotBarView != null) return
+        windowManager = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val barBg = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(Color.parseColor("#EC0B0B0B"))
+            setStroke(dp(1), Color.parseColor("#3AF5F5F5"))
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = barBg
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            elevation = dp(8).toFloat()
+        }
+
+        val gap = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(5)
+        }
+
+        val dragTitle = TextView(this).apply {
+            text = "PILOT"
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        val upBtn = makePilotBtn("▲") { SigmaAccessibilityService.instance?.performScroll(down = false) }
+        val downBtn = makePilotBtn("▼") { SigmaAccessibilityService.instance?.performScroll(down = true) }
+        val backBtn = makePilotBtn("◀") { SigmaAccessibilityService.instance?.performBack() }
+        val enterBtn = makePilotBtn("↵") { SigmaAccessibilityService.instance?.pressEnterOrSubmit() }
+        val typeBtn = makePilotBtn("TYPE", isAccent = true) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                openFullApp(wake = true)
+                return@makePilotBtn
+            }
+            dictateToTypeMode = true
+            showCaption("Speak text to type...", 4000L)
+            if (!isCapturingAudio && !isRecognizing) beginOverlayVoiceSession()
+        }
+        val micBtn = makePilotBtn("MIC") {
+            dictateToTypeMode = false
+            handleOrbTap()
+        }
+        val stopBtn = makePilotBtn("STOP") {
+            SigmaPilotEngine.requestStop()
+            dictateToTypeMode = false
+            hidePilotBar()
+        }
+
+        bar.addView(dragTitle)
+        bar.addView(upBtn, gap)
+        bar.addView(downBtn, gap)
+        bar.addView(backBtn, gap)
+        bar.addView(enterBtn, gap)
+        bar.addView(typeBtn, gap)
+        bar.addView(micBtn, gap)
+        bar.addView(stopBtn, gap)
+
+        val barLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(42)
+        }
+
+        var dX = 0f
+        var dY = 0f
+        var iX = 0
+        var iY = 0
+        bar.setOnTouchListener { v, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dX = ev.rawX; dY = ev.rawY; iX = barLp.x; iY = barLp.y; true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    barLp.x = iX + (ev.rawX - dX).toInt()
+                    barLp.y = iY + (ev.rawY - dY).toInt()
+                    try { windowManager?.updateViewLayout(v, barLp) } catch (_: Throwable) {}
+                    true
+                }
+                else -> false
+            }
+        }
+
+        try {
+            windowManager?.addView(bar, barLp)
+            pilotBarView = bar
+            isPilotBarShowing = true
+        } catch (_: Throwable) {
+            isPilotBarShowing = false
+        }
+    }
+
+    private fun hidePilotBar() {
+        val bar = pilotBarView
+        pilotBarView = null
+        isPilotBarShowing = false
+        if (bar != null) {
+            try { windowManager?.removeView(bar) } catch (_: Throwable) {}
+        }
+    }
+
     private fun removeOrb() {
+        hidePilotBar()
         hideCaptionRunnable?.let { mainHandler.removeCallbacks(it) }
         val v = orbView
         val c = captionView

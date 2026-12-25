@@ -1,6 +1,7 @@
 package com.example.sigma
 
 import android.app.ActivityManager
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
@@ -540,15 +541,32 @@ object SigmaHeadlessEngine {
             }
         }
 
-        if (Regex("^(?:stop|cancel|abort)\\s+pilot$").matches(lower)) {
+        if (Regex("^(?:stop|cancel|abort|hide|exit)\\s+pilot$|^pilot\\s+off$").matches(lower)) {
+            try {
+                context.startService(
+                    Intent(context, SigmaFloatingOrbService::class.java).apply {
+                        action = SigmaFloatingOrbService.ACTION_HIDE_PILOT_BAR
+                    }
+                )
+            } catch (_: Throwable) {}
             return CommandResult(SigmaPilotEngine.requestStop())
         }
 
-        if (Regex("^(?:pilot(?:\\s+mode)?|start\\s+pilot)$").matches(lower)) {
+        if (Regex("^(?:pilot(?:\\s+mode)?|start\\s+pilot|pilot\\s+on)$").matches(lower)) {
             if (!SigmaAccessibilityService.isEnabled()) {
                 return CommandResult(SigmaPilotEngine.runGoal(context, "check status"))
             }
-            return CommandResult("Android Pilot Mode is ready, $userName. Say e.g. \"pilot scroll down\" or \"pilot open clock and set alarm for 7\", or say \"stop pilot\" anytime.", keepListening = true)
+            try {
+                context.startService(
+                    Intent(context, SigmaFloatingOrbService::class.java).apply {
+                        action = SigmaFloatingOrbService.ACTION_SHOW_PILOT_BAR
+                    }
+                )
+            } catch (_: Throwable) {}
+            return CommandResult(
+                "Pilot Mode active, $userName. Floating controls opened (Scroll, Back, Enter, TYPE voice, STOP). Try \"type hello\", \"scroll down\", \"swipe right\", \"tap Send\", \"read screen\", or \"take screenshot\".",
+                keepListening = true
+            )
         }
 
         // OpenUltron Android Pilot multi-step UI automation
@@ -557,18 +575,154 @@ object SigmaHeadlessEngine {
             return CommandResult(SigmaPilotEngine.runGoal(context, pilotMatch.groupValues[1].trim()))
         }
 
-        // Direct Android Accessibility navigation / scroll / tap
-        if (Regex("^(?:scroll\\s+down|page\\s+down)$").matches(lower)) {
+        // Multi-step Pilot command chaining (e.g. "scroll down and tap like", "type hello and press enter")
+        val chainSteps = input.split(
+            Regex("\\s+and\\s+(?=(?:scroll|swipe|tap|click|double\\s+tap|long\\s+press|type|write|enter|clear|backspace|paste|press|hit|submit|go|open|read|take|copy)\\b)", RegexOption.IGNORE_CASE)
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        if (chainSteps.size in 2..4) {
+            val replies = mutableListOf<String>()
+            for ((idx, step) in chainSteps.withIndex()) {
+                val res = execute(context, step)
+                replies.add(res.reply)
+                if (idx + 1 < chainSteps.size) {
+                    try { Thread.sleep(650L) } catch (_: Throwable) {}
+                }
+            }
+            return CommandResult(replies.joinToString(" -> "))
+        }
+
+        // Direct Android Accessibility Typing & Clipboard
+        val typeInFieldMatch = Regex("^(?:type|write|enter)\\s+[\"']?(.+?)[\"']?\\s+(?:in|into|on)\\s+(?:the\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (typeInFieldMatch != null) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to type on screen.")
+            val textToType = typeInFieldMatch.groupValues[1].trim()
+            val fieldName = typeInFieldMatch.groupValues[2].trim()
+            val ok = a11y.typeTextInField(fieldName, textToType)
+            return CommandResult(if (ok) "Typed \"$textToType\" in $fieldName, $userName." else "Could not locate input \"$fieldName\" on screen.")
+        }
+
+        val replaceTypeMatch = Regex("^replace\\s+(?:text|it|input)\\s+(?:with|to)\\s+[\"']?(.+?)[\"']?$", RegexOption.IGNORE_CASE).find(input)
+        if (replaceTypeMatch != null) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to edit text.")
+            val ok = a11y.typeText(replaceTypeMatch.groupValues[1].trim(), replaceAll = true)
+            return CommandResult(if (ok) "Replaced text cleanly, $userName." else "Tap an editable box first.")
+        }
+
+        val directTypeMatch = Regex("^(?:type|write|dictate)\\s+[\"']?(.+?)[\"']?$", RegexOption.IGNORE_CASE).find(input)
+        if (directTypeMatch != null) {
+            val txt = directTypeMatch.groupValues[1].trim()
+            if (txt.isNotEmpty() && !Regex("^(?:an?\\s+(?:email|mail|essay|letter|code|note)|for\\s+me)$", RegexOption.IGNORE_CASE).matches(txt)) {
+                val a11y = SigmaAccessibilityService.instance
+                    ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to type on screen.")
+                val ok = a11y.typeText(txt)
+                return CommandResult(if (ok) "Typed \"$txt\", $userName." else "Tap an editable text field on screen first.")
+            }
+        }
+
+        if (Regex("^(?:clear\\s+(?:text|input|box|field)|erase\\s+text)$").matches(lower)) {
+            val ok = SigmaAccessibilityService.instance?.clearFocusedText()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult(if (ok) "Cleared input field, $userName." else "No active input field to clear.")
+        }
+
+        if (Regex("^(?:backspace|delete\\s+(?:last\\s+)?(?:char|character|letter))$").matches(lower)) {
+            SigmaAccessibilityService.instance?.backspaceText()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Deleted last character.")
+        }
+
+        if (Regex("^(?:paste(?:\\s+text|\\s+clipboard)?)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cb?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (clip.isEmpty()) return CommandResult("Clipboard is empty, $userName.")
+            val ok = a11y.typeText(clip)
+            return CommandResult(if (ok) "Pasted clipboard text, $userName." else "Tap an editable field first to paste.")
+        }
+
+        if (Regex("^(?:press\\s+enter|hit\\s+enter|press\\s+search|press\\s+send|submit\\s+(?:input|message|form)?)$").matches(lower)) {
+            val ok = SigmaAccessibilityService.instance?.pressEnterOrSubmit()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult(if (ok) "Submitted, $userName." else "Could not find an Enter/Send button on screen.")
+        }
+
+        // Direct Android Accessibility navigation / scroll / swipe / screenshot / screen reader
+        if (Regex("^(?:scroll\\s+to\\s+bottom|scroll\\s+bottom|go\\s+to\\s+bottom)$").matches(lower)) {
             val a11y = SigmaAccessibilityService.instance
                 ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
-            a11y.performScroll(down = true)
+            a11y.performScroll(down = true, pages = 4)
+            return CommandResult("Scrolled to bottom, $userName.")
+        }
+        if (Regex("^(?:scroll\\s+to\\s+top|scroll\\s+top|go\\s+to\\s+top)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
+            a11y.performScroll(down = false, pages = 4)
+            return CommandResult("Scrolled to top, $userName.")
+        }
+        if (Regex("^(?:scroll\\s+(?:down|more)|page\\s+down|keep\\s+scrolling)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
+            a11y.performScroll(down = true, pages = if (lower.contains("more") || lower.contains("keep")) 2 else 1)
             return CommandResult("Scrolled down, $userName.")
         }
         if (Regex("^(?:scroll\\s+up|page\\s+up)$").matches(lower)) {
             val a11y = SigmaAccessibilityService.instance
                 ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings for touchless scrolling.")
-            a11y.performScroll(down = false)
+            a11y.performScroll(down = false, pages = 1)
             return CommandResult("Scrolled up, $userName.")
+        }
+        if (Regex("^(?:swipe\\s+left|next\\s+(?:photo|slide|page|card))$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performHorizontalSwipe(left = true)
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Swiped left, $userName.")
+        }
+        if (Regex("^(?:swipe\\s+right|prev(?:ious)?\\s+(?:photo|slide|page|card))$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performHorizontalSwipe(left = false)
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Swiped right, $userName.")
+        }
+        if (Regex("^(?:next\\s+(?:reel|short|video))$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performScroll(down = true, pages = 1)
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Swiped to next item.")
+        }
+        if (Regex("^(?:read\\s+screen|what'?s\\s+on\\s+(?:my\\s+)?screen|screen\\s+text)$").matches(lower)) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            val txt = a11y.readScreenText()
+            return CommandResult(if (txt.isNotEmpty()) "On screen: $txt" else "No readable text found on current screen.")
+        }
+        if (Regex("^(?:take\\s+(?:a\\s+)?screenshot|screenshot)$").matches(lower)) {
+            val ok = SigmaAccessibilityService.instance?.takeScreenshotAction()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to take screenshots.")
+            return CommandResult(if (ok) "Captured phone screenshot, $userName." else "Screenshot requires Android 9+.")
+        }
+        if (Regex("^(?:lock\\s+(?:my\\s+)?(?:phone|screen))$").matches(lower)) {
+            val ok = SigmaAccessibilityService.instance?.lockPhoneScreen()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings to lock screen.")
+            return CommandResult(if (ok) "Locking phone screen." else "Screen lock requires Android 9+.")
+        }
+        if (Regex("^(?:recent\\s+apps|open\\s+recents|recents)$").matches(lower)) {
+            SigmaAccessibilityService.instance?.performRecents()
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            return CommandResult("Opened recent apps.")
+        }
+        val dblTapMatch = Regex("^double\\s+tap\\s+(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (dblTapMatch != null) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            a11y.doubleTapNodeOrCenter(dblTapMatch.groupValues[1].trim())
+            return CommandResult("Double-tapped ${dblTapMatch.groupValues[1].trim()}, $userName.")
+        }
+        val longPressMatch = Regex("^long\\s+press\\s+(.+)$", RegexOption.IGNORE_CASE).find(input)
+        if (longPressMatch != null) {
+            val a11y = SigmaAccessibilityService.instance
+                ?: return CommandResult("Enable 'Sigma Remote Control' in Accessibility settings first.")
+            val ok = a11y.longPressNode(longPressMatch.groupValues[1].trim())
+            return CommandResult(if (ok) "Long-pressed ${longPressMatch.groupValues[1].trim()}, $userName." else "Could not locate ${longPressMatch.groupValues[1].trim()} on screen.")
         }
         if (Regex("^(?:go\\s+back|navigate\\s+back)$").matches(lower)) {
             SigmaAccessibilityService.instance?.performBack()

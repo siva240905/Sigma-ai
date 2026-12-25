@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var bgBtn: Button
     private lateinit var bubbleBtn: Button
+    private lateinit var pilotBtn: Button
     private lateinit var statusLabel: TextView
     private var pendingPermissionRequest: PermissionRequest? = null
     private var pendingVoiceStart = false
@@ -526,6 +527,38 @@ class MainActivity : ComponentActivity() {
         bgBtn.postDelayed({ refreshNativeBar() }, 250)
     }
 
+    private fun togglePilotOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        if (!SigmaAccessibilityService.isEnabled()) {
+            AlertDialog.Builder(this)
+                .setTitle("Enable Pilot Accessibility")
+                .setMessage(
+                    "Pilot Mode needs 'Sigma Remote Control' turned ON in Accessibility to type, scroll, and tap hands-free.\n\n" +
+                    "If Android shows 'Restricted setting':\n" +
+                    "1. Open App Info -> ⋮ -> Allow restricted settings\n" +
+                    "2. Open Accessibility -> turn ON 'Sigma Remote Control'."
+                )
+                .setPositiveButton("Open Accessibility") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Throwable) {}
+                }
+                .setNeutralButton("App Info") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) } catch (_: Throwable) {}
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        startService(
+            Intent(this, SigmaFloatingOrbService::class.java).apply {
+                action = SigmaFloatingOrbService.ACTION_TOGGLE_PILOT_BAR
+            }
+        )
+        pilotBtn.postDelayed({ refreshNativeBar() }, 250)
+    }
+
     private fun openAssistantSettings() {
         try {
             startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
@@ -604,6 +637,7 @@ class MainActivity : ComponentActivity() {
         }
 
         bubbleBtn = makePill("ORB") { toggleFloatingBubble() }
+        pilotBtn = makePill("PILOT") { togglePilotOverlay() }
         val asstBtn = makePill("ASST") { openAssistantSettings() }
 
         val gap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -612,6 +646,7 @@ class MainActivity : ComponentActivity() {
         bar.addView(statusLabel)
         bar.addView(bgBtn)
         bar.addView(bubbleBtn, gap)
+        bar.addView(pilotBtn, gap)
         bar.addView(asstBtn, gap)
 
         val divider = View(this).apply {
@@ -706,12 +741,15 @@ class MainActivity : ComponentActivity() {
     private fun refreshNativeBar() {
         val bgOn = SigmaWakeService.isRunning || isBgEnabled()
         val orbOn = SigmaFloatingOrbService.isShowing
+        val pilotOn = SigmaFloatingOrbService.isPilotBarShowing
         bgBtn.text = if (bgOn) "BG ON" else "BG"
         stylePill(bgBtn, bgOn)
         bubbleBtn.text = if (orbOn) "ORB ON" else "ORB"
         stylePill(bubbleBtn, orbOn)
-        statusLabel.text = if (bgOn) "● SIGMA READY" else "○ BG PAUSED"
-        statusLabel.setTextColor(Color.parseColor(if (bgOn) "#F5F5F5" else "#9CA3AF"))
+        pilotBtn.text = if (pilotOn) "PILOT ON" else "PILOT"
+        stylePill(pilotBtn, pilotOn)
+        statusLabel.text = if (pilotOn) "● PILOT ON" else if (bgOn) "● SIGMA READY" else "○ BG PAUSED"
+        statusLabel.setTextColor(Color.parseColor(if (pilotOn || bgOn) "#F5F5F5" else "#9CA3AF"))
     }
 
     inner class SigmaBridge {
@@ -1174,6 +1212,17 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun isAccessibilityEnabled(): Boolean {
             return SigmaAccessibilityService.isEnabled()
+        }
+
+        @JavascriptInterface
+        fun togglePilotBar(): Boolean {
+            runOnUiThread { togglePilotOverlay() }
+            return true
+        }
+
+        @JavascriptInterface
+        fun isPilotBarShowing(): Boolean {
+            return SigmaFloatingOrbService.isPilotBarShowing
         }
 
         @JavascriptInterface
