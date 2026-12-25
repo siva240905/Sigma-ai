@@ -93,7 +93,7 @@ object SigmaHeadlessEngine {
         val url = URL(urlStr)
         val conn = url.openConnection() as HttpURLConnection
         val host = url.host ?: ""
-        val isLanIp = host.startsWith("10.") || host.startsWith("100.") || host.startsWith("192.168.") || host.startsWith("172.") || host.endsWith(".ts.net") || host == "127.0.0.1"
+        val isLanIp = host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("172.") || host == "127.0.0.1"
         if (conn is HttpsURLConnection && isLanIp) {
             val tm = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}

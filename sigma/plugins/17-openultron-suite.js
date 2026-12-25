@@ -1,8 +1,5 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import {
   openSafeUrl,
   processAssistantInput,
@@ -17,7 +14,6 @@ import {
   writeDataJson
 } from '../lib/ultron-utils.js';
 
-const execFileAsync = promisify(execFile);
 const VOICE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'ultron_voice_id.py');
 const TELEGRAM_FILE = 'telegram_config.json';
 const REMINDERS_FILE = 'reminders.json';
@@ -35,18 +31,6 @@ function getLanAddresses() {
     }
   }
   return ips;
-}
-
-async function getTailscaleIp() {
-  const candidates = ['tailscale', 'C:\\Program Files\\Tailscale\\tailscale.exe'];
-  for (const bin of candidates) {
-    try {
-      const { stdout } = await execFileAsync(bin, ['ip', '-4'], { timeout: 2500, windowsHide: true });
-      const ip = String(stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
-      if (ip) return ip;
-    } catch {}
-  }
-  return '';
 }
 
 async function sendTelegramReply(token, chatId, text) {
@@ -137,7 +121,7 @@ async function askOllamaLocal(model, prompt) {
 export default {
   name: 'openultron-suite',
   version: '1.0.0',
-  description: 'OpenUltron PC features: Voiceprint Owner Lock, Telegram voice/text bot, Tailscale/LAN Phone pairing, Ollama local LLM, Orb color themes, and wall-clock reminders.',
+  description: 'OpenUltron PC features: Voiceprint Owner Lock, Telegram voice/text bot, LAN/Cloud Phone pairing, Ollama local LLM, Orb color themes, and wall-clock reminders.',
   commands: [
     'enroll voice',
     'verify voice',
@@ -274,19 +258,17 @@ export default {
       };
     }
 
-    // 3. Phone Pairing & Tailscale/LAN Link Info
+    // 3. Phone Pairing & LAN/Cloud Link Info
     if (/^(?:pair\s+(?:my\s+)?phone|show\s+pairing\s+(?:info|qr)|phone\s+pairing)$/i.test(lower)) {
       const port = Number(settings.port || 4242);
       const httpsPort = Number(settings.httpsPort || 4443);
       const lanIps = getLanAddresses();
-      const tsIp = await getTailscaleIp();
-      const primaryHost = tsIp || lanIps[0] || '127.0.0.1';
+      const primaryHost = lanIps[0] || '127.0.0.1';
       const lanUrl = `https://${primaryHost}:${httpsPort}/phone`;
       const httpUrl = `http://${primaryHost}:${port}/phone`;
       const pairing = {
         pcUrl: `http://${primaryHost}:${port}`,
         phoneUrl: lanUrl,
-        tailscaleIp: tsIp || null,
         lanIps,
         pin: settings.phonePin,
         cloudBrainUrl: settings.cloudBrainUrl || '',
@@ -296,7 +278,7 @@ export default {
       paired.unshift({ id: `pair-${Date.now()}`, ...pairing });
       writeDataJson(PAIRED_PHONES_FILE, paired.slice(0, 10));
       return {
-        reply: `Phone Pairing Ready (${userName}): PIN=${settings.phonePin} | Phone Mic URL: ${lanUrl} | HTTP: ${httpUrl}${tsIp ? ` | Tailscale IP: ${tsIp}` : ' (Install Tailscale for cross-network private linking)'}.`,
+        reply: `Phone Pairing Ready (${userName}): PIN=${settings.phonePin} | Phone Mic URL: ${lanUrl} | HTTP: ${httpUrl}${settings.cloudBrainUrl ? ` | Cloud Brain: ${settings.cloudBrainUrl}` : ''}.`,
         action: 'phone_pairing_ready',
         verified: true
       };
