@@ -520,6 +520,29 @@ object SigmaHeadlessEngine {
         val cfg = loadConfig(context)
         val settings = cfg.optJSONObject("settings") ?: JSONObject()
         val userName = settings.optString("userName", "Sivakumar").ifBlank { "Sivakumar" }
+
+        val input = trimmed.replace(Regex("^(?:hey\\s+|ok\\s+|hi\\s+)?sigma[,:\\s]+", RegexOption.IGNORE_CASE), "").trim()
+        val lower = input.lowercase().replace(Regex("[.!?]+$"), "").trim()
+
+        // Explicit stop-listening commands end continuous listening without killing Sigma.
+        val isStopListening = Regex("^(?:stop|stop\\s+listening|pause\\s+listening|stop\\s+talking|sleep|go\\s+to\\s+sleep|close\\s+mic|mic\\s+off|that'?s\\s+all|done\\s+listening|mute\\s+mic|no\\s+more)$").matches(lower)
+        if (isStopListening) {
+            if (SigmaPilotEngine.hasPendingConfirmation()) {
+                SigmaPilotEngine.cancelPendingConfirmation()
+            }
+            return CommandResult("Stopped listening, $userName. Tap the Orb whenever you need me.", keepListening = false)
+        }
+
+        val explicitlyStoppedPilot = Regex("^(?:stop|cancel|abort|hide|exit)\\s+pilot$|^pilot\\s+off$").matches(lower)
+        val res = executeInternal(context, rawInput)
+        return if (explicitlyStoppedPilot) res.copy(keepListening = false) else res.copy(keepListening = true)
+    }
+
+    private fun executeInternal(context: Context, rawInput: String): CommandResult {
+        val trimmed = rawInput.trim()
+        val cfg = loadConfig(context)
+        val settings = cfg.optJSONObject("settings") ?: JSONObject()
+        val userName = settings.optString("userName", "Sivakumar").ifBlank { "Sivakumar" }
         val contacts = loadContacts(cfg)
 
         if (trimmed.isEmpty()) return CommandResult("Yes, $userName? I'm listening.", keepListening = true)

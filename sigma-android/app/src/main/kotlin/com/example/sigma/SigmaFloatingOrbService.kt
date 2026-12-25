@@ -61,6 +61,7 @@ class SigmaFloatingOrbService : Service() {
         const val EXTRA_THEME = "orb_theme"
         @Volatile var isShowing: Boolean = false
         @Volatile var isPilotBarShowing: Boolean = false
+        @Volatile var continuousSessionActive: Boolean = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -71,6 +72,9 @@ class SigmaFloatingOrbService : Service() {
     private var orbParams: WindowManager.LayoutParams? = null
     private var captionParams: WindowManager.LayoutParams? = null
     @Volatile private var dictateToTypeMode: Boolean = false
+    @Volatile private var pendingKeepListening: Boolean = false
+    private var silentRetryCount: Int = 0
+    private var voiceRestartRunnable: Runnable? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isRecognizing = false
@@ -228,9 +232,63 @@ class SigmaFloatingOrbService : Service() {
         } catch (_: Throwable) {}
     }
 
+    private fun stopContinuousSession(caption: String = "Stopped listening", hideDelayMs: Long = 2200L) {
+        continuousSessionActive = false
+        pendingKeepListening = false
+        silentRetryCount = 0
+        voiceRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        voiceRestartRunnable = null
+        if (isCapturingAudio) {
+            isCapturingAudio = false
+            SigmaWakeService.cancelSpeechCapture()
+        }
+        if (isRecognizing) {
+            stopOverlayVoice()
+        }
+        orbView?.setOrbState("idle")
+        resumeWakeServiceMic()
+        showCaption(caption, hideDelayMs)
+    }
+
+    private fun handleOverlaySilentRetry(fallbackCaption: String) {
+        if (continuousSessionActive && isShowing && silentRetryCount < 6) {
+            silentRetryCount += 1
+            voiceRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable {
+                voiceRestartRunnable = null
+                if (isShowing && continuousSessionActive && !isSpeaking) {
+                    beginOverlayVoiceSession()
+                }
+            }
+            voiceRestartRunnable = r
+            orbView?.setOrbState("listening")
+            showCaption("Listening... (say 'Stop' to end)")
+            mainHandler.postDelayed(r, 320L)
+            return
+        }
+        stopContinuousSession(fallbackCaption, 2200L)
+    }
+
     private fun onTtsFinished() {
         isSpeaking = false
         abandonTtsFocus()
+        val keep = pendingKeepListening
+        pendingKeepListening = false
+        voiceRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        voiceRestartRunnable = null
+        if (keep && continuousSessionActive && isShowing) {
+            orbView?.setOrbState("listening")
+            showCaption("Listening for next command...")
+            val r = Runnable {
+                voiceRestartRunnable = null
+                if (isShowing && continuousSessionActive && !isSpeaking) {
+                    beginOverlayVoiceSession()
+                }
+            }
+            voiceRestartRunnable = r
+            mainHandler.postDelayed(r, 250L)
+            return
+        }
         orbView?.setOrbState("idle")
         resumeWakeServiceMic()
         scheduleCaptionHide(3200L)
@@ -238,11 +296,22 @@ class SigmaFloatingOrbService : Service() {
 
     private fun speakOverlayReply(text: String, keepListeningAfter: Boolean = false) {
         val clean = text.replace(Regex("https?://\\S+"), "link").replace(Regex("[*_`#]"), "").trim().take(600)
+        voiceRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        voiceRestartRunnable = null
+        pendingKeepListening = keepListeningAfter && continuousSessionActive
         if (!SigmaHeadlessEngine.isTtsEnabled(this) || !ttsReady || tts == null || clean.isBlank()) {
-            orbView?.setOrbState("idle")
-            if (keepListeningAfter) {
-                beginOverlayVoiceSession()
+            if (pendingKeepListening && isShowing) {
+                pendingKeepListening = false
+                orbView?.setOrbState("listening")
+                showCaption("Listening for next command...")
+                val r = Runnable {
+                    voiceRestartRunnable = null
+                    if (isShowing && continuousSessionActive) beginOverlayVoiceSession()
+                }
+                voiceRestartRunnable = r
+                mainHandler.postDelayed(r, 220L)
             } else {
+                orbView?.setOrbState("idle")
                 resumeWakeServiceMic()
                 scheduleCaptionHide(3500L)
             }
@@ -253,19 +322,21 @@ class SigmaFloatingOrbService : Service() {
         requestTtsFocus()
         val chunks = clean.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }.ifEmpty { listOf(clean) }
         val stamp = System.currentTimeMillis()
-        finalUtteranceId = if (keepListeningAfter) "" else "orb_${stamp}_${chunks.lastIndex}"
+        finalUtteranceId = "orb_${stamp}_${chunks.lastIndex}"
         chunks.forEachIndexed { idx, part ->
             val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             tts?.speak(part, mode, null, "orb_${stamp}_$idx")
         }
-        if (keepListeningAfter) {
-            mainHandler.postDelayed({
-                if (isShowing) {
-                    isSpeaking = false
-                    abandonTtsFocus()
-                    beginOverlayVoiceSession()
+        if (pendingKeepListening) {
+            val fallback = Runnable {
+                voiceRestartRunnable = null
+                if (isShowing && continuousSessionActive && pendingKeepListening) {
+                    try { tts?.stop() } catch (_: Throwable) {}
+                    onTtsFinished()
                 }
-            }, (clean.length * 65L).coerceIn(1100L, 2800L))
+            }
+            voiceRestartRunnable = fallback
+            mainHandler.postDelayed(fallback, (clean.length * 95L).coerceIn(2800L, 12000L))
         }
     }
 
@@ -338,24 +409,16 @@ class SigmaFloatingOrbService : Service() {
             try { tts?.stop() } catch (_: Throwable) {}
             isSpeaking = false
             abandonTtsFocus()
-            orbView?.setOrbState("idle")
-            resumeWakeServiceMic()
-            scheduleCaptionHide(400L)
+            voiceRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+            voiceRestartRunnable = null
+            continuousSessionActive = true
+            silentRetryCount = 0
+            pendingKeepListening = false
+            beginOverlayVoiceSession()
             return
         }
-        if (isCapturingAudio) {
-            isCapturingAudio = false
-            SigmaWakeService.cancelSpeechCapture()
-            orbView?.setOrbState("idle")
-            resumeWakeServiceMic()
-            scheduleCaptionHide(400L)
-            return
-        }
-        if (isRecognizing) {
-            stopOverlayVoice()
-            orbView?.setOrbState("idle")
-            resumeWakeServiceMic()
-            scheduleCaptionHide(400L)
+        if (isCapturingAudio || isRecognizing) {
+            stopContinuousSession("Stopped listening", 1600L)
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -363,6 +426,9 @@ class SigmaFloatingOrbService : Service() {
             return
         }
         pulseTinyVibration()
+        continuousSessionActive = true
+        silentRetryCount = 0
+        pendingKeepListening = false
         beginOverlayVoiceSession()
     }
 
@@ -396,6 +462,7 @@ class SigmaFloatingOrbService : Service() {
                     }
                     val transcript = SigmaHeadlessEngine.transcribeAudioWav(applicationContext, wav)
                     if (!transcript.isNullOrBlank()) {
+                        silentRetryCount = 0
                         mainHandler.post {
                             showCaption("> $transcript")
                             runOverlayCommand(transcript)
@@ -404,17 +471,13 @@ class SigmaFloatingOrbService : Service() {
                     }
                     if (transcript == "") {
                         mainHandler.post {
-                            orbView?.setOrbState("idle")
-                            resumeWakeServiceMic()
-                            showCaption("No speech heard", 2200L)
+                            handleOverlaySilentRetry("No speech heard")
                         }
                         return@Thread
                     }
                 } else if (wav != null && wav.isEmpty()) {
                     mainHandler.post {
-                        orbView?.setOrbState("idle")
-                        resumeWakeServiceMic()
-                        showCaption("No speech heard", 2200L)
+                        handleOverlaySilentRetry("No speech heard")
                     }
                     return@Thread
                 }
@@ -449,10 +512,15 @@ class SigmaFloatingOrbService : Service() {
                 override fun onEndOfSpeech() {}
                 override fun onError(error: Int) {
                     isRecognizing = false
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        handleOverlaySilentRetry("No speech heard")
+                        return
+                    }
+                    continuousSessionActive = false
+                    pendingKeepListening = false
                     orbView?.setOrbState("idle")
                     resumeWakeServiceMic()
                     val msg = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard"
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error"
                         SpeechRecognizer.ERROR_AUDIO -> "Mic busy — tap again"
                         else -> "Voice error ($error)"
@@ -469,11 +537,10 @@ class SigmaFloatingOrbService : Service() {
                     val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isEmpty()) {
-                        orbView?.setOrbState("idle")
-                        resumeWakeServiceMic()
-                        showCaption("No speech heard", 2200L)
+                        handleOverlaySilentRetry("No speech heard")
                         return
                     }
+                    silentRetryCount = 0
                     runOverlayCommand(spoken)
                 }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -503,15 +570,22 @@ class SigmaFloatingOrbService : Service() {
             dictateToTypeMode = false
             val a11y = SigmaAccessibilityService.instance
             if (a11y == null) {
-                orbView?.setOrbState("idle")
-                showCaption("Enable Sigma Remote Control in Accessibility to type", 2600L)
-                resumeWakeServiceMic()
+                stopContinuousSession("Enable Sigma Remote Control in Accessibility to type", 2600L)
                 return
             }
             val ok = a11y.typeText(text)
-            orbView?.setOrbState("idle")
             showCaption(if (ok) "Typed: $text" else "Tap an input box first, then tap TYPE", 2400L)
-            resumeWakeServiceMic()
+            if (continuousSessionActive && isShowing) {
+                val r = Runnable {
+                    voiceRestartRunnable = null
+                    if (isShowing && continuousSessionActive) beginOverlayVoiceSession()
+                }
+                voiceRestartRunnable = r
+                mainHandler.postDelayed(r, 320L)
+            } else {
+                orbView?.setOrbState("idle")
+                resumeWakeServiceMic()
+            }
             return
         }
         orbView?.setOrbState("thinking")
@@ -520,9 +594,12 @@ class SigmaFloatingOrbService : Service() {
             val res = try {
                 SigmaHeadlessEngine.execute(applicationContext, text)
             } catch (t: Throwable) {
-                SigmaHeadlessEngine.CommandResult("Error: ${t.message ?: "failed"}")
+                SigmaHeadlessEngine.CommandResult("Error: ${t.message ?: "failed"}", keepListening = continuousSessionActive)
             }
             mainHandler.post {
+                if (!res.keepListening) {
+                    continuousSessionActive = false
+                }
                 showCaption(res.reply)
                 speakOverlayReply(res.reply, res.keepListening)
             }
@@ -727,6 +804,7 @@ class SigmaFloatingOrbService : Service() {
         val stopBtn = makePilotBtn("STOP") {
             SigmaPilotEngine.requestStop()
             dictateToTypeMode = false
+            stopContinuousSession("Pilot stopped", 1800L)
             hidePilotBar()
         }
 

@@ -1974,8 +1974,15 @@ export async function processAssistantInput(rawInput, context = {}) {
       }).catch(() => {});
     }
 
+    const keepVoiceAlive =
+      (context?.source === 'orb' || context?.source === 'voice' || context?.source === 'gesture') &&
+      curSettings.continuousVoice !== false &&
+      !result?.shutdownSigma &&
+      result?.continueListening !== false;
+
     return {
       ...result,
+      ...(keepVoiceAlive ? { continueListening: true } : {}),
       spokenReply: result?.spokenReply || buildSpokenSummary(result?.reply || ''),
       taskId: task.id,
       verified: isErr ? false : result?.verified !== false,
@@ -2062,6 +2069,16 @@ async function executeAssistantCommand(rawInput, context = {}) {
   if (wakeStripped && wakeStripped !== input) {
     input = wakeStripped;
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
+  }
+
+  // Explicit stop-listening stops continuous voice loop without shutting down Sigma
+  if (/^(?:stop|stop\s+listening|pause\s+listening|stop\s+talking|sleep|go\s+to\s+sleep|close\s+mic|mic\s+off|that'?s\s+all|done\s+listening|mute\s+mic|no\s+more)$/i.test(lower)) {
+    return {
+      reply: `Stopped listening, ${settings.userName}. Say "Hey Sigma" or click the Orb whenever you need me.`,
+      action: 'stop_listening',
+      continueListening: false,
+      verified: true
+    };
   }
 
   if (/^(?:(?:hey|hi|hello|ok|okay|yo)\s+)?sigma$|^(?:wake\s+up|are\s+you\s+there)$/i.test(lower)) {

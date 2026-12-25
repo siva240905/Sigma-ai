@@ -47,6 +47,8 @@ let standaloneGreetedDay = '';
 let wakeFlushTimer = null;
 let waitingResetTimer = null;
 let lastWakeTriggerAt = 0;
+let continuousVoiceActive = false;
+let continuousNoSpeechRetries = 0;
 
 function clearWakeFlushTimer() {
   if (wakeFlushTimer) {
@@ -315,6 +317,8 @@ async function runCommand(text) {
     }
     const spoken = res.spokenReply || res.reply;
     if (isBridgeMode) {
+      continuousVoiceActive = Boolean(res.continueListening && !res.shutdownSigma);
+      continuousNoSpeechRetries = 0;
       // Windows speaker playback and listen_command/resume_wake events are coordinated by server.js
       if (!settings.ttsEnabled || !spoken) {
         setWaitingForServer(false);
@@ -333,14 +337,20 @@ async function runCommand(text) {
       return;
     }
     if (res.shutdownSigma) {
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       speak(spoken, () => setTimeout(closeOrbWindow, 250));
       setTimeout(closeOrbWindow, 1400);
       return;
     }
     if (res.continueListening) {
+      continuousVoiceActive = true;
+      continuousNoSpeechRetries = 0;
       speak(spoken, () => startCommandListening());
       return;
     }
+    continuousVoiceActive = false;
+    continuousNoSpeechRetries = 0;
     speak(spoken);
   } catch {
     setWaitingForServer(false);
@@ -415,6 +425,14 @@ function initVoice() {
       clearCommandTimer();
       commandSafetyTimer = setTimeout(() => {
         if (activeMode === 'command' && isListening) {
+          if (continuousVoiceActive && continuousNoSpeechRetries < 5) {
+            continuousNoSpeechRetries += 1;
+            desiredMode = 'command';
+            try { recognition.stop(); } catch {}
+            return;
+          }
+          continuousVoiceActive = false;
+          continuousNoSpeechRetries = 0;
           desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
           activeMode = 'idle';
           setOrbState('idle', idleLabel());
@@ -515,6 +533,7 @@ function initVoice() {
 
       if (activeMode === 'command') {
         if (!seg.isFinal) continue;
+        continuousNoSpeechRetries = 0;
         postOrbTelemetry({ lastEvent: `cmd:${trimmed.slice(0, 40)}` });
         desiredMode = 'idle';
         activeMode = 'idle';
@@ -529,6 +548,8 @@ function initVoice() {
     lastRecognitionError = String(e?.error || '');
     postOrbTelemetry({ lastEvent: `onerror:${activeMode}`, lastError: lastRecognitionError });
     if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       wakeBlocked = true;
       desiredMode = 'idle';
       clearCommandTimer();
@@ -536,6 +557,15 @@ function initVoice() {
       return;
     }
     if (activeMode === 'command' && ['no-speech', 'network'].includes(lastRecognitionError)) {
+      if (lastRecognitionError === 'no-speech' && continuousVoiceActive && continuousNoSpeechRetries < 5) {
+        continuousNoSpeechRetries += 1;
+        desiredMode = 'command';
+        clearCommandTimer();
+        setOrbState('listening', 'LISTENING');
+        return;
+      }
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
       clearCommandTimer();
       setOrbState('idle', idleLabel());
@@ -560,6 +590,13 @@ function initVoice() {
         scheduleModeTransition(45);
         return;
       }
+      if (continuousVoiceActive && (!lastRecognitionError || lastRecognitionError === 'no-speech') && continuousNoSpeechRetries <= 5) {
+        setOrbState('listening', 'LISTENING');
+        scheduleModeTransition(140);
+        return;
+      }
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     }
     intentionalAbort = false;
@@ -607,12 +644,16 @@ function activateVoice() {
     return;
   }
   if (isListening && activeMode === 'command') {
+    continuousVoiceActive = false;
+    continuousNoSpeechRetries = 0;
     desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     activeMode = 'idle';
     clearCommandTimer();
     setOrbState('idle', idleLabel());
     try { recognition.stop(); } catch {}
   } else {
+    continuousVoiceActive = true;
+    continuousNoSpeechRetries = 0;
     const today = new Date().toDateString();
     if (standaloneGreetedDay !== today) {
       standaloneGreetedDay = today;
@@ -768,12 +809,16 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     events.addEventListener('listen_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
+      continuousVoiceActive = true;
+      continuousNoSpeechRetries = 0;
       postOrbTelemetry({ lastEvent: 'sse_listen_command' });
       startCommandListening();
     });
     events.addEventListener('stop_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       postOrbTelemetry({ lastEvent: 'sse_stop_command' });
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
       activeMode = 'idle';
@@ -787,6 +832,8 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     events.addEventListener('resume_wake', () => {
       setWaitingForServer(false);
       isSpeaking = false;
+      continuousVoiceActive = false;
+      continuousNoSpeechRetries = 0;
       muteUntil = Date.now() + 350;
       setOrbState('idle', idleLabel());
       resumeAfterSpeech();
