@@ -440,6 +440,8 @@ async function handleRequest(req, res) {
       if (!hasOrbBridge) {
         await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
         await new Promise((r) => setTimeout(r, 700));
+      } else {
+        runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
       }
       if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
         stopWindowsSpeech();
@@ -1443,6 +1445,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
 
   if (process.platform === 'win32') {
     try { ensureWindowsTtsWorker(); } catch {}
+    runSiriOrb({ op: 'show', port: listenPort, topmost: true }).catch(() => {});
   }
 
   startCloudBrainLoop({
