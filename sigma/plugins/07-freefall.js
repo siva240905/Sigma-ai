@@ -383,7 +383,7 @@ export default {
     // 5. Auto-Solve & Type Answer / Code Directly on Screen ("type solution for this problem", "type the answer", "solve and type")
     if (isAutoSolveTypeCommand(clean)) {
       const executeAutoSolveType = async () => {
-        const ctx = await captureScreenContext({ scope: 'full', includeOcr: true });
+        const ctx = await captureScreenContext({ scope: 'full', includeOcr: true, maxWidth: 1920 });
         const solved = await solveAndTypeOnScreen(clean, ctx, settings);
         if (!solved.ok) {
           return { reply: solved.explanation, action: 'plugin_freefall_miss', verified: false };
@@ -474,7 +474,7 @@ export default {
     if (!targetDesc || /^(?:a|an|the)?\s*$/i.test(targetDesc)) return null;
 
     const executeGrounded = async () => {
-      const ctx = await captureScreenContext({ scope: 'full', includeOcr: true });
+      const ctx = await captureScreenContext({ scope: 'full', includeOcr: true, maxWidth: 1920 });
       const loc = await locateUiElement(targetDesc, ctx, settings);
       if (!loc.found) {
         return { reply: loc.explanation, action: 'plugin_freefall_miss', verified: false };
@@ -513,7 +513,7 @@ export default {
         }).catch(() => null);
         if (ptr?.ok) {
           updateSigmaPointerState(ptr, { targeted: true });
-          await new Promise((r) => setTimeout(r, 220));
+          await new Promise((r) => setTimeout(r, 250));
         }
         await runInput({
           action: 'click',

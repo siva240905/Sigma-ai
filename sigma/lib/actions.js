@@ -2280,6 +2280,40 @@ async function executeAssistantCommand(rawInput, context = {}) {
   }
 
   if (
+    /^(?:(?:please\s+|fix\s+|enable\s+|turn\s+on\s+|set\s+|allow\s+|grant\s+|activate\s+)*(?:full\s+(?:four\s+mains|4\s+mains|permissions?|performance|features?|mode)|all\s+(?:four\s+mains|4\s+mains|permissions?|features?))(?:\s+(?:in|on|for)\s+sigma)?)$/i.test(
+      lower
+    )
+  ) {
+    grantScreenPermission({ persist: true });
+    const next = updateSettings({
+      screenPermissionGranted: true,
+      wakeWordEnabled: true,
+      localWakeEnabled: true,
+      continuousVoice: true,
+      ttsEnabled: true,
+      sigmaPointerEnabled: true
+    });
+    startLocalWakeEngine({
+      onWakePhrase: async (heard) => {
+        await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: next.port || 4242 });
+        const after = heard.replace(/^(?:hey\s+|hi\s+|hello\s+|okay\s+|ok\s+)?sigma\s*/i, '').trim();
+        if (after && !/^come\s+front$/i.test(after)) {
+          await processAssistantInput(after, { source: 'orb' });
+        }
+      }
+    });
+    runSigmaPointer({ op: 'show', label: 'FULL MODE ON', autoHideMs: 2200 }).catch(() => {});
+    runShellCommand("$hp = (powercfg /list | Select-String -Pattern '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|e9a42b02-d5df-448d-aa00-03f14749eb61|High performance' | Select-Object -First 1).Line; if ($hp -match '([0-9a-fA-F-]{36})') { powercfg /setactive $Matches[1] }").catch(() => {});
+    return {
+      reply: `Enabled all core Sigma systems, ${settings.userName}: 1. Always-allow Screen Vision, 2. Online + Offline "Hey Sigma" Wake, 3. Continuous Step-by-Step Voice, and 4. Sigma Pointer + High Performance mode.`,
+      action: 'enable_full_modes',
+      screenPermissionGranted: true,
+      settingsChanged: { wakeWordEnabled: true, ttsEnabled: true, continuousVoice: true },
+      verified: true
+    };
+  }
+
+  if (
     /^(?:(?:please\s+|fix\s+|enable\s+|turn\s+on\s+|set\s+|allow\s+|grant\s+)*(?:always\s+allow(?:\s+(?:to\s+)?(?:see|observe|view|read|access|use)\s*(?:the\s+|my\s+)?screen|\s+screen)?|(?:allow|grant|enable|turn\s+on)\s+(?:sigma\s+)?(?:to\s+)?(?:always\s+)?(?:see|observe|view|access|read)?\s*(?:the\s+|my\s+)?screen(?:\s+(?:permission|access|sharing|awareness))?|screen\s+(?:always\s+allow|permission\s+on)))$/i.test(
       lower
     )

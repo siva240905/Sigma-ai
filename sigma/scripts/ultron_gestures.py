@@ -220,8 +220,8 @@ def main():
 
     sw, sh = get_screen_size()
     smooth_x, smooth_y = get_cursor_pos()
-    filter_x = OneEuroFilter(min_cutoff=0.85, beta=0.045)
-    filter_y = OneEuroFilter(min_cutoff=0.85, beta=0.045)
+    filter_x = OneEuroFilter(min_cutoff=0.72, beta=0.048)
+    filter_y = OneEuroFilter(min_cutoff=0.72, beta=0.048)
 
     left_pinch_frames = 0
     pinch_active = False
@@ -229,6 +229,7 @@ def main():
     dragging = False
     last_click_release_at = 0.0
     pending_single_click = False
+    cursor_frozen_until = 0.0
 
     right_pinch_frames = 0
     right_pinch_active = False
@@ -329,6 +330,7 @@ def main():
                 if left_pinch_frames >= 2:
                     pinch_active = True
                     pinch_started_at = now
+                    cursor_frozen_until = now + 0.26
                     if pending_single_click and (now - last_click_release_at) <= 0.48:
                         pending_single_click = False
                         mouse_click('left')
@@ -358,7 +360,7 @@ def main():
                         else:
                             last_click_release_at = now
 
-            # 3. Air Mouse Cursor Movement (One-Euro filtered + cursor freeze during pinch click)
+            # 3. Air Mouse Cursor Movement (One-Euro filtered + pre-pinch stabilizer lock)
             if (index_up and not middle_up and not ring_up and not pinky_up) or dragging:
                 two_finger_frames = 0
                 prev_scroll_y = None
@@ -366,15 +368,20 @@ def main():
                 swipe_hist_x.clear()
                 hold_name = None
 
-                # Freeze cursor briefly right around pinch onset/click so button aim stays locked
-                if not ((left_pinch_frames > 0 or pinch_active) and not dragging and (now - pinch_started_at) < 0.22):
-                    rx, ry = map_to_screen(lm[8].x, lm[8].y, sw, sh)
-                    fx = int(filter_x(rx, now))
-                    fy = int(filter_y(ry, now))
-                    if math.hypot(fx - smooth_x, fy - smooth_y) >= 1.5:
+                # Freeze cursor during pre-pinch approach (pinch_idx < 0.45) & click release so target aim stays locked
+                pre_pinch_stabilize = (pinch_idx < 0.45 or pinch_mid < 0.43) and not dragging
+                if not pre_pinch_stabilize and now >= cursor_frozen_until:
+                    aim_x = lm[8].x * 0.68 + lm[6].x * 0.32
+                    aim_y = lm[8].y * 0.68 + lm[6].y * 0.32
+                    rx, ry = map_to_screen(aim_x, aim_y, sw, sh)
+                    fx = int(round(filter_x(rx, now)))
+                    fy = int(round(filter_y(ry, now)))
+                    fx = max(1, min(sw - 2, fx))
+                    fy = max(1, min(sh - 2, fy))
+                    if math.hypot(fx - smooth_x, fy - smooth_y) >= 2.2:
                         smooth_x, smooth_y = fx, fy
                         user32.SetCursorPos(smooth_x, smooth_y)
-                time.sleep(0.015)
+                time.sleep(0.014)
                 continue
 
             # 4. Two-Finger Trackpad Mode (2-frame settle before scrolling/swiping)
@@ -420,9 +427,10 @@ def main():
             two_finger_frames = 0
             prev_scroll_y = None
 
-            # 5. Three-Finger Precision Mode (Index + Middle + Ring up, Pinky down):
+            # 5. Three-Finger Precision Mode (Index + Middle + Ring up, Pinky relaxed/down):
             #    Horizontal flick = Switch Tab (Ctrl+Tab / Ctrl+Shift+Tab) | Vertical = Zoom (Ctrl+Wheel)
-            if index_up and middle_up and ring_up and not pinky_up:
+            pinky_clearly_high = pinky_up and (lm[20].y < lm[18].y - 0.04)
+            if index_up and middle_up and ring_up and not pinky_clearly_high:
                 hold_name = None
                 x3 = lm[12].x
                 y3 = lm[12].y
@@ -431,7 +439,7 @@ def main():
                     t0, x0 = swipe_hist_x[0]
                     dt = now - t0
                     vx = x3 - x0
-                    if 0.04 < dt < 0.48 and abs(vx) > 0.14 and (now - cooldowns.get('tab', 0)) > 1.0:
+                    if 0.04 < dt < 0.55 and abs(vx) > 0.10 and (now - cooldowns.get('tab', 0)) > 0.90:
                         cooldowns['tab'] = now
                         swipe_hist_x.clear()
                         prev_zoom_y = None

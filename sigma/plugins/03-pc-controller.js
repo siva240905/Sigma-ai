@@ -62,6 +62,15 @@ export default {
       };
     }
 
+    if (/^(?:(?:enable|activate|turn\s+on|set|use)\s+)?(?:high|max|maximum|ultimate)\s+performance(?:\s+(?:mode|power\s+plan))?$/i.test(lower)) {
+      try {
+        await runPs("$schemes = powercfg /list; $hp = ($schemes | Select-String -Pattern '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|e9a42b02-d5df-448d-aa00-03f14749eb61|High performance|Ultimate Performance' | Select-Object -First 1).Line; if ($hp -match '([0-9a-fA-F-]{36})') { powercfg /setactive $Matches[1] }");
+        return { reply: 'Activated High Performance power mode on your PC.', action: 'plugin_power_high_performance', verified: true };
+      } catch {
+        return { reply: 'Could not switch Windows power plan automatically.', action: 'plugin_power_error', verified: false };
+      }
+    }
+
     if (isMobile) return null;
 
     const volSetMatch = lower.match(/^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})%?$/);

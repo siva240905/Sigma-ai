@@ -413,7 +413,7 @@ function initVoice() {
     return;
   }
   recognition = new SR();
-  recognition.lang = 'en-US';
+  recognition.lang = settings.speechLang || 'en-IN';
   recognition.interimResults = true;
   recognition.onstart = () => {
     isListening = true;
@@ -564,6 +564,13 @@ function initVoice() {
         setOrbState('listening', 'LISTENING');
         return;
       }
+      if (lastRecognitionError === 'network' && continuousVoiceActive && continuousNoSpeechRetries < 2) {
+        continuousNoSpeechRetries += 1;
+        desiredMode = 'command';
+        clearCommandTimer();
+        setOrbState('listening', 'LISTENING');
+        return;
+      }
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
@@ -581,18 +588,18 @@ function initVoice() {
       if (intentionalAbort) {
         intentionalAbort = false;
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(45);
+        scheduleModeTransition(60);
         return;
       }
-      if (lastRecognitionError === 'aborted' && commandAbortedRetries < 3) {
+      if (lastRecognitionError === 'aborted' && commandAbortedRetries < 4) {
         commandAbortedRetries += 1;
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(45);
+        scheduleModeTransition(80);
         return;
       }
-      if (continuousVoiceActive && (!lastRecognitionError || lastRecognitionError === 'no-speech') && continuousNoSpeechRetries <= 5) {
+      if (continuousVoiceActive && (!lastRecognitionError || lastRecognitionError === 'no-speech' || lastRecognitionError === 'network') && continuousNoSpeechRetries <= 5) {
         setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(140);
+        scheduleModeTransition(lastRecognitionError === 'network' ? 650 : 140);
         return;
       }
       continuousVoiceActive = false;
@@ -809,10 +816,18 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     events.addEventListener('listen_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
+      muteUntil = 0;
+      intentionalAbort = false;
       continuousVoiceActive = true;
       continuousNoSpeechRetries = 0;
       postOrbTelemetry({ lastEvent: 'sse_listen_command' });
-      startCommandListening();
+      desiredMode = 'command';
+      if (recognition && isListening && activeMode !== 'command') {
+        intentionalAbort = true;
+        try { recognition.abort(); } catch {}
+        return;
+      }
+      startCommandListening(60);
     });
     events.addEventListener('stop_command', () => {
       setWaitingForServer(false);

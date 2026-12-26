@@ -170,7 +170,7 @@ function ensureWindowsTtsWorker() {
     '  if(-not $line){ continue }',
     '  try{',
     '    $obj=$line | ConvertFrom-Json',
-    '    $s.Rate=1',
+    '    $s.Rate=0',
     '    if($obj.voice){ try{ $s.SelectVoice([string]$obj.voice) }catch{} }',
     '    $txt=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$obj.b64))',
     '    $s.Speak($txt)',
@@ -461,6 +461,7 @@ async function handleRequest(req, res) {
         broadcastSse('abort_wake', { timestamp: Date.now() });
         const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
         if (!notCancelled) return;
+        await new Promise((r) => setTimeout(r, 220));
       }
       lastOrbTelemetry.state = 'listening';
       lastOrbTelemetry.detail = 'LISTENING';
@@ -962,9 +963,10 @@ async function handleRequest(req, res) {
       });
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
+      const elReady = Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0));
       sendJson(res, 200, {
         ...result,
-        hasElevenLabsVoice: Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId),
+        hasElevenLabsVoice: elReady,
         screenPermissionGranted: Boolean(cur.screenPermissionGranted)
       });
       if (result.settingsChanged) {
@@ -984,6 +986,7 @@ async function handleRequest(req, res) {
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
         if (!notCancelled) return;
+        await new Promise((r) => setTimeout(r, 220));
         if (result.continueListening) {
           lastOrbTelemetry.state = 'listening';
           runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
@@ -1308,6 +1311,7 @@ async function handleRequest(req, res) {
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
         if (!notCancelled) return;
+        await new Promise((r) => setTimeout(r, 220));
         if (result.continueListening) {
           lastOrbTelemetry.state = 'listening';
           runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});

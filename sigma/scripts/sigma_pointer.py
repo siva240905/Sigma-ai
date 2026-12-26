@@ -10,7 +10,9 @@ import tkinter as tk
 
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    set_ctx = getattr(user32, 'SetProcessDpiAwarenessContext', None)
+    if not (set_ctx and set_ctx(ctypes.c_void_p(-4))):
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
     try:
         user32.SetProcessDPIAware()
@@ -28,6 +30,11 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
 TRANS_COLOR = '#010101'
 WIN_W = 320
 WIN_H = 120
@@ -37,6 +44,14 @@ TIP_Y = 24
 
 def get_screen_size():
     return max(1, user32.GetSystemMetrics(0)), max(1, user32.GetSystemMetrics(1))
+
+
+def get_virtual_bounds():
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    vh = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    return vx, vy, vx + vw, vy + vh
 
 
 def get_os_cursor():
@@ -249,9 +264,9 @@ class SigmaPointerOverlay:
                 self._schedule_auto_hide(auto_hide_ms)
             return
 
-        dur_ms = min(340.0, max(140.0, 120.0 + 40.0 * math.log2(1.0 + dist / 24.0)))
-        bend = (-1 if random.random() < 0.5 else 1) * min(85.0, max(18.0, dist * (0.08 + random.random() * 0.06)))
-        steps = max(12, min(22, int(round(dur_ms / 15.0))))
+        dur_ms = min(210.0, max(110.0, 90.0 + 28.0 * math.log2(1.0 + dist / 24.0)))
+        bend = (-1 if random.random() < 0.5 else 1) * min(65.0, max(12.0, dist * (0.06 + random.random() * 0.04)))
+        steps = max(10, min(16, int(round(dur_ms / 13.0))))
         cx = (sx + tx) / 2.0 - (dy / dist) * bend
         cy = (sy + ty) / 2.0 + (dx / dist) * bend
         step_ms = max(10, int(round(dur_ms / steps)))
@@ -310,6 +325,7 @@ class SigmaPointerOverlay:
     def _handle_cmd(self, cmd):
         op = str(cmd.get('op', '')).lower()
         sw, sh = get_screen_size()
+        vx0, vy0, vx1, vy1 = get_virtual_bounds()
 
         if op == 'quit':
             self.root.quit()
@@ -332,8 +348,8 @@ class SigmaPointerOverlay:
                 self.x = max(24, min(sw - 140, ux + 44))
                 self.y = max(24, min(sh - 80, uy + 24))
             if cmd.get('x') is not None and cmd.get('y') is not None:
-                self.x = max(4, min(sw - 4, int(cmd['x'])))
-                self.y = max(4, min(sh - 4, int(cmd['y'])))
+                self.x = max(vx0 + 2, min(vx1 - 2, int(cmd['x'])))
+                self.y = max(vy0 + 2, min(vy1 - 2, int(cmd['y'])))
             self.label_text = str(cmd.get('label') or 'SIGMA WORKING')
             self._show_now()
             # Safety fallback auto-hide if no done arrives
@@ -356,8 +372,8 @@ class SigmaPointerOverlay:
             if 'pinned' in cmd:
                 self.pinned = bool(cmd['pinned'])
             if cmd.get('x') is not None and cmd.get('y') is not None:
-                self.x = max(4, min(sw - 4, int(cmd['x'])))
-                self.y = max(4, min(sh - 4, int(cmd['y'])))
+                self.x = max(vx0 + 2, min(vx1 - 2, int(cmd['x'])))
+                self.y = max(vy0 + 2, min(vy1 - 2, int(cmd['y'])))
             self.label_text = str(cmd.get('label') or 'SIGMA')
             self._show_now()
             self._start_ripple()
@@ -372,8 +388,8 @@ class SigmaPointerOverlay:
             return {'ok': True, 'visible': False, 'x': int(self.x), 'y': int(self.y)}
 
         if op == 'move':
-            tx = max(4, min(sw - 4, int(cmd.get('x', self.x))))
-            ty = max(4, min(sh - 4, int(cmd.get('y', self.y))))
+            tx = max(vx0 + 2, min(vx1 - 2, int(cmd.get('x', self.x))))
+            ty = max(vy0 + 2, min(vy1 - 2, int(cmd.get('y', self.y))))
             lbl = str(cmd.get('label') or 'SIGMA')
             auto_hide_ms = int(cmd.get('autoHideMs', 2200))
             self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)), auto_hide_ms=auto_hide_ms)
@@ -383,8 +399,8 @@ class SigmaPointerOverlay:
             if cmd.get('center'):
                 tx, ty = sw // 2, sh // 2
             else:
-                tx = max(4, min(sw - 4, int(self.x + int(cmd.get('dx', 0)))))
-                ty = max(4, min(sh - 4, int(self.y + int(cmd.get('dy', 0)))))
+                tx = max(vx0 + 2, min(vx1 - 2, int(self.x) + int(cmd.get('dx', 0))))
+                ty = max(vy0 + 2, min(vy1 - 2, int(self.y) + int(cmd.get('dy', 0))))
             lbl = str(cmd.get('label') or 'SIGMA')
             auto_hide_ms = int(cmd.get('autoHideMs', 2200))
             self._animate_move(tx, ty, label=lbl, ripple=bool(cmd.get('ripple', False)), auto_hide_ms=auto_hide_ms)
@@ -393,8 +409,8 @@ class SigmaPointerOverlay:
         if op == 'ripple':
             self._cancel_auto_hide()
             if cmd.get('x') is not None and cmd.get('y') is not None:
-                self.x = max(4, min(sw - 4, int(cmd['x'])))
-                self.y = max(4, min(sh - 4, int(cmd['y'])))
+                self.x = max(vx0 + 2, min(vx1 - 2, int(cmd['x'])))
+                self.y = max(vy0 + 2, min(vy1 - 2, int(cmd['y'])))
             if cmd.get('label'):
                 self.label_text = str(cmd['label'])
             self._show_now()

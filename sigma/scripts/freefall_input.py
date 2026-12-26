@@ -369,7 +369,10 @@ def press_combo(chord):
         )
         for vk in reversed(vks)
     ]
-    send_inputs(downs + ups)
+    send_inputs(downs)
+    if len(vks) > 1:
+        time.sleep(0.035)
+    send_inputs(ups)
 
 
 def _get_title(hwnd):
@@ -544,6 +547,9 @@ def _is_sigma_or_shell(title):
     if u in (
         'SIGMA',
         'SIGMA ORB',
+        'SIGMA ISLAND',
+        'SIGMA SIRI ORB',
+        'SIGMA PILOT',
         'SIGMA AI',
         'SIGMA HUD',
         'SIGMA POINTER',
@@ -603,6 +609,37 @@ def find_target_app_window():
 
     user32.EnumWindows(EnumWindowsProc(cb), 0)
     return found[0], found[1], found[2]
+
+
+def focus_preferred_tab_app():
+    """For browser/tab hotkeys like Ctrl+Tab, prefer the active/topmost browser or editor."""
+    fg = user32.GetForegroundWindow()
+    fg_proc = _get_proc_name(fg) if fg else ''
+    fg_title = _get_title(fg) if fg else ''
+    preferred = ('chrome', 'brave', 'msedge', 'firefox', 'opera', 'vivaldi', 'code', 'windowsterminal')
+    if fg and fg_proc in preferred and not _is_sigma_or_shell(fg_title):
+        return fg_title
+
+    found = [0, '']
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or _is_cloaked_or_tool(hwnd):
+            return True
+        t = _get_title(hwnd)
+        if _is_sigma_or_shell(t):
+            return True
+        if _get_proc_name(hwnd) in preferred:
+            found[0], found[1] = hwnd, t
+            return False
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    if found[0]:
+        force_foreground_hwnd(found[0])
+        time.sleep(0.06)
+        return found[1]
+    return focus_target_app(move_pointer_if_outside=False)
 
 
 def focus_target_app(move_pointer_if_outside=False):
@@ -855,8 +892,12 @@ def dispatch_cmd(cmd):
     if act == 'attach_file':
         return attach_file_dialog(str(cmd.get('path', '')))
     if act == 'press':
-        target_title = focus_target_app(move_pointer_if_outside=False)
-        chord = str(cmd.get('chord', ''))
+        chord = str(cmd.get('chord', '')).strip().lower()
+        tab_chords = {'ctrl+tab', 'ctrl+shift+tab', 'ctrl+t', 'ctrl+w', 'ctrl+shift+t', 'ctrl+l', 'alt+left', 'alt+right', 'ctrl+1', 'ctrl+2', 'ctrl+3', 'ctrl+4', 'ctrl+5', 'ctrl+6', 'ctrl+7', 'ctrl+8', 'ctrl+9'}
+        if chord in tab_chords:
+            target_title = focus_preferred_tab_app()
+        else:
+            target_title = focus_target_app(move_pointer_if_outside=False)
         press_combo(chord)
         return {'ok': True, 'chord': chord, 'target': target_title}
     raise ValueError(f'Unknown action: {act}')

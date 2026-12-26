@@ -169,7 +169,7 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
       if (seq !== speakSeq) return;
     }
 
-    const chunks = splitSpeechChunks(text, 190);
+    const chunks = splitSpeechChunks(text, 340);
     if (!chunks.length) {
       if (onEnd) onEnd();
       return;
@@ -177,14 +177,21 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
     const voice = pickSpeechVoice(requested);
     let done = false;
     let watchdog = null;
+    let resumeTimer = null;
     let started = false;
     const finish = (cb) => {
       if (done) return;
       done = true;
       if (watchdog) clearTimeout(watchdog);
+      if (resumeTimer) clearInterval(resumeTimer);
       if (cb) cb();
     };
     watchdog = setTimeout(() => finish(onEnd), Math.max(6000, Math.min(40000, text.length * 130)));
+    resumeTimer = setInterval(() => {
+      if (!done && 'speechSynthesis' in window && window.speechSynthesis.paused) {
+        try { window.speechSynthesis.resume(); } catch {}
+      }
+    }, 3500);
 
     const speakNext = (idx) => {
       if (done || seq !== speakSeq) return;
