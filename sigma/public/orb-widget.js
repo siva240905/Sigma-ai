@@ -2,34 +2,50 @@ export function mountHoloOrb(canvas) {
   if (!canvas) return { setState() {} };
   const ctx = canvas.getContext('2d');
   let state = 'idle'; // idle | listening | thinking | speaking
-  let angle = 0;
+  let phase = 0;
   let lastFrame = 0;
   let rafId = 0;
+  let batteryPct = 100;
 
-  const palettes = {
-    idle: [
-      { c: '34, 211, 238', a: 0.72, speed: 1.0, phase: 0.0 },
-      { c: '99, 102, 241', a: 0.68, speed: 1.25, phase: 2.1 },
-      { c: '217, 70, 239', a: 0.58, speed: 0.9, phase: 4.2 }
-    ],
-    listening: [
-      { c: '34, 211, 238', a: 0.85, speed: 1.7, phase: 0.0 },
-      { c: '236, 72, 153', a: 0.82, speed: 1.4, phase: 1.5 },
-      { c: '59, 130, 246', a: 0.80, speed: 1.9, phase: 3.1 },
-      { c: '251, 191, 36', a: 0.62, speed: 1.5, phase: 4.7 }
-    ],
-    thinking: [
-      { c: '139, 92, 246', a: 0.88, speed: 2.2, phase: 0.0 },
-      { c: '56, 189, 248', a: 0.82, speed: 1.8, phase: 1.9 },
-      { c: '236, 72, 153', a: 0.76, speed: 2.4, phase: 3.7 }
-    ],
-    speaking: [
-      { c: '45, 212, 191', a: 0.88, speed: 2.0, phase: 0.0 },
-      { c: '56, 189, 248', a: 0.85, speed: 1.7, phase: 1.6 },
-      { c: '168, 85, 247', a: 0.78, speed: 2.1, phase: 3.2 },
-      { c: '244, 114, 182', a: 0.72, speed: 1.8, phase: 4.8 }
-    ]
-  };
+  if (typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function') {
+    navigator.getBattery()
+      .then((bat) => {
+        const update = () => {
+          const lvl = Math.round((bat.level ?? 1) * 100);
+          batteryPct = Math.max(0, Math.min(100, Number.isFinite(lvl) ? lvl : 100));
+        };
+        update();
+        bat.addEventListener('levelchange', update);
+      })
+      .catch(() => {});
+  }
+
+  function formatDateClock() {
+    const d = new Date();
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const dayName = days[d.getDay()];
+    const dayNum = d.getDate();
+    let hr = d.getHours();
+    const ap = hr >= 12 ? 'PM' : 'AM';
+    hr = hr % 12 || 12;
+    const min = String(d.getMinutes()).padStart(2, '0');
+    return `${dayName} ${dayNum} \u00B7 ${hr}:${min} ${ap}`;
+  }
+
+  function roundRectPath(x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
 
   function draw(now) {
     if (document.hidden) {
@@ -37,74 +53,98 @@ export function mountHoloOrb(canvas) {
       return;
     }
     rafId = requestAnimationFrame(draw);
-    if (now - lastFrame < 40) return;
+    const interval = state === 'idle' ? 500 : 40;
+    if (now - lastFrame < interval) return;
     lastFrame = now;
+    phase += state === 'thinking' ? 0.16 : 0.11;
 
     const w = canvas.width;
     const h = canvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
-    const amp = state === 'listening' ? 0.08 : state === 'speaking' ? 0.1 : 0.035;
-    const r = Math.min(w, h) * (0.29 + Math.sin(angle * 2.2) * amp * 0.25);
-    const speed = state === 'idle' ? 0.032 : state === 'thinking' ? 0.085 : 0.068;
-    angle += speed;
-
     ctx.clearRect(0, 0, w, h);
 
-    // Outer Siri soft aura
-    const aura = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r * 1.65);
-    aura.addColorStop(0, 'rgba(56, 189, 248, 0.36)');
-    aura.addColorStop(0.55, 'rgba(168, 85, 247, 0.16)');
-    aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 1.65, 0, Math.PI * 2);
+    const padX = 6;
+    const padY = 4;
+    const pw = Math.max(180, w - padX * 2);
+    const ph = Math.min(44, Math.max(30, h - padY * 2));
+    const px = (w - pw) / 2;
+    const py = (h - ph) / 2;
+    const r = ph / 2;
+
+    const active = state !== 'idle';
+    const pulse = active ? 0.55 + 0.45 * Math.sin(phase) : 0;
+
+    // Matte black pill background (#080808)
+    roundRectPath(px, py, pw, ph, r);
+    ctx.fillStyle = '#080808';
     ctx.fill();
 
-    // Clipped fluid glass sphere
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.clip();
+    // Thin hairline rim (#383B40 idle, crisp #F5F5F5 pulse when active)
+    ctx.lineWidth = active ? 1.5 : 1.15;
+    ctx.strokeStyle = active
+      ? `rgba(245, 245, 245, ${(0.45 + pulse * 0.45).toFixed(2)})`
+      : 'rgba(156, 163, 175, 0.34)';
+    ctx.stroke();
 
-    ctx.fillStyle = 'rgba(11, 20, 44, 0.92)';
-    ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+    // Left text: live date/time when idle, clean state label when active
+    const fontSize = Math.max(11, Math.round(ph * 0.34));
+    ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
 
-    ctx.globalCompositeOperation = 'lighter';
-    const blobs = palettes[state] || palettes.idle;
-    for (let i = 0; i < blobs.length; i++) {
-      const b = blobs[i];
-      const a = angle * b.speed + b.phase;
-      const bx = cx + Math.cos(a) * r * 0.34;
-      const by = cy + Math.sin(a * 1.2) * r * 0.34;
-      const br = r * (0.85 + 0.14 * Math.sin(angle * 1.5 + i));
-      const g = ctx.createRadialGradient(bx, by, 0, bx, by, br);
-      g.addColorStop(0, `rgba(${b.c}, ${b.a})`);
-      g.addColorStop(0.65, `rgba(${b.c}, ${b.a * 0.32})`);
-      g.addColorStop(1, `rgba(${b.c}, 0)`);
-      ctx.fillStyle = g;
+    let leftX = px + ph * 0.46;
+    const midY = py + ph / 2 + 0.5;
+    if (active) {
       ctx.beginPath();
-      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.arc(leftX + 3, midY - 0.5, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(245, 245, 245, ${(0.55 + pulse * 0.45).toFixed(2)})`;
       ctx.fill();
+      leftX += 11;
     }
-    ctx.globalCompositeOperation = 'source-over';
 
-    // Specular Siri glass highlight
-    const spec = ctx.createRadialGradient(cx - r * 0.28, cy - r * 0.28, 1, cx - r * 0.2, cy - r * 0.2, r * 0.65);
-    spec.addColorStop(0, 'rgba(255, 255, 255, 0.52)');
-    spec.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = spec;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    const label =
+      state === 'listening'
+        ? 'Listening...'
+        : state === 'thinking'
+          ? 'Thinking...'
+          : state === 'speaking'
+            ? 'Speaking...'
+            : formatDateClock();
+    ctx.fillStyle = '#F5F5F5';
+    ctx.fillText(label, leftX, midY);
+
+    // Right side: numeric percentage + horizontal rounded battery icon
+    const pctText = String(batteryPct);
+    const pctWidth = ctx.measureText(pctText).width;
+    const rightEdge = px + pw - ph * 0.46;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#F5F5F5';
+    ctx.fillText(pctText, rightEdge, midY);
+
+    const batW = Math.round(ph * 0.56);
+    const batH = Math.round(ph * 0.31);
+    const batY = py + (ph - batH) / 2;
+    const batX = rightEdge - pctWidth - 6 - 3 - batW;
+
+    // Battery track
+    roundRectPath(batX, batY, batW, batH, 3);
+    ctx.fillStyle = '#2B2E33';
     ctx.fill();
+
+    // Proportional solid white/silver fill clipped inside rounded battery shell
+    const fillW = Math.max(2, Math.round((batW * batteryPct) / 100));
+    ctx.save();
+    roundRectPath(batX, batY, batW, batH, 3);
+    ctx.clip();
+    ctx.fillStyle = '#F5F5F5';
+    ctx.fillRect(batX, batY, fillW, batH);
     ctx.restore();
 
-    // Subtle luminous edge sheen
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.38)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r - 0.5, 0, Math.PI * 2);
-    ctx.stroke();
+    // Subtle right terminal nub
+    const nubX = batX + batW + 1.5;
+    const nubH = Math.max(4, Math.round(batH * 0.42));
+    const nubY = batY + (batH - nubH) / 2;
+    ctx.fillStyle = '#7C818A';
+    ctx.fillRect(nubX, nubY, 1.8, nubH);
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -117,6 +157,7 @@ export function mountHoloOrb(canvas) {
   return {
     setState(next) {
       state = next || 'idle';
+      lastFrame = 0;
     }
   };
 }

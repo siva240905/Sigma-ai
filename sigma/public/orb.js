@@ -165,10 +165,10 @@ function getTimeGreeting(name = settings.userName) {
 // Position Orb window cleanly only when opened directly (not hidden bridge)
 if (!isBridgeMode) {
   try {
-    const w = 220;
-    const h = 220;
+    const w = 340;
+    const h = 80;
     window.resizeTo(w, h);
-    window.moveTo(Math.max(0, screen.availWidth - w - 16), Math.max(0, screen.availHeight - h - 16));
+    window.moveTo(Math.max(0, Math.round((screen.availWidth - w) / 2)), 14);
   } catch {}
 } else {
   document.body.classList.add('is-hidden');

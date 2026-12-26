@@ -1,15 +1,17 @@
-"""Transparent iPhone Siri-style glowing plasma Orb overlay (32-bit per-pixel alpha)."""
+"""Matte-black Dynamic Island Pill overlay (32-bit per-pixel alpha, live date/time + Windows battery)."""
 
 import ctypes
 import ctypes.wintypes as wt
+from datetime import datetime
 import json
 import math
+import os
 import queue
 import sys
 import threading
 import time
 import urllib.request
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFont
 
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
@@ -62,7 +64,9 @@ AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 IDC_HAND = 32649
 
-ORB_SIZE = 156
+PILL_W = 326
+PILL_H = 52
+SCALE = 2  # 2x supersampling for crisp anti-aliased pill & battery graphics
 
 
 class POINT(ctypes.Structure):
@@ -95,6 +99,17 @@ class BITMAPINFOHEADER(ctypes.Structure):
         ('biYPelsPerMeter', ctypes.c_long),
         ('biClrUsed', wt.DWORD),
         ('biClrImportant', wt.DWORD),
+    ]
+
+
+class SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ('ACLineStatus', ctypes.c_ubyte),
+        ('BatteryFlag', ctypes.c_ubyte),
+        ('BatteryLifePercent', ctypes.c_ubyte),
+        ('SystemStatusFlag', ctypes.c_ubyte),
+        ('BatteryLifeTime', wt.DWORD),
+        ('BatteryFullLifeTime', wt.DWORD),
     ]
 
 
@@ -193,6 +208,8 @@ user32.DispatchMessageW.restype = ctypes.c_ssize_t
 
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HINSTANCE
+kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
+kernel32.GetSystemPowerStatus.restype = wt.BOOL
 
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
@@ -209,6 +226,37 @@ def get_work_area():
     return 0, 0, max(1, user32.GetSystemMetrics(0)), max(1, user32.GetSystemMetrics(1))
 
 
+def load_pill_font(px_size):
+    candidates = [
+        r'C:\Windows\Fonts\seguisb.ttf',
+        r'C:\Windows\Fonts\segoeui.ttf',
+        r'C:\Windows\Fonts\arialbd.ttf',
+        r'C:\Windows\Fonts\arial.ttf',
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, px_size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def read_windows_battery():
+    sps = SYSTEM_POWER_STATUS()
+    if kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+        if sps.BatteryFlag != 128 and sps.BatteryLifePercent <= 100:
+            return int(sps.BatteryLifePercent), bool(sps.ACLineStatus == 1)
+    return 100, False
+
+
+def format_pill_clock():
+    now = datetime.now()
+    hour12 = now.hour % 12 or 12
+    ampm = 'PM' if now.hour >= 12 else 'AM'
+    return f'{now.strftime("%a")} {now.day} \u00B7 {hour12}:{now.minute:02d} {ampm}'
+
+
 class SiriOrbApp:
     def __init__(self):
         self.port = 4242
@@ -221,10 +269,15 @@ class SiriOrbApp:
         self.drag_start_cursor = (0, 0)
         self.drag_start_win = (0, 0)
         self.cmd_queue = queue.Queue()
+        self.font = load_pill_font(15 * SCALE)
+        self.last_battery = 100
+        self.last_charging = False
+        self.last_battery_check = 0.0
+        self.last_idle_key = None
 
-        _, _, wr, wb = get_work_area()
-        self.wx = wr - ORB_SIZE - 26
-        self.wy = wb - ORB_SIZE - 22
+        wl, wt_top, wr, _ = get_work_area()
+        self.wx = wl + (wr - wl - PILL_W) // 2
+        self.wy = wt_top + 12
 
         self.hinst = kernel32.GetModuleHandleW(None)
         self.hand_cursor = user32.LoadCursorW(None, ctypes.cast(IDC_HAND, wt.LPCWSTR))
@@ -241,12 +294,12 @@ class SiriOrbApp:
         self.hwnd = user32.CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             'SigmaSiriOrbClass',
-            'SIGMA Siri Orb',
+            'SIGMA Island',
             WS_POPUP,
             self.wx,
             self.wy,
-            ORB_SIZE,
-            ORB_SIZE,
+            PILL_W,
+            PILL_H,
             None,
             None,
             self.hinst,
@@ -258,8 +311,8 @@ class SiriOrbApp:
         self.mem_dc = gdi32.CreateCompatibleDC(self.screen_dc)
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = ORB_SIZE
-        bmi.biHeight = -ORB_SIZE  # top-down DIB
+        bmi.biWidth = PILL_W
+        bmi.biHeight = -PILL_H  # top-down DIB
         bmi.biPlanes = 1
         bmi.biBitCount = 32
         bmi.biCompression = DIB_RGB_COLORS
@@ -273,8 +326,8 @@ class SiriOrbApp:
         # Consume Windows STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide) cleanly,
         # render initial frame, and wait for 'show'.
         user32.ShowWindow(self.hwnd, SW_HIDE)
-        self._render_frame()
-        user32.SetTimer(self.hwnd, 1, 50, None)
+        self._render_frame(force=True)
+        user32.SetTimer(self.hwnd, 1, 60, None)
 
     def _post_local(self, route):
         def worker():
@@ -300,7 +353,7 @@ class SiriOrbApp:
             return
         try:
             user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, 'Activate Voice (Listen)')
-            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Orb')
+            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Sigma Bar')
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE_SIGMA, 'Close SIGMA')
             pt = POINT()
@@ -327,126 +380,133 @@ class SiriOrbApp:
         finally:
             user32.DestroyMenu(menu)
 
-    def _render_frame(self):
-        size = ORB_SIZE
-        cx = cy = size / 2.0
-        t = self.phase
-
-        # State-tuned animation dynamics & Siri gradient palettes
-        if self.state == 'listening':
-            base_r = size * 0.275 + math.sin(t * 2.4) * 3.8
-            aura_alpha = 110
-            ribbons = [
-                (0.0, (34, 211, 238, 225), 0.36, 0.22),    # Cyan
-                (1.6, (236, 72, 153, 210), 0.35, 0.20),    # Siri Magenta
-                (3.1, (59, 130, 246, 220), 0.34, 0.22),    # Electric Blue
-                (4.6, (251, 191, 36, 175), 0.30, 0.18),    # Warm Voice Pulse
-            ]
-        elif self.state == 'thinking':
-            base_r = size * 0.255 + math.sin(t * 3.2) * 2.6
-            aura_alpha = 98
-            ribbons = [
-                (0.0, (139, 92, 246, 230), 0.36, 0.21),    # Siri Violet
-                (1.8, (56, 189, 248, 220), 0.34, 0.20),    # Sky Cyan
-                (3.6, (236, 72, 153, 200), 0.33, 0.19),    # Pink
-                (5.0, (167, 243, 208, 170), 0.28, 0.18),   # Bright Core
-            ]
-        elif self.state == 'speaking':
-            pulse = math.sin(t * 3.8) * 3.4 + math.cos(t * 6.1) * 1.8
-            base_r = size * 0.275 + pulse
-            aura_alpha = 120
-            ribbons = [
-                (0.0, (45, 212, 191, 230), 0.37, 0.22),    # Teal Mint
-                (1.5, (56, 189, 248, 225), 0.35, 0.21),    # Cyan
-                (3.0, (168, 85, 247, 215), 0.34, 0.20),    # Purple
-                (4.5, (244, 114, 182, 205), 0.32, 0.19),   # Rose Pink
-            ]
-        else:  # idle
-            base_r = size * 0.245 + math.sin(t * 1.1) * 1.8
-            aura_alpha = 74
-            ribbons = [
-                (0.0, (34, 211, 238, 205), 0.34, 0.20),    # Aqua Cyan
-                (2.1, (99, 102, 241, 195), 0.33, 0.20),    # Indigo Blue
-                (4.2, (217, 70, 239, 175), 0.31, 0.18),    # Siri Violet/Pink
-            ]
-
-        # 1. Soft transparent ambient outer aura (fades cleanly to zero alpha)
-        canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-        aura = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-        ad = ImageDraw.Draw(aura)
-        ar = base_r * 1.48
-        ad.ellipse((cx - ar, cy - ar, cx + ar, cy + ar), fill=(56, 189, 248, aura_alpha))
-        ar2 = base_r * 1.25
-        ad.ellipse((cx - ar2, cy - ar2, cx + ar2, cy + ar2), fill=(168, 85, 247, int(aura_alpha * 0.85)))
-        aura = aura.filter(ImageFilter.GaussianBlur(radius=14))
-        canvas = Image.alpha_composite(canvas, aura)
-
-        # 2. Translucent deep glass sphere base
-        sphere = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(sphere)
-        sd.ellipse((cx - base_r, cy - base_r, cx + base_r, cy + base_r), fill=(12, 22, 48, 190))
-
-        # 3. Additive swirling Siri fluid lobes clipped softly inside the sphere
-        lobe_layer = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-        for idx, (offset, col, rx_mul, ry_mul) in enumerate(ribbons):
-            ang = t * (0.9 + idx * 0.18) + offset
-            ox = math.cos(ang) * base_r * 0.28
-            oy = math.sin(ang * 1.25) * base_r * 0.28
-            rx = base_r * (0.72 + 0.12 * math.sin(t * 1.4 + idx))
-            ry = base_r * (0.48 + 0.10 * math.cos(t * 1.1 + idx))
-            lobe = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-            ld = ImageDraw.Draw(lobe)
-            ld.ellipse((cx + ox - rx, cy + oy - ry, cx + ox + rx, cy + oy + ry), fill=col)
-            lobe = lobe.rotate(math.degrees(ang * 0.65), center=(cx, cy), resample=Image.BILINEAR)
-            lobe_layer = ImageChops.lighter(lobe_layer, lobe)
-
-        lobe_layer = lobe_layer.filter(ImageFilter.GaussianBlur(radius=7.5))
-
-        # Mask fluid lobes neatly to a slightly feathered sphere boundary
-        mask = Image.new('L', (size, size), 0)
-        md = ImageDraw.Draw(mask)
-        md.ellipse((cx - base_r, cy - base_r, cx + base_r, cy + base_r), fill=245)
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=2.2))
-
-        sphere = Image.alpha_composite(sphere, Image.composite(lobe_layer, Image.new('RGBA', (size, size), (0, 0, 0, 0)), mask))
-
-        # 4. Crisp Siri specular core highlight + luminous rim sheen
-        glint = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(glint)
-        gx = cx - base_r * 0.24 + math.cos(t * 0.8) * 3.0
-        gy = cy - base_r * 0.26 + math.sin(t * 0.9) * 3.0
-        gr = base_r * 0.34
-        gd.ellipse((gx - gr, gy - gr, gx + gr, gy + gr), fill=(255, 255, 255, 130))
-        gd.ellipse(
-            (cx - base_r + 1.5, cy - base_r + 1.5, cx + base_r - 1.5, cy + base_r - 1.5),
-            outline=(180, 244, 255, 140),
-            width=2,
+    def _blit_layered(self):
+        if not self.visible:
+            return
+        pt_dst = POINT(self.wx, self.wy)
+        pt_src = POINT(0, 0)
+        sz = SIZE(PILL_W, PILL_H)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        user32.UpdateLayeredWindow(
+            self.hwnd,
+            self.screen_dc,
+            ctypes.byref(pt_dst),
+            ctypes.byref(sz),
+            self.mem_dc,
+            ctypes.byref(pt_src),
+            0,
+            ctypes.byref(blend),
+            ULW_ALPHA,
         )
-        glint = glint.filter(ImageFilter.GaussianBlur(radius=2.5))
-        sphere = Image.alpha_composite(sphere, glint)
 
-        final_img = Image.alpha_composite(canvas, sphere)
+    def _render_frame(self, force=False):
+        now_s = time.monotonic()
+        if now_s - self.last_battery_check >= 3.0 or force:
+            self.last_battery, self.last_charging = read_windows_battery()
+            self.last_battery_check = now_s
 
-        # Premultiply RGBA in native C and copy straight into Win32 DIB buffer
+        clock_str = format_pill_clock()
+        idle_key = (self.state, clock_str, self.last_battery)
+        if not force and self.state == 'idle' and self.last_idle_key == idle_key:
+            return
+        self.last_idle_key = idle_key
+
+        w, h = PILL_W * SCALE, PILL_H * SCALE
+        pad = 4 * SCALE
+        pill_rect = (pad, pad, w - pad, h - pad)
+        radius = (h - pad * 2) // 2
+
+        img = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+
+        active = self.state != 'idle'
+        pulse = 0.55 + 0.45 * math.sin(self.phase) if active else 0.0
+        border_col = (
+            (245, 245, 245, int(135 + pulse * 105))
+            if active
+            else (96, 102, 110, 125)
+        )
+
+        # Matte black dynamic pill (#080808) with subtle thin outline matching reference
+        d.rounded_rectangle(
+            pill_rect,
+            radius=radius,
+            fill=(8, 8, 8, 250),
+            outline=border_col,
+            width=max(2, int(1.3 * SCALE)),
+        )
+
+        cy = h // 2
+        left_x = pad + 20 * SCALE
+
+        if active:
+            dot_r = 4 * SCALE
+            dot_alpha = int(165 + pulse * 90)
+            d.ellipse(
+                (left_x, cy - dot_r, left_x + dot_r * 2, cy + dot_r),
+                fill=(245, 245, 245, dot_alpha),
+            )
+            left_x += dot_r * 2 + 8 * SCALE
+            left_text = (
+                'Listening...'
+                if self.state == 'listening'
+                else 'Thinking...'
+                if self.state == 'thinking'
+                else 'Speaking...'
+            )
+        else:
+            left_text = clock_str
+
+        d.text((left_x, cy), left_text, font=self.font, fill=(245, 245, 245, 255), anchor='lm')
+
+        # Right side: rounded horizontal battery bar + numeric percentage (e.g., 39)
+        pct_text = str(self.last_battery)
+        right_edge = w - pad - 20 * SCALE
+        bbox = d.textbbox((0, 0), pct_text, font=self.font)
+        pct_w = max(1, bbox[2] - bbox[0])
+        d.text((right_edge, cy), pct_text, font=self.font, fill=(245, 245, 245, 255), anchor='rm')
+
+        bat_w = 24 * SCALE
+        bat_h = 13 * SCALE
+        bat_x1 = right_edge - pct_w - 8 * SCALE - 3 * SCALE
+        bat_x0 = bat_x1 - bat_w
+        bat_y0 = cy - bat_h // 2
+        bat_y1 = bat_y0 + bat_h
+
+        # Dark unfilled battery track
+        d.rounded_rectangle(
+            (bat_x0, bat_y0, bat_x1, bat_y1),
+            radius=3 * SCALE,
+            fill=(44, 47, 52, 245),
+        )
+
+        # Clipped solid silver-white fill proportional to battery level
+        fill_w = max(3 * SCALE, int(round(bat_w * (self.last_battery / 100.0))))
+        fill_layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        fd = ImageDraw.Draw(fill_layer)
+        fd.rectangle((bat_x0, bat_y0, bat_x0 + fill_w, bat_y1), fill=(245, 245, 245, 255))
+
+        bat_mask = Image.new('L', (w, h), 0)
+        md = ImageDraw.Draw(bat_mask)
+        md.rounded_rectangle((bat_x0, bat_y0, bat_x1, bat_y1), radius=3 * SCALE, fill=255)
+        img = Image.alpha_composite(img, Image.composite(fill_layer, Image.new('RGBA', (w, h), (0, 0, 0, 0)), bat_mask))
+
+        # Battery positive nub on the right
+        d2 = ImageDraw.Draw(img)
+        nub_w = 2 * SCALE
+        nub_h = 5 * SCALE
+        nub_x0 = bat_x1 + 2 * SCALE
+        nub_y0 = cy - nub_h // 2
+        d2.rounded_rectangle(
+            (nub_x0, nub_y0, nub_x0 + nub_w, nub_y0 + nub_h),
+            radius=1 * SCALE,
+            fill=(130, 134, 142, 220),
+        )
+
+        final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
         ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
-
-        if self.visible:
-            pt_dst = POINT(self.wx, self.wy)
-            pt_src = POINT(0, 0)
-            sz = SIZE(size, size)
-            blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-            user32.UpdateLayeredWindow(
-                self.hwnd,
-                self.screen_dc,
-                ctypes.byref(pt_dst),
-                ctypes.byref(sz),
-                self.mem_dc,
-                ctypes.byref(pt_src),
-                0,
-                ctypes.byref(blend),
-                ULW_ALPHA,
-            )
+        self._blit_layered()
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_SETCURSOR:
@@ -492,9 +552,12 @@ class SiriOrbApp:
         if msg == WM_TIMER:
             self._drain_commands()
             if self.visible:
-                step = 0.055 if self.state == 'idle' else 0.145 if self.state == 'thinking' else 0.115
-                self.phase += step
-                self._render_frame()
+                if self.state != 'idle':
+                    step = 0.22 if self.state == 'thinking' else 0.16
+                    self.phase += step
+                    self._render_frame(force=True)
+                else:
+                    self._render_frame(force=False)
             return 0
 
         if msg == WM_DESTROY:
@@ -550,7 +613,7 @@ class SiriOrbApp:
                 0,
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
-            self._render_frame()
+            self._render_frame(force=True)
             return {'ok': True, 'visible': True, 'x': self.wx, 'y': self.wy}
 
         if op == 'hide':
@@ -577,7 +640,7 @@ class SiriOrbApp:
             if st in ('idle', 'listening', 'thinking', 'speaking'):
                 self.state = st
             if self.visible:
-                self._render_frame()
+                self._render_frame(force=True)
             return {'ok': True, 'state': self.state}
 
         return {'ok': False, 'error': f'Unknown op: {op}'}

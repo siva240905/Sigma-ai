@@ -4,19 +4,20 @@ import android.Manifest
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RadialGradient
-import android.graphics.Shader
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -40,10 +41,10 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.min
 import kotlin.math.sin
 
 class SigmaFloatingOrbService : Service() {
@@ -66,7 +67,7 @@ class SigmaFloatingOrbService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
-    private var orbView: SiriPlasmaOrbView? = null
+    private var orbView: DynamicPillView? = null
     private var captionView: TextView? = null
     private var pilotBarView: LinearLayout? = null
     private var orbParams: WindowManager.LayoutParams? = null
@@ -365,9 +366,14 @@ class SigmaFloatingOrbService : Service() {
         val cv = captionView ?: return
         val screenW = resources.displayMetrics.widthPixels
         val capW = dp(220)
-        val orbSize = dp(64)
-        lpCap.x = (lpOrb.x - capW + orbSize).coerceIn(dp(12), (screenW - capW - dp(12)).coerceAtLeast(dp(12)))
-        lpCap.y = (lpOrb.y - dp(54)).coerceAtLeast(dp(28))
+        val pillW = dp(226)
+        val pillH = dp(36)
+        lpCap.x = (lpOrb.x + (pillW - capW) / 2).coerceIn(dp(12), (screenW - capW - dp(12)).coerceAtLeast(dp(12)))
+        lpCap.y = if (lpOrb.y < dp(120)) {
+            lpOrb.y + pillH + dp(8)
+        } else {
+            (lpOrb.y - dp(54)).coerceAtLeast(dp(28))
+        }
         try { windowManager?.updateViewLayout(cv, lpCap) } catch (_: Throwable) {}
     }
 
@@ -610,8 +616,9 @@ class SigmaFloatingOrbService : Service() {
         if (orbView != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        val sizePx = dp(64)
-        val view = SiriPlasmaOrbView(this)
+        val pillW = dp(226)
+        val pillH = dp(36)
+        val view = DynamicPillView(this)
 
         val pillBg = GradientDrawable().apply {
             cornerRadius = dp(14).toFloat()
@@ -637,15 +644,15 @@ class SigmaFloatingOrbService : Service() {
         }
 
         val lp = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            pillW,
+            pillH,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = resources.displayMetrics.widthPixels - sizePx - dp(12)
-            y = (resources.displayMetrics.heightPixels * 0.65).toInt()
+            x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(dp(12))
+            y = dp(10)
         }
 
         val capLp = WindowManager.LayoutParams(
@@ -656,8 +663,8 @@ class SigmaFloatingOrbService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (lp.x - dp(220) + sizePx).coerceAtLeast(dp(12))
-            y = (lp.y - dp(54)).coerceAtLeast(dp(28))
+            x = ((resources.displayMetrics.widthPixels - dp(220)) / 2).coerceAtLeast(dp(12))
+            y = lp.y + pillH + dp(8)
         }
 
         var downX = 0f
@@ -883,99 +890,41 @@ class SigmaFloatingOrbService : Service() {
         }
     }
 
-    private class SiriPlasmaOrbView(context: Context) : View(context) {
+    private class DynamicPillView(context: Context) : View(context) {
         private val handler = Handler(Looper.getMainLooper())
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F5F5F5")
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2B2E33")
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F5F5F5")
+        }
+        private val nubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#7D828A")
+        }
+        private val pillRect = RectF()
+        private val batRect = RectF()
+        private val nubRect = RectF()
         private val clipPath = Path()
+        private val dayFmt = SimpleDateFormat("EEE d", Locale.ENGLISH)
+        private val timeFmt = SimpleDateFormat("h:mm a", Locale.ENGLISH)
+
         private var startMs = System.currentTimeMillis()
-        private var energy = 0.25f
-        private var targetEnergy = 0.25f
-        private var speedMul = 1.0f
-        private var targetSpeed = 1.0f
-        private var running = false
+        private var stateName = "idle"
         private var activeState = false
+        private var running = false
+        private var batteryPct = 100
+        private var lastBatReadMs = 0L
 
-        private data class Lobe(
-            val r: Int, val g: Int, val b: Int,
-            val freqA: Float, val freqB: Float, val phase: Float, val sizeRatio: Float
-        )
-
-        private var lobes = listOf(
-            Lobe(34, 211, 238, 1.15f, 0.90f, 0.2f, 0.92f),  // cyan
-            Lobe(99, 102, 241, 0.82f, 1.24f, 1.7f, 0.88f),  // indigo
-            Lobe(139, 92, 246, 1.35f, 0.78f, 3.1f, 0.84f),  // violet
-            Lobe(236, 72, 153, 0.96f, 1.12f, 4.4f, 0.78f),  // pink
-            Lobe(45, 212, 191, 1.28f, 0.88f, 5.5f, 0.72f)   // mint
-        )
-        private var haloPrimary = intArrayOf(139, 92, 246)
-        private var haloSecondary = intArrayOf(56, 217, 255)
-
+        @Suppress("UNUSED_PARAMETER")
         fun setTheme(name: String) {
-            when (name.lowercase()) {
-                "crimson", "red", "ultron" -> {
-                    haloPrimary = intArrayOf(239, 68, 68); haloSecondary = intArrayOf(249, 115, 22)
-                    lobes = listOf(
-                        Lobe(239, 68, 68, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(220, 38, 38, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(249, 115, 22, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(244, 63, 94, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(251, 146, 60, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-                "emerald", "green" -> {
-                    haloPrimary = intArrayOf(16, 185, 129); haloSecondary = intArrayOf(52, 211, 153)
-                    lobes = listOf(
-                        Lobe(16, 185, 129, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(5, 150, 105, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(52, 211, 153, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(20, 184, 166, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(110, 231, 183, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-                "amber", "gold" -> {
-                    haloPrimary = intArrayOf(245, 158, 11); haloSecondary = intArrayOf(251, 191, 36)
-                    lobes = listOf(
-                        Lobe(245, 158, 11, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(217, 119, 6, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(251, 191, 36, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(249, 115, 22, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(253, 224, 71, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-                "violet", "purple" -> {
-                    haloPrimary = intArrayOf(139, 92, 246); haloSecondary = intArrayOf(217, 70, 239)
-                    lobes = listOf(
-                        Lobe(139, 92, 246, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(168, 85, 247, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(217, 70, 239, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(99, 102, 241, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(236, 72, 153, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-                "frost", "silver" -> {
-                    haloPrimary = intArrayOf(226, 232, 240); haloSecondary = intArrayOf(148, 163, 184)
-                    lobes = listOf(
-                        Lobe(241, 245, 249, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(203, 213, 225, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(148, 163, 184, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(226, 232, 240, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(186, 230, 253, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-                else -> {
-                    haloPrimary = intArrayOf(139, 92, 246); haloSecondary = intArrayOf(56, 217, 255)
-                    lobes = listOf(
-                        Lobe(34, 211, 238, 1.15f, 0.90f, 0.2f, 0.92f),
-                        Lobe(99, 102, 241, 0.82f, 1.24f, 1.7f, 0.88f),
-                        Lobe(139, 92, 246, 1.35f, 0.78f, 3.1f, 0.84f),
-                        Lobe(236, 72, 153, 0.96f, 1.12f, 4.4f, 0.78f),
-                        Lobe(45, 212, 191, 1.28f, 0.88f, 5.5f, 0.72f)
-                    )
-                }
-            }
             invalidate()
         }
 
@@ -983,17 +932,14 @@ class SigmaFloatingOrbService : Service() {
             override fun run() {
                 if (!running) return
                 invalidate()
-                handler.postDelayed(this, if (activeState) 33L else 80L)
+                handler.postDelayed(this, if (activeState) 45L else 1000L)
             }
         }
 
         fun setOrbState(state: String) {
-            when (state.lowercase()) {
-                "listening" -> { activeState = true; targetEnergy = 0.95f; targetSpeed = 2.0f }
-                "thinking" -> { activeState = true; targetEnergy = 0.72f; targetSpeed = 2.4f }
-                "speaking" -> { activeState = true; targetEnergy = 1.15f; targetSpeed = 2.2f }
-                else -> { activeState = false; targetEnergy = 0.25f; targetSpeed = 1.0f }
-            }
+            stateName = state.lowercase()
+            activeState = stateName in setOf("listening", "thinking", "speaking")
+            invalidate()
         }
 
         override fun onAttachedToWindow() {
@@ -1012,77 +958,112 @@ class SigmaFloatingOrbService : Service() {
             handler.removeCallbacks(ticker)
         }
 
+        private fun refreshBatteryIfNeeded() {
+            val now = System.currentTimeMillis()
+            if (now - lastBatReadMs < 5000L && lastBatReadMs != 0L) return
+            lastBatReadMs = now
+            try {
+                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val cap = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                if (cap in 0..100) {
+                    batteryPct = cap
+                    return
+                }
+                val bIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val lvl = bIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val scale = bIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                if (lvl >= 0 && scale > 0) {
+                    batteryPct = ((lvl * 100f) / scale).toInt().coerceIn(0, 100)
+                }
+            } catch (_: Throwable) {}
+        }
+
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            energy += (targetEnergy - energy) * 0.16f
-            speedMul += (targetSpeed - speedMul) * 0.16f
-            val t = ((System.currentTimeMillis() - startMs) / 1000f) * speedMul
+            refreshBatteryIfNeeded()
+            val d = context.resources.displayMetrics.density
+            val pad = 2f * d
+            pillRect.set(pad, pad, w - pad, h - pad)
+            val rad = pillRect.height() / 2f
 
-            val cx = w / 2f
-            val cy = h / 2f
-            val baseR = min(w, h) * 0.36f
-            val pulse = 1f + sin(t * 2.6f) * (0.025f + energy * 0.045f)
-            val r = baseR * pulse
+            val t = (System.currentTimeMillis() - startMs) / 1000f
+            val pulse = if (activeState) 0.55f + 0.45f * sin(t * 4.2f) else 0f
 
-            // Soft Siri outer aura halo (GPU-accelerated)
-            paint.shader = RadialGradient(
-                cx, cy, r * 1.48f,
-                intArrayOf(
-                    Color.argb((105 + energy * 75).toInt().coerceIn(0, 255), haloPrimary[0], haloPrimary[1], haloPrimary[2]),
-                    Color.argb((60 + energy * 45).toInt().coerceIn(0, 255), haloSecondary[0], haloSecondary[1], haloSecondary[2]),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0.45f, 0.78f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, r * 1.48f, paint)
+            // Matte black capsule fill (#080808)
+            bgPaint.color = Color.argb(248, 8, 8, 8)
+            canvas.drawRoundRect(pillRect, rad, rad, bgPaint)
 
-            canvas.save()
-            clipPath.reset()
-            clipPath.addCircle(cx, cy, r, Path.Direction.CW)
-            canvas.clipPath(clipPath)
+            // Crisp hairline border
+            borderPaint.strokeWidth = if (activeState) 1.4f * d else 1.0f * d
+            borderPaint.color = if (activeState) {
+                Color.argb((130 + pulse * 115).toInt().coerceIn(0, 255), 245, 245, 245)
+            } else {
+                Color.argb(110, 128, 134, 142)
+            }
+            canvas.drawRoundRect(pillRect, rad, rad, borderPaint)
 
-            // Deep matte cosmic base
-            paint.shader = null
-            paint.color = Color.parseColor("#0B142C")
-            canvas.drawCircle(cx, cy, r, paint)
+            textPaint.textSize = 11.5f * d
+            val fm = textPaint.fontMetrics
+            val textBaseline = pillRect.centerY() - (fm.ascent + fm.descent) / 2f
 
-            // Fluid translucent GPU plasma lobes
-            val drift = r * (0.26f + energy * 0.18f)
-            for (lobe in lobes) {
-                val lx = cx + sin(t * lobe.freqA + lobe.phase) * drift
-                val ly = cy + cos(t * lobe.freqB + lobe.phase * 1.3f) * drift
-                val lr = r * lobe.sizeRatio
-                paint.shader = RadialGradient(
-                    lx, ly, lr,
-                    intArrayOf(
-                        Color.argb((145 + energy * 45).toInt().coerceIn(0, 235), lobe.r, lobe.g, lobe.b),
-                        Color.argb(0, lobe.r, lobe.g, lobe.b)
-                    ),
-                    floatArrayOf(0f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawCircle(lx, ly, lr, paint)
+            var leftX = pillRect.left + 14f * d
+            if (activeState) {
+                val dotR = 3f * d
+                fillPaint.alpha = (160 + pulse * 95).toInt().coerceIn(0, 255)
+                canvas.drawCircle(leftX + dotR, pillRect.centerY(), dotR, fillPaint)
+                fillPaint.alpha = 255
+                leftX += dotR * 2f + 6f * d
             }
 
-            // Bright Siri specular reflection
-            paint.shader = RadialGradient(
-                cx - r * 0.28f, cy - r * 0.30f, r * 0.72f,
-                intArrayOf(Color.argb(185, 255, 255, 255), Color.TRANSPARENT),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx - r * 0.28f, cy - r * 0.30f, r * 0.72f, paint)
+            val leftText = when (stateName) {
+                "listening" -> "Listening..."
+                "thinking" -> "Thinking..."
+                "speaking" -> "Speaking..."
+                else -> {
+                    val nowDate = Date()
+                    "${dayFmt.format(nowDate)} \u00B7 ${timeFmt.format(nowDate)}"
+                }
+            }
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(leftText, leftX, textBaseline, textPaint)
 
+            // Right: horizontal rounded battery bar + integer percent
+            val pctText = batteryPct.toString()
+            val pctWidth = textPaint.measureText(pctText)
+            val rightEdge = pillRect.right - 14f * d
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(pctText, rightEdge, textBaseline, textPaint)
+
+            val batW = 19f * d
+            val batH = 10f * d
+            val batTop = pillRect.centerY() - batH / 2f
+            val batRight = rightEdge - pctWidth - 7f * d
+            val batLeft = batRight - batW
+            batRect.set(batLeft, batTop, batRight, batTop + batH)
+
+            val batRad = 2.6f * d
+            canvas.drawRoundRect(batRect, batRad, batRad, trackPaint)
+
+            val fillW = (batW * (batteryPct / 100f)).coerceAtLeast(2f * d)
+            canvas.save()
+            clipPath.reset()
+            clipPath.addRoundRect(batRect, batRad, batRad, Path.Direction.CW)
+            canvas.clipPath(clipPath)
+            canvas.drawRect(batLeft, batTop, batLeft + fillW, batTop + batH, fillPaint)
             canvas.restore()
 
-            paint.shader = null
-            rimPaint.strokeWidth = maxOf(1.5f, r * 0.045f)
-            rimPaint.color = Color.argb(120, 245, 245, 245)
-            canvas.drawCircle(cx, cy, r, rimPaint)
+            val nubW = 1.6f * d
+            val nubH = 4f * d
+            nubRect.set(
+                batRight + 1.4f * d,
+                pillRect.centerY() - nubH / 2f,
+                batRight + 1.4f * d + nubW,
+                pillRect.centerY() + nubH / 2f
+            )
+            canvas.drawRoundRect(nubRect, 0.8f * d, 0.8f * d, nubPaint)
         }
     }
 }
