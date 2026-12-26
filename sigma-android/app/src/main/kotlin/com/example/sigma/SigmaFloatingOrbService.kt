@@ -366,7 +366,7 @@ class SigmaFloatingOrbService : Service() {
         val cv = captionView ?: return
         val screenW = resources.displayMetrics.widthPixels
         val capW = dp(220)
-        val pillW = dp(226)
+        val pillW = dp(286)
         val pillH = dp(36)
         lpCap.x = (lpOrb.x + (pillW - capW) / 2).coerceIn(dp(12), (screenW - capW - dp(12)).coerceAtLeast(dp(12)))
         lpCap.y = if (lpOrb.y < dp(120)) {
@@ -616,7 +616,7 @@ class SigmaFloatingOrbService : Service() {
         if (orbView != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        val pillW = dp(226)
+        val pillW = dp(286)
         val pillH = dp(36)
         val view = DynamicPillView(this)
 
@@ -901,7 +901,11 @@ class SigmaFloatingOrbService : Service() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#2B2E33")
+            color = Color.argb(235, 20, 22, 25)
+        }
+        private val batBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(215, 126, 132, 140)
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F5F5F5")
@@ -912,9 +916,14 @@ class SigmaFloatingOrbService : Service() {
         private val pillRect = RectF()
         private val batRect = RectF()
         private val nubRect = RectF()
+        private val waveRect = RectF()
         private val clipPath = Path()
         private val dayFmt = SimpleDateFormat("EEE d", Locale.ENGLISH)
         private val timeFmt = SimpleDateFormat("h:mm a", Locale.ENGLISH)
+        private val waveWeights = floatArrayOf(
+            0.16f, 0.24f, 0.16f, 0.42f, 0.78f, 1.00f, 0.56f, 0.34f,
+            0.22f, 0.48f, 0.92f, 0.72f, 0.42f, 0.24f, 0.16f
+        )
 
         private var startMs = System.currentTimeMillis()
         private var stateName = "idle"
@@ -1005,42 +1014,28 @@ class SigmaFloatingOrbService : Service() {
             }
             canvas.drawRoundRect(pillRect, rad, rad, borderPaint)
 
-            textPaint.textSize = 11.5f * d
+            textPaint.textSize = 11f * d
             val fm = textPaint.fontMetrics
             val textBaseline = pillRect.centerY() - (fm.ascent + fm.descent) / 2f
 
-            var leftX = pillRect.left + 14f * d
-            if (activeState) {
-                val dotR = 3f * d
-                fillPaint.alpha = (160 + pulse * 95).toInt().coerceIn(0, 255)
-                canvas.drawCircle(leftX + dotR, pillRect.centerY(), dotR, fillPaint)
-                fillPaint.alpha = 255
-                leftX += dotR * 2f + 6f * d
-            }
-
-            val leftText = when (stateName) {
-                "listening" -> "Listening..."
-                "thinking" -> "Thinking..."
-                "speaking" -> "Speaking..."
-                else -> {
-                    val nowDate = Date()
-                    "${dayFmt.format(nowDate)} \u00B7 ${timeFmt.format(nowDate)}"
-                }
-            }
+            val leftX = pillRect.left + 13f * d
+            val nowDate = Date()
+            val clockText = "${dayFmt.format(nowDate)} \u00B7 ${timeFmt.format(nowDate)}"
+            val clockW = textPaint.measureText(clockText)
             textPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText(leftText, leftX, textBaseline, textPaint)
+            canvas.drawText(clockText, leftX, textBaseline, textPaint)
 
-            // Right: horizontal rounded battery bar + integer percent
+            // Right: outlined horizontal rounded battery bar + integer percent
             val pctText = batteryPct.toString()
             val pctWidth = textPaint.measureText(pctText)
-            val rightEdge = pillRect.right - 14f * d
+            val rightEdge = pillRect.right - 13f * d
             textPaint.textAlign = Paint.Align.RIGHT
             canvas.drawText(pctText, rightEdge, textBaseline, textPaint)
 
-            val batW = 19f * d
+            val batW = 18.5f * d
             val batH = 10f * d
             val batTop = pillRect.centerY() - batH / 2f
-            val batRight = rightEdge - pctWidth - 7f * d
+            val batRight = rightEdge - pctWidth - 6.5f * d
             val batLeft = batRight - batW
             batRect.set(batLeft, batTop, batRight, batTop + batH)
 
@@ -1055,6 +1050,9 @@ class SigmaFloatingOrbService : Service() {
             canvas.drawRect(batLeft, batTop, batLeft + fillW, batTop + batH, fillPaint)
             canvas.restore()
 
+            batBorderPaint.strokeWidth = 0.9f * d
+            canvas.drawRoundRect(batRect, batRad, batRad, batBorderPaint)
+
             val nubW = 1.6f * d
             val nubH = 4f * d
             nubRect.set(
@@ -1064,6 +1062,40 @@ class SigmaFloatingOrbService : Service() {
                 pillRect.centerY() + nubH / 2f
             )
             canvas.drawRoundRect(nubRect, 0.8f * d, 0.8f * d, nubPaint)
+
+            // Middle: crisp silver-white vertical equalizer waveform between clock & battery
+            val n = waveWeights.size
+            val availW = (batLeft - 6f * d - (leftX + clockW + 6f * d)).coerceAtLeast(28f * d)
+            val step = (availW / n).coerceAtMost(4.2f * d)
+            val barW = (step * 0.46f).coerceAtLeast(1.4f * d)
+            val totalWaveW = (n - 1) * step + barW
+            val waveX0 = leftX + clockW + 6f * d + (availW - totalWaveW) / 2f
+            val maxBarH = pillRect.height() * 0.50f
+
+            fillPaint.alpha = if (activeState) 255 else 235
+            for (i in 0 until n) {
+                var amp = waveWeights[i]
+                when (stateName) {
+                    "listening" -> {
+                        val mod = 0.55f + 0.55f * abs(sin(t * 6.5f + i * 0.55f))
+                        amp = (amp * mod + 0.12f).coerceIn(0.16f, 1.0f)
+                    }
+                    "speaking" -> {
+                        val mod = 0.45f + 0.65f * abs(sin(t * 8.2f + i * 0.72f))
+                        amp = (amp * mod + 0.15f).coerceIn(0.16f, 1.0f)
+                    }
+                    "thinking" -> {
+                        val ripple = 0.35f + 0.65f * sin(t * 7.8f - i * 0.5f).coerceAtLeast(0f)
+                        amp = (0.22f + 0.78f * ripple * amp).coerceIn(0.16f, 1.0f)
+                    }
+                }
+                val bh = (maxBarH * amp).coerceAtLeast(barW)
+                val bx = waveX0 + i * step
+                val by = pillRect.centerY() - bh / 2f
+                waveRect.set(bx, by, bx + barW, by + bh)
+                canvas.drawRoundRect(waveRect, barW / 2f, barW / 2f, fillPaint)
+            }
+            fillPaint.alpha = 255
         }
     }
 }

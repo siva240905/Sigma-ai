@@ -165,7 +165,7 @@ function getTimeGreeting(name = settings.userName) {
 // Position Orb window cleanly only when opened directly (not hidden bridge)
 if (!isBridgeMode) {
   try {
-    const w = 340;
+    const w = 400;
     const h = 80;
     window.resizeTo(w, h);
     window.moveTo(Math.max(0, Math.round((screen.availWidth - w) / 2)), 14);
