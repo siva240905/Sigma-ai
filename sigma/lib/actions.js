@@ -19,6 +19,14 @@ import {
   toggleTask,
   updateSettings
 } from './storage.js';
+import {
+  configureWhatsAppCallDeps,
+  executeWhatsAppAiCall,
+  getWhatsAppScreeningStatus,
+  handleWhatsAppCallControl,
+  parseWhatsAppCallCommand,
+  setWhatsAppScreeningEnabled
+} from './whatsapp-call.js';
 import { importContactsFromFile, syncGoogleContacts } from './google-contacts.js';
 import { pushPhoneActionToCloud, syncCloudBrainOnce } from './cloud-brain.js';
 import { listPlugins, loadPlugins, runPluginMatch, setPluginEnabled } from './plugins.js';
@@ -1100,10 +1108,10 @@ function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile 
     preContext?.workingMemoryText ? `=== CONTINUOUS CONVERSATION & LONG-TERM MEMORY ===\n${preContext.workingMemoryText}` : '',
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
-    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
-      : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
+      : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For whatsapp_call, set value as "<contactNameOrPhone>|<relayMessage>". For whatsapp_screening, set value as "on"|"off"|"status". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
   ].filter(Boolean).join('\n');
 }
 
@@ -1697,6 +1705,90 @@ async function sendWhatsAppMessage({ toQuery = '', message = '', topic = '', raw
   });
 }
 
+async function queueOrRunWhatsAppScreening({ enable = true, statusOnly = false, confirmed = false, taskId = null, input = '' } = {}) {
+  const settings = getSettings();
+  if (statusOnly) {
+    const st = getWhatsAppScreeningStatus();
+    return {
+      reply: `WhatsApp call screening is currently ${st.enabled ? 'ON' : 'OFF'}, ${settings.userName}.`,
+      action: 'whatsapp_screening_status',
+      verified: true
+    };
+  }
+  if (!confirmed) {
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'whatsapp_screening',
+      prompt: `Approve WhatsApp action: ${enable ? 'turn on' : 'turn off'} call screening?`,
+      execute: async () => {
+        const st = setWhatsAppScreeningEnabled(enable);
+        appendHistory({ input: input || `whatsapp screening ${enable ? 'on' : 'off'}`, action: 'whatsapp_screening', ok: true });
+        return {
+          reply: `WhatsApp call screening is now ${st.enabled ? 'ON' : 'OFF'}, ${settings.userName}.`,
+          action: 'whatsapp_screening',
+          verified: true,
+          settingsChanged: { whatsappCallScreeningEnabled: st.enabled }
+        };
+      }
+    });
+    return {
+      reply: `I am ${enable ? 'enabling' : 'disabling'} call screening on your WhatsApp, ${settings.userName}. Please confirm the screening activation by clicking Confirm or replying "yes" / "cancel".`,
+      action: 'awaiting_confirmation',
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+    };
+  }
+  const st = setWhatsAppScreeningEnabled(enable);
+  appendHistory({ input: input || `whatsapp screening ${enable ? 'on' : 'off'}`, action: 'whatsapp_screening', ok: true });
+  return {
+    reply: `WhatsApp call screening is now ${st.enabled ? 'ON' : 'OFF'}, ${settings.userName}.`,
+    action: 'whatsapp_screening',
+    verified: true,
+    settingsChanged: { whatsappCallScreeningEnabled: st.enabled }
+  };
+}
+
+async function queueOrRunWhatsAppCall({ toQuery = '', relayMessage = '', isMobile = false, confirmed = false, taskId = null, input = '' } = {}) {
+  const settings = getSettings();
+  const cleanTo = String(toQuery || '').trim().replace(/^(?:my\s+|the\s+)/i, '').replace(/[.!?]+$/, '');
+  const contact = findContact(cleanTo);
+  const displayName = (contact?.name || cleanTo || 'contact').trim();
+
+  if (!isMobile && !confirmed) {
+    const msgPreview = relayMessage ? ` to convey "${relayMessage}"` : '';
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'whatsapp_call',
+      prompt: `Approve WhatsApp call to ${displayName}${msgPreview}?`,
+      execute: async () => {
+        const res = await executeWhatsAppAiCall({
+          toQuery: cleanTo,
+          relayMessage,
+          isMobile: false,
+          taskId
+        });
+        appendHistory({ input: input || `call ${cleanTo} on whatsapp`, action: res.action, ok: res.verified !== false });
+        return res;
+      }
+    });
+    return {
+      reply: `I am calling ${displayName} on WhatsApp${relayMessage ? ' to pass along your message' : ''}, ${settings.userName}. Please confirm the outgoing call by clicking Confirm or replying "yes" / "cancel".`,
+      action: 'awaiting_confirmation',
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+    };
+  }
+
+  const res = await executeWhatsAppAiCall({ toQuery: cleanTo, relayMessage, isMobile, taskId });
+  appendHistory({ input: input || `call ${cleanTo} on whatsapp`, action: res.action, ok: res.verified !== false });
+  return res;
+}
+
+configureWhatsAppCallDeps({
+  focusWhatsAppWindow: focusWhatsAppDesktopWindow,
+  isScreenAuthorized,
+  askGeminiVisionJson,
+  transcribeAudioWithGemini
+});
+
 export async function transcribeAudioWithGemini(base64Audio, mimeType) {
   const settings = getSettings();
   if (!settings.geminiApiKey) {
@@ -1820,6 +1912,28 @@ async function executeStructuredAction(action, { isMobile = false, input = '' } 
     const [toQuery, ...msgParts] = String(action.value).split('|');
     const res = await sendWhatsAppMessage({ toQuery, message: msgParts.join('|'), isMobile });
     return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
+  } else if (action.type === 'whatsapp_call' && action.value) {
+    const [toQuery, ...msgParts] = String(action.value).split('|');
+    const relayMessage = msgParts.join('|').trim();
+    const res = await queueOrRunWhatsAppCall({ toQuery: toQuery.trim(), relayMessage, isMobile, input: `call ${toQuery} on whatsapp` });
+    return {
+      tag: res.action,
+      overrideReply: res.reply,
+      phoneAction: res.phoneAction || null,
+      pendingConfirmation: res.pendingConfirmation || null
+    };
+  } else if (action.type === 'whatsapp_screening' && action.value) {
+    const val = String(action.value).trim().toLowerCase();
+    const res = await queueOrRunWhatsAppScreening({
+      enable: val === 'on' || val === 'enable' || val === 'true',
+      statusOnly: val === 'status'
+    });
+    return {
+      tag: res.action,
+      overrideReply: res.reply,
+      pendingConfirmation: res.pendingConfirmation || null,
+      settingsChanged: res.settingsChanged || null
+    };
   } else if (action.type === 'call_phone' && action.value) {
     const res = sendCallToPhone(action.value, { returnDirectly: isMobile });
     return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
@@ -3042,6 +3156,43 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
+  const waCallCmd = parseWhatsAppCallCommand(input);
+  if (waCallCmd) {
+    if (waCallCmd.kind === 'screening_status') {
+      const st = getWhatsAppScreeningStatus();
+      return {
+        reply: `WhatsApp call screening is currently ${st.enabled ? 'ON' : 'OFF'}, ${settings.userName}.`,
+        action: 'whatsapp_screening_status',
+        verified: true
+      };
+    }
+    if (waCallCmd.kind === 'call_control') {
+      const ctrl = await handleWhatsAppCallControl(waCallCmd.action);
+      appendHistory({ input, action: `whatsapp_${waCallCmd.action}`, ok: ctrl.ok });
+      return { reply: ctrl.reply, action: `whatsapp_${waCallCmd.action}`, verified: ctrl.ok };
+    }
+    if (waCallCmd.kind === 'screening_toggle') {
+      const res = await queueOrRunWhatsAppScreening({
+        enable: waCallCmd.enable,
+        confirmed: Boolean(context?.confirmed),
+        taskId,
+        input
+      });
+      return res;
+    }
+    if (waCallCmd.kind === 'place_call') {
+      const res = await queueOrRunWhatsAppCall({
+        toQuery: waCallCmd.toQuery,
+        relayMessage: waCallCmd.relayMessage,
+        isMobile,
+        confirmed: Boolean(context?.confirmed),
+        taskId,
+        input
+      });
+      return res;
+    }
+  }
+
   const callMatch = input.match(
     /^(?:please\s+|can you\s+|could you\s+)?(?:call|dial|phone\s+call|make\s+a\s+call\s+to)\s+(?:to\s+)?(.+?)(?:\s+on\s+(?:my\s+)?phone)?$/i
   );
@@ -3308,6 +3459,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
           reply: execResult.overrideReply || ai.reply,
           action: execResult.tag || 'ai',
           phoneAction: execResult.phoneAction || null,
+          ...(execResult.pendingConfirmation ? { pendingConfirmation: execResult.pendingConfirmation } : {}),
+          ...(execResult.settingsChanged ? { settingsChanged: execResult.settingsChanged } : {}),
           stateChanged: Boolean(execResult.stateChanged),
           timer: execResult.timer || null,
           shutdownSigma: Boolean(execResult.shutdownSigma)

@@ -63,6 +63,13 @@ import {
   taskEvents
 } from './lib/task-monitor.js';
 import {
+  configureWhatsAppCallDeps,
+  getWhatsAppScreeningStatus,
+  setWhatsAppScreeningEnabled,
+  startWhatsAppCallScreening,
+  stopWhatsAppCallScreening
+} from './lib/whatsapp-call.js';
+import {
   deleteConversationRecord,
   ensureMemoryInitialized,
   getConversationOverview,
@@ -320,10 +327,77 @@ export function pushToPhone(payload) {
 
 setPhoneDispatcher(pushToPhone);
 
+async function synthesizeSpeechToFile(text, voiceName = '') {
+  const s = getSettings();
+  const clean = String(text || '')
+    .replace(/https?:\/\/\S+/gi, 'link')
+    .replace(/[*_`#]/g, '')
+    .trim()
+    .slice(0, 900);
+  if (!clean) return null;
+
+  const voiceId = String(s.elevenLabsVoiceId || '').trim();
+  if (s.elevenLabsApiKey && voiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0)) {
+    try {
+      const elRes = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+        {
+          method: 'POST',
+          headers: {
+            'xi-api-key': s.elevenLabsApiKey,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg'
+          },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({
+            text: clean,
+            model_id: s.elevenLabsModel || 'eleven_flash_v2_5',
+            voice_settings: { stability: 0.45, similarity_boost: 0.78 }
+          })
+        }
+      );
+      if (elRes.ok) {
+        const buf = Buffer.from(await elRes.arrayBuffer());
+        const outMp3 = path.join(os.tmpdir(), `sigma_wacall_${Date.now()}.mp3`);
+        fs.writeFileSync(outMp3, buf);
+        return outMp3;
+      }
+      if (elRes.status === 401 || elRes.status === 402 || elRes.status === 429) {
+        globalThis.__sigmaElCooldownUntil = Date.now() + (elRes.status === 402 ? 86400000 : 600000);
+      }
+    } catch {}
+  }
+
+  if (process.platform === 'win32') {
+    const outWav = path.join(os.tmpdir(), `sigma_wacall_${Date.now()}.wav`);
+    const safeOut = outWav.replace(/'/g, "''");
+    const safeVoice = String(voiceName || '').replace(/'/g, "''");
+    const ps = [
+      'Add-Type -AssemblyName System.Speech',
+      '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
+      safeVoice ? `try{ $s.SelectVoice('${safeVoice}') }catch{}` : '',
+      `$s.SetOutputToWaveFile('${safeOut}')`,
+      '$s.Rate=0',
+      '$s.Speak($env:SIGMA_CALL_TTS)',
+      '$s.Dispose()'
+    ].filter(Boolean).join('; ');
+    try {
+      await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+        { timeout: 15000, windowsHide: true, env: { ...process.env, SIGMA_CALL_TTS: clean } }
+      );
+      if (fs.existsSync(outWav)) return outWav;
+    } catch {}
+  }
+  return null;
+}
+
 export function triggerSigmaShutdown() {
   stopCloudBrainLoop();
   stopLocalWakeEngine();
   stopFreefallWorker();
+  stopWhatsAppCallScreening();
   for (const res of sseClients) {
     try {
       res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
@@ -874,6 +948,9 @@ async function handleRequest(req, res) {
         patch.geminiModel = body.geminiModel.trim();
       }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
+      if (typeof body.whatsappCallScreeningEnabled === 'boolean') {
+        setWhatsAppScreeningEnabled(body.whatsappCallScreeningEnabled);
+      }
       if (typeof body.speechLang === 'string' && body.speechLang.trim()) {
         patch.speechLang = body.speechLang.trim().slice(0, 20);
       }
@@ -942,6 +1019,7 @@ async function handleRequest(req, res) {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
+        whatsappCallScreeningEnabled: Boolean(updated.whatsappCallScreeningEnabled),
         speechLang: updated.speechLang || 'ta-IN',
         accentColor: updated.accentColor || '#22d3ee',
         voiceName: updated.voiceName || '',
@@ -1011,6 +1089,17 @@ async function handleRequest(req, res) {
         }
       }
       return;
+    }
+
+    if (pathname === '/api/whatsapp/screening' && req.method === 'GET') {
+      return sendJson(res, 200, getWhatsAppScreeningStatus());
+    }
+
+    if (pathname === '/api/whatsapp/screening' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const st = setWhatsAppScreeningEnabled(Boolean(body.enabled));
+      broadcastSse('settings', { whatsappCallScreeningEnabled: st.enabled });
+      return sendJson(res, 200, st);
     }
 
     if (pathname === '/api/tts' && req.method === 'POST') {
@@ -1474,6 +1563,15 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
   if (process.platform === 'win32') {
     try { ensureWindowsTtsWorker(); } catch {}
     runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
+  }
+
+  configureWhatsAppCallDeps({
+    synthesizeSpeechToFile,
+    speakFallback: speakOnWindows,
+    broadcastEvent: broadcastSse
+  });
+  if (settings.whatsappCallScreeningEnabled) {
+    startWhatsAppCallScreening();
   }
 
   startCloudBrainLoop({

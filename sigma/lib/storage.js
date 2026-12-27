@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   elevenLabsVoiceId: '',
   elevenLabsModel: 'eleven_flash_v2_5',
   screenPermissionGranted: false,
+  whatsappCallScreeningEnabled: false,
   disabledPlugins: [],
   wakeWordEnabled: false,
   localWakeEnabled: false,

@@ -22,6 +22,11 @@ const commandInput = document.getElementById('commandInput');
 const chatEl = document.getElementById('chat');
 const langSelect = document.getElementById('langSelect');
 const swatchesEl = document.getElementById('swatches');
+const confirmBar = document.getElementById('confirmBar');
+const confirmPrompt = document.getElementById('confirmPrompt');
+const confirmYesBtn = document.getElementById('confirmYesBtn');
+const confirmNoBtn = document.getElementById('confirmNoBtn');
+let activeConfirmationId = '';
 
 let settings = {
   userName: 'Sir',
@@ -435,6 +440,45 @@ function setReplyText(text) {
   if (replyLine && text) replyLine.textContent = toThanglish(String(text));
 }
 
+function showPendingConfirmation(cfm) {
+  if (!confirmBar || !cfm?.id) return;
+  activeConfirmationId = String(cfm.id);
+  if (confirmPrompt) confirmPrompt.textContent = toThanglish(cfm.prompt || 'Approve WhatsApp action?');
+  confirmBar.classList.remove('hidden');
+}
+
+function hidePendingConfirmation() {
+  activeConfirmationId = '';
+  confirmBar?.classList.add('hidden');
+}
+
+async function resolvePendingConfirmation(approved) {
+  const id = activeConfirmationId;
+  hidePendingConfirmation();
+  if (!id) return;
+  setOrbState('thinking', 'WORKING');
+  try {
+    const res = await api('/api/task/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ id, approved: Boolean(approved) })
+    });
+    if (res.reply) {
+      appendChatBubble('sigma', res.reply);
+      setReplyText(res.reply);
+      if (isBridgeMode) showPillReply(res.reply, { holdMs: 4000 });
+      else speak(res.reply);
+    } else {
+      setOrbState('idle', idleLabel());
+    }
+    if (res.settingsChanged && typeof res.settingsChanged === 'object') {
+      Object.assign(settings, res.settingsChanged);
+    }
+  } catch (err) {
+    setReplyText(`Confirmation failed: ${err.message}`);
+    setOrbState('idle', idleLabel());
+  }
+}
+
 function renderConversationMessages(messages) {
   if (!chatEl) return;
   chatEl.innerHTML = '';
@@ -654,6 +698,11 @@ async function runCommand(text) {
     if (res.reply) {
       appendChatBubble('sigma', res.reply);
       setReplyText(res.reply);
+    }
+    if (res.pendingConfirmation?.id) {
+      showPendingConfirmation(res.pendingConfirmation);
+    } else {
+      hidePendingConfirmation();
     }
     if (isBridgeMode) {
       continuousVoiceActive = Boolean(res.continueListening && !res.shutdownSigma);
@@ -1203,6 +1252,9 @@ swatchesEl?.addEventListener('click', (e) => {
   }).catch(() => {});
 });
 
+confirmYesBtn?.addEventListener('click', () => resolvePendingConfirmation(true));
+confirmNoBtn?.addEventListener('click', () => resolvePendingConfirmation(false));
+
 document.addEventListener('visibilitychange', () => document.body.classList.toggle('is-hidden', document.hidden));
 
 (async function boot() {
@@ -1315,6 +1367,30 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
           desiredMode = 'idle';
           activeMode = 'idle';
           try { recognition.abort(); } catch {}
+        }
+      } catch {}
+    });
+    events.addEventListener('confirmation', (ev) => {
+      try {
+        const cfm = JSON.parse(ev.data || '{}');
+        if (cfm?.id) showPendingConfirmation(cfm);
+      } catch {}
+    });
+    events.addEventListener('whatsapp_screen', (ev) => {
+      try {
+        const info = JSON.parse(ev.data || '{}');
+        if (info?.message) {
+          setReplyText(info.message);
+          appendChatBubble('sigma', info.message);
+          showPillReply(info.message, { holdMs: 5000 });
+        }
+      } catch {}
+    });
+    events.addEventListener('status', (ev) => {
+      try {
+        const st = JSON.parse(ev.data || '{}');
+        if (st?.status === 'Working' && st?.currentAction && stateLabel && sigmaPill?.dataset.state === 'thinking') {
+          stateLabel.textContent = toThanglish(st.currentAction);
         }
       } catch {}
     });
