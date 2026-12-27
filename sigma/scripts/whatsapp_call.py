@@ -60,15 +60,14 @@ def mode_speak_wav(wav_path):
         try:
             play_data = data
             target_sr = sr_rate
-            if dev_idx is not None:
-                info = sd.query_devices(dev_idx)
-                def_sr = int(info.get('default_samplerate') or sr_rate)
-                play_data, target_sr = _resample_if_needed(data, sr_rate, def_sr)
-                max_ch = int(info.get('max_output_channels') or 1)
-                if play_data.ndim == 1 and max_ch >= 2:
-                    play_data = np.column_stack([play_data, play_data])
-                elif play_data.ndim > 1 and play_data.shape[1] > max_ch:
-                    play_data = play_data[:, :max_ch]
+            info = sd.query_devices(dev_idx, kind='output') if dev_idx is None else sd.query_devices(dev_idx)
+            def_sr = int(info.get('default_samplerate') or sr_rate)
+            play_data, target_sr = _resample_if_needed(data, sr_rate, def_sr)
+            max_ch = int(info.get('max_output_channels') or 1)
+            if play_data.ndim == 1 and max_ch >= 2:
+                play_data = np.column_stack([play_data, play_data])
+            elif play_data.ndim > 1 and play_data.shape[1] > max_ch:
+                play_data = play_data[:, :max_ch]
             sd.play(play_data, samplerate=target_sr, device=dev_idx, blocking=True)
         except Exception as err:
             errors.append(str(err))

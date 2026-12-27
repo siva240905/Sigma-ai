@@ -112,40 +112,54 @@ export function parseWhatsAppCallCommand(rawInput) {
   return { kind: 'place_call', toQuery: recipient, relayMessage };
 }
 
-async function runWhatsAppUia(mode = 'read_state') {
+async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
+  const safeHint = String(targetHint || '').replace(/[^a-zA-Z0-9 _-]/g, '').trim().slice(0, 40);
   const ps = [
     "$ErrorActionPreference='SilentlyContinue'",
     'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes',
-    '$waPids = @(Get-Process | Where-Object { $_.ProcessName -match "^WhatsApp" } | ForEach-Object { $_.Id })',
+    '$waRootPids = @(Get-Process | Where-Object { $_.ProcessName -match "^WhatsApp" } | ForEach-Object { $_.Id })',
+    '$wvPids = @(Get-CimInstance Win32_Process -Filter "Name = \'msedgewebview2.exe\'" | Where-Object { $waRootPids -contains [int]$_.ParentProcessId } | ForEach-Object { [int]$_.ProcessId })',
+    '$allWaPids = @($waRootPids + $wvPids | Select-Object -Unique)',
     '$root = [System.Windows.Automation.AutomationElement]::RootElement',
     '$winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)',
     '$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)',
+    '$cBtn = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)',
+    '$cTxt = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)',
+    '$cHdr = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Header)',
+    '$cTit = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TitleBar)',
+    '$elemCond = New-Object System.Windows.Automation.OrCondition($cBtn, $cTxt, $cHdr, $cTit)',
     '$texts = New-Object System.Collections.Generic.List[string]',
     '$buttons = New-Object System.Collections.Generic.List[object]',
+    '$callWinBounds = $null',
     '$foundWins = 0',
     'foreach ($w in $wins) {',
     '  $wn = [string]$w.Current.Name',
     '  $wp = [int]$w.Current.ProcessId',
-    '  if (($wn -notmatch "WhatsApp") -and ($waPids -notcontains $wp)) { continue }',
+    `  $matchTitle = ($wn -match "WhatsApp|Voice call|Video call")${safeHint ? ` -or ($wn -match [regex]::Escape("${safeHint}"))` : ''}`,
+    '  if (-not $matchTitle -and ($allWaPids -notcontains $wp)) { continue }',
     '  $foundWins++',
-    '  $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)',
-    '  $lim = [Math]::Min($all.Count, 260)',
+    '  $wrc = $w.Current.BoundingRectangle',
+    '  if (-not $wrc.IsEmpty -and ($wn -match "call" -or ($wrc.Width -lt 950 -and $wrc.Height -gt 240 -and $foundWins -gt 1))) {',
+    '    $callWinBounds = @([int]$wrc.Left, [int]$wrc.Top, [int]$wrc.Right, [int]$wrc.Bottom)',
+    '  }',
+    '  $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $elemCond)',
+    '  $lim = [Math]::Min($all.Count, 220)',
     '  for ($i = 0; $i -lt $lim; $i++) {',
     '    $el = $all.Item($i)',
     '    $nm = ([string]$el.Current.Name).Trim()',
     '    if (-not $nm) { continue }',
     '    $ct = $el.Current.ControlType.ProgrammaticName',
-    '    if ($ct -eq "ControlType.Text" -or $ct -eq "ControlType.Header" -or $ct -eq "ControlType.TitleBar") {',
-    '      if ($nm.Length -le 90) { $texts.Add($nm) }',
-    '    } elseif ($ct -eq "ControlType.Button") {',
+    '    if ($ct -eq "ControlType.Button") {',
     '      $rc = $el.Current.BoundingRectangle',
     '      if (-not $rc.IsEmpty -and $rc.Width -gt 8 -and $rc.Height -gt 8) {',
     '        $buttons.Add(@{ name=$nm; x=[int]($rc.Left + $rc.Width/2); y=[int]($rc.Top + $rc.Height/2); left=[int]$rc.Left; top=[int]$rc.Top; right=[int]$rc.Right; bottom=[int]$rc.Bottom })',
     '      }',
+    '    } else {',
+    '      if ($nm.Length -le 90) { $texts.Add($nm) }',
     '    }',
     '  }',
     '}',
-    `[PSCustomObject]@{ mode='${mode}'; windowCount=$foundWins; texts=@($texts | Select-Object -Unique | Select-Object -First 40); buttons=@($buttons) } | ConvertTo-Json -Compress -Depth 4`
+    `[PSCustomObject]@{ mode='${mode}'; windowCount=$foundWins; callWinBounds=$callWinBounds; texts=@($texts | Select-Object -Unique | Select-Object -First 60); buttons=@($buttons) } | ConvertTo-Json -Compress -Depth 4`
   ].join('; ');
 
   try {
@@ -157,42 +171,53 @@ async function runWhatsAppUia(mode = 'read_state') {
     const parsed = JSON.parse(String(stdout || '{}').trim() || '{}');
     return {
       windowCount: Number(parsed.windowCount || 0),
+      callWinBounds: Array.isArray(parsed.callWinBounds) ? parsed.callWinBounds : null,
       texts: Array.isArray(parsed.texts) ? parsed.texts : [],
       buttons: Array.isArray(parsed.buttons) ? parsed.buttons : []
     };
   } catch {
-    return { windowCount: 0, texts: [], buttons: [] };
+    return { windowCount: 0, callWinBounds: null, texts: [], buttons: [] };
   }
 }
 
-function classifyWhatsAppCallState(uia) {
+function classifyWhatsAppCallState(uia, extraOcrText = '') {
   const texts = (uia.texts || []).map((t) => String(t));
   const buttons = (uia.buttons || []).map((b) => ({ ...b, name: String(b.name || '') }));
-  const joined = texts.join(' | ');
-  const hasTimer = /\b\d{1,2}:\d{2}\b/.test(joined);
+  const btnNames = buttons.map((b) => b.name).join(' | ');
+  const combinedText = [texts.join(' | '), String(extraOcrText || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' | ');
+  // Call timer starts at 00:00 / 00:01.. (strictly not hh:mm AM/PM chat message times)
+  const timerMatch = combinedText.match(/(?:^|[\s|])(0\d:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
+  const hasTimer = Boolean(timerMatch);
   const endBtn = buttons.find((b) => /\b(?:end\s*call|leave\s*call|hang\s*up|end)\b/i.test(b.name));
+  const hasCallUiControls = Boolean(
+    endBtn || /\b(?:mute|unmute|speaker|microphone|turn\s+on\s+video|share\s+screen|add\s+participant)\b/i.test(btnNames)
+  );
   const acceptBtn = buttons.find((b) => /\b(?:accept|answer|join)\b/i.test(b.name));
   const declineBtn = buttons.find((b) => /\b(?:decline|reject|ignore)\b/i.test(b.name));
+  const isRingingWord = /\b(?:calling|ringing|connecting|dialing|inviting)\b/i.test(combinedText);
 
-  if ((/\bincoming\b/i.test(joined) || (acceptBtn && declineBtn))) {
+  if (/\bincoming\b/i.test(combinedText) || (acceptBtn && declineBtn)) {
     const caller =
       texts.find(
         (t) =>
           t.length >= 2 &&
           !/whatsapp|incoming|voice call|video call|encrypted|accept|answer|decline|reject/i.test(t)
       ) || 'Unknown caller';
-    return { status: 'incoming', caller, acceptBtn, declineBtn, texts, buttons };
+    return { status: 'incoming', caller, acceptBtn, declineBtn, hasCallUiControls, texts, buttons };
   }
-  if (/\b(?:no answer|declined|call ended|unavailable|busy|missed)\b/i.test(joined)) {
-    return { status: 'ended', reason: joined, endBtn, texts, buttons };
+  if (/\b(?:no answer|declined|call ended|unavailable|busy|missed|couldn't connect|could not connect)\b/i.test(combinedText)) {
+    return { status: 'ended', reason: combinedText.slice(0, 140), endBtn, hasCallUiControls, texts, buttons };
   }
-  if (hasTimer) {
-    return { status: 'connected', timer: joined.match(/\b\d{1,2}:\d{2}\b/)?.[0] || '00:01', endBtn, texts, buttons };
+  if (hasTimer && !isRingingWord) {
+    return { status: 'connected', timer: timerMatch[1], endBtn, hasCallUiControls, texts, buttons };
   }
-  if (/\b(?:calling|ringing|connecting)\b/i.test(joined) || endBtn) {
-    return { status: 'ringing', endBtn, texts, buttons };
+  if (isRingingWord) {
+    return { status: 'ringing', endBtn, hasCallUiControls, texts, buttons };
   }
-  return { status: uia.windowCount > 0 ? 'idle' : 'closed', endBtn, texts, buttons };
+  if (hasCallUiControls || uia.callWinBounds) {
+    return { status: 'active_call_ui', endBtn, hasCallUiControls, texts, buttons };
+  }
+  return { status: uia.windowCount > 0 ? 'idle' : 'closed', endBtn, hasCallUiControls, texts, buttons };
 }
 
 async function openContactChatInWhatsApp(toQuery, displayName) {
@@ -377,8 +402,8 @@ async function listenForCallReply(timeoutSec = 7.5) {
   }
 }
 
-export async function hangUpWhatsAppCall() {
-  const uia = await runWhatsAppUia('find_end_call');
+export async function hangUpWhatsAppCall(targetHint = '') {
+  const uia = await runWhatsAppUia('find_end_call', targetHint);
   const classified = classifyWhatsAppCallState(uia);
   if (classified.endBtn) {
     await runSigmaPointer({
@@ -391,6 +416,16 @@ export async function hangUpWhatsAppCall() {
     }).catch(() => {});
     await runFreefallInput({ action: 'click', x: classified.endBtn.x, y: classified.endBtn.y, restore_cursor: true });
     return { ok: true, ended: true };
+  }
+  if (Array.isArray(uia.callWinBounds) && uia.callWinBounds.length === 4) {
+    const [cl, ct, cr, cb] = uia.callWinBounds;
+    if (cr - cl > 180 && cb - ct > 180) {
+      const px = Math.round((cl + cr) / 2);
+      const py = Math.round(cb - 44);
+      await runSigmaPointer({ op: 'move', x: px, y: py, label: 'Ending call', ripple: true, autoHideMs: 1600 }).catch(() => {});
+      await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: true });
+      return { ok: true, ended: true };
+    }
   }
   return { ok: false, ended: false };
 }
@@ -446,28 +481,53 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
     };
   }
 
-  // Step 2: Wait for recipient to answer (watch UIA timer or ringing -> connected transition)
+  // Step 2: Wait for recipient to answer (UIA + active-window OCR dual monitoring)
   if (taskId) updateTask(taskId, { status: 'Working', progress: 45, currentAction: `Ringing ${displayName} on WhatsApp...` });
   let connected = false;
   let endReason = '';
   const ringStartedAt = Date.now();
   let sawRingingUi = false;
+  let quietActiveUiStreak = 0;
 
   while (Date.now() - ringStartedAt < 42000) {
-    await new Promise((r) => setTimeout(r, 950));
-    const uia = await runWhatsAppUia('poll_call');
-    const st = classifyWhatsAppCallState(uia);
+    await new Promise((r) => setTimeout(r, 850));
+    const [uia, screenCtx] = await Promise.all([
+      runWhatsAppUia('poll_call', displayName),
+      captureScreenContext({ scope: 'active', includeOcr: true }).catch(() => null)
+    ]);
+    const ocrText = String(screenCtx?.ocrText || '');
+    const st = classifyWhatsAppCallState(uia, ocrText);
+    console.log('[WhatsApp Call] Poll:', {
+      status: st.status,
+      timer: st.timer || '',
+      hasControls: st.hasCallUiControls,
+      callWinBounds: uia.callWinBounds,
+      texts: st.texts.slice(0, 6),
+      ocr: ocrText.replace(/\s+/g, ' ').trim().slice(0, 90)
+    });
+
     if (st.status === 'connected') {
       connected = true;
       break;
     }
     if (st.status === 'ringing') {
       sawRingingUi = true;
+      quietActiveUiStreak = 0;
       continue;
     }
     if (st.status === 'ended') {
       endReason = 'Call was declined or unanswered.';
       break;
+    }
+    if (st.status === 'active_call_ui') {
+      if (sawRingingUi) {
+        quietActiveUiStreak += 1;
+        if (quietActiveUiStreak >= 2) {
+          connected = true;
+          break;
+        }
+      }
+      continue;
     }
     if (sawRingingUi && st.status === 'idle') {
       endReason = 'Call window closed before answering.';
@@ -476,7 +536,7 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
   }
 
   if (!connected) {
-    await hangUpWhatsAppCall().catch(() => {});
+    await hangUpWhatsAppCall(displayName).catch(() => {});
     return {
       reply: `WhatsApp call to ${displayName} did not connect (${endReason || 'no answer within 42s'}), ${settings.userName}.`,
       action: 'whatsapp_call_no_answer',
@@ -510,7 +570,7 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
 
   // Step 5: End the call cleanly & report
   if (taskId) updateTask(taskId, { status: 'Working', progress: 96, currentAction: 'Ending WhatsApp call...' });
-  await hangUpWhatsAppCall().catch(() => {});
+  await hangUpWhatsAppCall(displayName).catch(() => {});
 
   const summary = relayMessage
     ? `Message relayed to ${displayName}, ${settings.userName}.${replyText ? ` ${displayName} replied: "${replyText}".` : ''}`
