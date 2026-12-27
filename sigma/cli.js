@@ -49,9 +49,15 @@ function printBanner() {
   console.log(`${C.dim}  Orb URL  : http://127.0.0.1:${port}/`);
   console.log(`  Phone Mic: ${phoneHttpsUrls.join(' , ') || `https://<PC-IP>:${httpsPort}/phone`}  (HTTPS for Mic)`);
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
-  console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
+  console.log(`  AI Brain : ${(cur.brainMode || 'auto').toUpperCase()} (Cloud: ${cur.geminiApiKey ? cur.geminiModel : 'none'} | Offline Ollama: ${cur.ollamaModel || 'qwen2.5:1.5b'})`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : overlay | orb web | new chat | chats | continue chat <n> | plugins | setup | exit${C.reset}\n`);
+  console.log(`  Commands : brain auto|gemini|ollama | overlay | new chat | chats | plugins | setup | exit${C.reset}\n`);
+}
+
+function formatBrainTag(result) {
+  if (result?.brainUsed === 'gemini') return 'SIGMA · GEMINI';
+  if (result?.brainUsed === 'ollama') return `SIGMA · OLLAMA (${result.brainModel || 'qwen2.5:1.5b'})`;
+  return 'SIGMA';
 }
 
 function redrawPrompt() {
@@ -67,7 +73,7 @@ async function bootServerOrAttach() {
         if (source === 'cli') return;
         const tag = source === 'phone' ? 'PHONE' : 'ORB';
         process.stdout.write(`\n${C.yellow}[${tag}] > ${input}${C.reset}\n`);
-        process.stdout.write(`${C.green}[SIGMA] ${result.reply}${C.reset}\n`);
+        process.stdout.write(`${C.green}[${formatBrainTag(result)}] ${result.reply}${C.reset}\n`);
         redrawPrompt();
       }
     });
@@ -141,7 +147,15 @@ async function handleLine(rawLine) {
   }
 
   if (lower === 'orb' || lower === 'overlay' || lower === 'come front') {
-    await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port });
+    if (serverOwned) {
+      await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port });
+    } else {
+      await fetch(`http://127.0.0.1:${port}/api/orb/front`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activate: true, topmost: true, ensureOpen: true })
+      }).catch(() => {});
+    }
     console.log(`${C.green}[SIGMA] Sigma Orb is in front (Always-On-Top).${C.reset}`);
     redrawPrompt();
     return;
@@ -367,7 +381,7 @@ async function handleLine(rawLine) {
         result = serverOwned ? await processAssistantInput(line) : await sendHttpCmd();
       }
     }
-    console.log(`${C.green}[SIGMA] ${result.reply}${C.reset}`);
+    console.log(`${C.green}[${formatBrainTag(result)}] ${result.reply}${C.reset}`);
     if (result.shutdownSigma) {
       if (serverOwned) triggerSigmaShutdown();
       else setTimeout(() => process.exit(0), 1400);
@@ -389,7 +403,15 @@ execFile(
   { windowsHide: true },
   () => {}
 );
-openHudInDesktopBrowser(port, 'orb').catch(() => {});
+if (serverOwned) {
+  openHudInDesktopBrowser(port, 'orb').catch(() => {});
+} else {
+  fetch(`http://127.0.0.1:${port}/api/orb/front`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate: false, topmost: true, ensureOpen: true })
+  }).catch(() => {});
+}
 
 rl = readline.createInterface({
   input: process.stdin,

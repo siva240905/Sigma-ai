@@ -210,6 +210,12 @@ kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HINSTANCE
 kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
 kernel32.GetSystemPowerStatus.restype = wt.BOOL
+kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = wt.HANDLE
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wt.DWORD
+
+ERROR_ALREADY_EXISTS = 183
 
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
@@ -675,4 +681,14 @@ class SiriOrbApp:
 
 
 if __name__ == '__main__':
+    # Enforce single visible pill across server.js, cli.js, and tray launches
+    _pill_mutex = kernel32.CreateMutexW(None, False, 'Local\\SigmaDynamicPillMutex')
+    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        # Proxy stdin cleanly without creating a second window
+        for _line in sys.stdin:
+            if not _line.strip():
+                continue
+            sys.stdout.write(json.dumps({'ok': True, 'visible': True, 'delegated': True}) + '\n')
+            sys.stdout.flush()
+        sys.exit(0)
     SiriOrbApp().run()
