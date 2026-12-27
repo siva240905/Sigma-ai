@@ -195,10 +195,27 @@ async function handleLine(rawLine) {
     return;
   }
 
-  if (lower === 'tts on' || lower === 'tts off') {
-    const enabled = lower === 'tts on';
-    updateSettings({ ttsEnabled: enabled });
-    console.log(`${C.green}[SIGMA] Voice TTS ${enabled ? 'enabled' : 'disabled'}.${C.reset}`);
+  if (/^tts\s+(?:on|off|yes|no|enable|disable|mute|unmute|status)$/i.test(lower)) {
+    // Route through handleCommand / server when attached so live Orb/Phone sync via SSE
+    if (!serverOwned) {
+      const res = await fetch(`http://127.0.0.1:${port}/api/command`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: line, source: 'cli' })
+      }).then((r) => r.json()).catch(() => null);
+      if (res?.reply) {
+        console.log(`${C.green}[SIGMA] ${res.reply}${C.reset}`);
+        redrawPrompt();
+        return;
+      }
+    }
+    const enabled = /\b(on|yes|enable|unmute)\b/i.test(lower);
+    if (/\bstatus\b/i.test(lower)) {
+      console.log(`${C.green}[SIGMA] Voice TTS is ${getSettings().ttsEnabled ? 'ON' : 'OFF'}.${C.reset}`);
+    } else {
+      updateSettings({ ttsEnabled: enabled });
+      console.log(`${C.green}[SIGMA] Voice TTS ${enabled ? 'enabled' : 'disabled'}.${C.reset}`);
+    }
     redrawPrompt();
     return;
   }

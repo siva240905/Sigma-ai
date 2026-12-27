@@ -1174,6 +1174,12 @@ function parseAiJsonReply(rawText) {
 async function callOllamaBrain(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '' } = {}) {
   const baseUrl = String(settings?.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
   const model = String(settings?.ollamaModel || 'qwen2.5:1.5b').trim() || 'qwen2.5:1.5b';
+  try {
+    const ping = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(900) });
+    if (!ping.ok) throw new Error(`HTTP ${ping.status}`);
+  } catch (err) {
+    throw new Error(`Ollama not reachable on ${baseUrl} (${err?.message || 'offline'})`);
+  }
   const systemPrompt = buildSigmaSystemPrompt(message, settings, telemetry, state, {
     isMobile,
     preContext,
@@ -2403,6 +2409,35 @@ async function executeAssistantCommand(rawInput, context = {}) {
     screenShareActive = false;
     updateSettings({ screenPermissionGranted: false });
     return { reply: `Screen awareness permission revoked, ${settings.userName}.`, action: 'screen_permission_revoked', screenPermissionGranted: false, screenShareActive: false };
+  }
+
+  const ttsMatch = lower.match(
+    /^(?:(?:please\s+|set\s+|turn\s+)?(?:voice\s+)?tts\s*(?:=|:)?\s*(on|off|yes|no|enable|disable|true|false|mute|unmute|stop|start|status)|(?:turn\s+(on|off)|enable|disable|mute|unmute)\s+(?:sigma\s+)?(?:voice\s+)?tts)$/i
+  );
+  if (ttsMatch) {
+    const tok = String(ttsMatch[1] || ttsMatch[2] || '').toLowerCase();
+    if (tok === 'status') {
+      return {
+        reply: `Voice TTS is currently ${settings.ttsEnabled ? 'ON' : 'OFF'}, ${settings.userName}.`,
+        action: 'tts_status',
+        brainUsed: 'local',
+        verified: true
+      };
+    }
+    let enabled = settings.ttsEnabled;
+    if (/^(?:on|yes|enable|true|unmute|start)$/i.test(tok) || /\b(?:turn\s+on|enable|unmute)\b/i.test(lower)) {
+      enabled = true;
+    } else if (/^(?:off|no|disable|false|mute|stop)$/i.test(tok) || /\b(?:turn\s+off|disable|mute)\b/i.test(lower)) {
+      enabled = false;
+    }
+    updateSettings({ ttsEnabled: enabled });
+    return {
+      reply: `Voice TTS ${enabled ? 'enabled' : 'disabled'}, ${settings.userName}.`,
+      action: enabled ? 'tts_on' : 'tts_off',
+      brainUsed: 'local',
+      settingsChanged: { ttsEnabled: enabled },
+      verified: true
+    };
   }
 
   const brainCmd = lower.match(/^(?:(?:set|switch|change|use)\s+)?(?:sigma\s+)?brain(?:\s+mode)?\s*(?:to|=|:)?\s*(auto|gemini|ollama|offline|local|status)$/);

@@ -85,6 +85,29 @@ function isMaleVoice(voice) {
   return MALE_VOICE_TOKENS.some((t) => new RegExp(`\\b${t}\\b`, 'i').test(n));
 }
 
+function hasTamilText(text) {
+  return /[\u0B80-\u0BFF]/.test(String(text || ''));
+}
+
+function pickTamilVoice(preferredName = '') {
+  const voices = refreshVoices();
+  if (!voices.length) return null;
+  const tamilVoices = voices.filter((v) => String(v.lang || '').toLowerCase().startsWith('ta'));
+  if (!tamilVoices.length) return null;
+
+  const pref = String(preferredName || '').trim().toLowerCase();
+  if (pref && !/^(normal|default|system|standard|reset|none)$/.test(pref)) {
+    const direct = findMatchingVoice(tamilVoices, pref);
+    if (direct) return direct;
+  }
+
+  return (
+    tamilVoices.find((v) => /valluvar|pallavi|google\s*tamil/i.test(v.name)) ||
+    tamilVoices.find((v) => /natural|online/i.test(v.name)) ||
+    tamilVoices[0]
+  );
+}
+
 export function pickSpeechVoice(preferredName = '') {
   const prefLower = String(preferredName || '').trim().toLowerCase();
   if (!prefLower || /^(normal|default|system|standard|reset|none)$/.test(prefLower)) {
@@ -122,11 +145,11 @@ export function cancelSpeech() {
   }
 }
 
-function splitSpeechChunks(text, maxLen = 190) {
+function splitSpeechChunks(text, maxLen = 120) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
   if (clean.length <= maxLen) return [clean];
-  const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const sentences = clean.split(/(?<=[.!?,;:…—–।॥])\s+/).filter(Boolean);
   const chunks = [];
   let buf = '';
   for (const s of sentences) {
@@ -136,10 +159,16 @@ function splitSpeechChunks(text, maxLen = 190) {
       while (idx < s.length) {
         let end = Math.min(s.length, idx + maxLen);
         if (end < s.length) {
-          const sp = s.lastIndexOf(' ', end);
-          if (sp > idx + 40) end = sp;
+          const minBreak = idx + Math.min(24, Math.floor(maxLen / 3));
+          let cut = -1;
+          for (const sep of [',', ';', ':', ' ']) {
+            const pos = s.lastIndexOf(sep, end - 1);
+            if (pos >= minBreak && pos + 1 > cut) cut = pos + 1;
+          }
+          if (cut > idx) end = cut;
         }
-        chunks.push(s.slice(idx, end).trim());
+        const piece = s.slice(idx, end).trim();
+        if (piece) chunks.push(piece);
         idx = end;
       }
     } else if (buf && buf.length + s.length + 1 > maxLen) {
@@ -164,17 +193,21 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
     speakTimer = null;
     if (seq !== speakSeq) return;
     const requested = String(voiceName || '').trim();
-    if (requested && !/^(normal|default|system|standard|reset|none)$/i.test(requested)) {
+    const containsTamil = hasTamilText(text);
+    if (containsTamil || (requested && !/^(normal|default|system|standard|reset|none)$/i.test(requested))) {
       await waitForVoices(400);
       if (seq !== speakSeq) return;
     }
 
-    const chunks = splitSpeechChunks(text, 340);
+    const chunks = splitSpeechChunks(text, 120);
     if (!chunks.length) {
       if (onEnd) onEnd();
       return;
     }
-    const voice = pickSpeechVoice(requested);
+    const voice = containsTamil ? pickTamilVoice(requested) : pickSpeechVoice(requested);
+    if (containsTamil && !voice) {
+      console.warn('[Sigma TTS] No Tamil voice installed (lang ta*); setting utterance.lang = "ta-IN".');
+    }
     let done = false;
     let watchdog = null;
     let resumeTimer = null;
@@ -188,10 +221,11 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
     };
     watchdog = setTimeout(() => finish(onEnd), Math.max(6000, Math.min(40000, text.length * 130)));
     resumeTimer = setInterval(() => {
-      if (!done && 'speechSynthesis' in window && window.speechSynthesis.paused) {
+      if (done || seq !== speakSeq || !('speechSynthesis' in window)) return;
+      if (window.speechSynthesis.speaking || window.speechSynthesis.paused) {
         try { window.speechSynthesis.resume(); } catch {}
       }
-    }, 3500);
+    }, 1000);
 
     const speakNext = (idx) => {
       if (done || seq !== speakSeq) return;
@@ -200,7 +234,10 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
         return;
       }
       const utterance = new SpeechSynthesisUtterance(chunks[idx]);
-      if (voice) {
+      if (containsTamil) {
+        if (voice) utterance.voice = voice;
+        utterance.lang = 'ta-IN';
+      } else if (voice) {
         utterance.voice = voice;
         if (voice.lang) utterance.lang = voice.lang;
       }
@@ -212,7 +249,11 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
         }
       };
       utterance.onend = () => speakNext(idx + 1);
-      utterance.onerror = () => finish(onError || onEnd);
+      utterance.onerror = (ev) => {
+        console.warn('[Sigma TTS] Utterance error on chunk', idx, ev?.error || ev);
+        if (done || seq !== speakSeq) return;
+        speakNext(idx + 1);
+      };
       window.speechSynthesis.speak(utterance);
     };
     speakNext(0);

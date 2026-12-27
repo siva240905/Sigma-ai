@@ -13,6 +13,8 @@ const contactsBtn = document.getElementById('contactsBtn');
 const contactsFileInput = document.getElementById('contactsFileInput');
 const modeBtn = document.getElementById('modeBtn');
 const lockBtn = document.getElementById('lockBtn');
+const brainSelect = document.getElementById('brainSelect');
+const brainBadge = document.getElementById('brainBadge');
 const pinGate = document.getElementById('pinGate');
 const pinForm = document.getElementById('pinForm');
 const pinInput = document.getElementById('pinInput');
@@ -71,6 +73,25 @@ function updateModeUi() {
   });
 }
 
+function updateBrainUi({ brainMode, brainUsed, brainModel } = {}) {
+  if (brainSelect && typeof brainMode === 'string' && ['auto', 'gemini', 'ollama'].includes(brainMode)) {
+    brainSelect.value = brainMode;
+  }
+  if (!brainBadge) return;
+  brainBadge.classList.remove('gemini', 'ollama');
+  if (brainUsed === 'gemini') {
+    brainBadge.textContent = `ANSWERED BY: GEMINI${brainModel ? ` (${brainModel})` : ''}`;
+    brainBadge.classList.add('gemini');
+  } else if (brainUsed === 'ollama') {
+    brainBadge.textContent = `ANSWERED BY: OLLAMA${brainModel ? ` (${brainModel})` : ' (qwen2.5:1.5b)'}`;
+    brainBadge.classList.add('ollama');
+  } else if (brainUsed === 'local') {
+    brainBadge.textContent = `ANSWERED BY: LOCAL CORE (BRAIN: ${(brainSelect?.value || 'auto').toUpperCase()})`;
+  } else if (brainSelect) {
+    brainBadge.textContent = `BRAIN: ${brainSelect.value.toUpperCase()}`;
+  }
+}
+
 function speak(text) {
   if (!ttsOn || (!hasElevenLabsVoice && !('speechSynthesis' in window))) return;
   speakWithVoice({
@@ -112,6 +133,11 @@ async function sendCommand(text) {
       localStorage.setItem('sigma_voice_name', voiceName);
     }
     if (typeof res.hasElevenLabsVoice === 'boolean') hasElevenLabsVoice = res.hasElevenLabsVoice;
+    if (res.settingsChanged?.brainMode) {
+      updateBrainUi({ brainMode: res.settingsChanged.brainMode, brainUsed: res.brainUsed, brainModel: res.brainModel });
+    } else {
+      updateBrainUi({ brainMode: res.brainMode, brainUsed: res.brainUsed, brainModel: res.brainModel });
+    }
     replyBox.textContent = res.reply;
     if (res.phoneAction?.type !== 'play_song') speak(res.reply);
     if (res.phoneAction) handlePcAction(res.phoneAction, { fromSelf: true });
@@ -619,6 +645,7 @@ pinForm.addEventListener('submit', async (e) => {
         localStorage.setItem('sigma_voice_name', voiceName);
       }
       if (typeof s.hasElevenLabsVoice === 'boolean') hasElevenLabsVoice = s.hasElevenLabsVoice;
+      if (s.brainMode) updateBrainUi({ brainMode: s.brainMode });
     } catch {}
     connectPhoneBridge();
   } catch (err) {
@@ -633,6 +660,7 @@ async function initPhoneSession() {
       voiceName = s.voiceName;
       localStorage.setItem('sigma_voice_name', voiceName);
     }
+    if (s.brainMode) updateBrainUi({ brainMode: s.brainMode });
     connectPhoneBridge();
   } catch (err) {
     if (err.message !== 'PIN required') {
@@ -640,6 +668,23 @@ async function initPhoneSession() {
       setTimeout(initPhoneSession, 3000);
     }
   }
+}
+
+if (brainSelect) {
+  brainSelect.addEventListener('change', async () => {
+    const brainMode = brainSelect.value;
+    updateBrainUi({ brainMode });
+    try {
+      const updated = await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ brainMode })
+      });
+      updateBrainUi({ brainMode: updated.brainMode || brainMode });
+      replyBox.textContent = `Brain switched to ${String(updated.brainMode || brainMode).toUpperCase()}.`;
+    } catch (err) {
+      replyBox.textContent = `Could not save brain setting: ${err.message}`;
+    }
+  });
 }
 
 (async function boot() {
