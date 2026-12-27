@@ -144,8 +144,8 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
       `${a.replace(/[oO]/g, '0')}:${b.replace(/[oO]/g, '0').replace(/[lI]/g, '1')}`
     );
   const combinedText = [texts.join(' | '), normOcr].filter(Boolean).join(' | ');
-  // Call timer starts at 00:00 / 00:01.. (strictly not hh:mm AM/PM chat message times)
-  const timerMatch = combinedText.match(/(?:^|[\s|])(0\d:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
+  // Call timer starts at 00:00 / 00:01.. (00..02 mins during connect window; ignores 09:46 / AM/PM chat times)
+  const timerMatch = combinedText.match(/(?:^|[\s|])(0[0-2]:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
   const hasTimer = Boolean(timerMatch);
   const endBtn = buttons.find((b) => /\b(?:end\s*call|leave\s*call|hang\s*up|end)\b/i.test(b.name));
   const hasCallUiControls = Boolean(
@@ -320,25 +320,32 @@ async function runWhatsAppPython(args, timeoutMs = 45000) {
 
 async function speakTextIntoCall(text) {
   const settings = getSettings();
+  console.log('[WhatsApp Call] Speaking into call:', text);
   if (deps.synthesizeSpeechToFile) {
     let audioPath = null;
     try {
       audioPath = await deps.synthesizeSpeechToFile(text, settings.voiceName || '');
+      console.log('[WhatsApp Call] Synthesized file:', audioPath || 'null');
       if (audioPath && fs.existsSync(audioPath)) {
         const { stdout } = await runWhatsAppPython(['--mode', 'speak_wav', '--wav', audioPath], 45000);
         const res = JSON.parse(String(stdout || '{}').trim() || '{}');
-        if (res.ok) return true;
+        console.log('[WhatsApp Call] Playback result:', res);
+        if (res.ok) return { ok: true, usedVirtualCable: Array.isArray(res.vcables) && res.vcables.length > 0 };
       }
-    } catch {} finally {
+    } catch (err) {
+      console.warn('[WhatsApp Call] Audio speak error:', err?.message || err);
+    } finally {
       if (audioPath) {
         try { fs.unlinkSync(audioPath); } catch {}
       }
     }
   }
   if (deps.speakFallback) {
-    return deps.speakFallback(text, settings.voiceName || '');
+    const ok = await deps.speakFallback(text, settings.voiceName || '').catch(() => false);
+    console.log('[WhatsApp Call] Fallback speaker result:', ok);
+    return { ok: Boolean(ok), usedVirtualCable: false };
   }
-  return false;
+  return { ok: false, usedVirtualCable: false };
 }
 
 async function listenForCallReply(timeoutSec = 7.5) {
@@ -465,7 +472,7 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
       ocr: ocrText.replace(/\s+/g, ' ').trim().slice(0, 90)
     });
 
-    if (st.status === 'connected') {
+    if (st.status === 'connected' && (sawRingingUi || st.hasCallUiControls || Boolean(uia.callWinBounds))) {
       connected = true;
       break;
     }
@@ -513,7 +520,7 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
     relayMessage
   });
   if (taskId) updateTask(taskId, { status: 'Working', progress: 70, currentAction: `Speaking message to ${displayName}...` });
-  await speakTextIntoCall(spokenMsg);
+  const speakRes = await speakTextIntoCall(spokenMsg);
 
   // Step 4: Listen for recipient's reply
   let replyText = '';
@@ -531,9 +538,13 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
   if (taskId) updateTask(taskId, { status: 'Working', progress: 96, currentAction: 'Ending WhatsApp call...' });
   await hangUpWhatsAppCall(displayName).catch(() => {});
 
+  const micHint =
+    !speakRes?.usedVirtualCable
+      ? ' Note: Install VB-Audio Virtual Cable (CABLE Input) or turn on Stereo Mix + set it as WhatsApp Microphone if the caller cannot hear speaker audio due to Windows echo cancellation.'
+      : '';
   const summary = relayMessage
-    ? `Message relayed to ${displayName}, ${settings.userName}.${replyText ? ` ${displayName} replied: "${replyText}".` : ''}`
-    : `Completed WhatsApp call with ${displayName}, ${settings.userName}.`;
+    ? `Message relayed to ${displayName}, ${settings.userName}.${replyText ? ` ${displayName} replied: "${replyText}".` : ''}${micHint}`
+    : `Completed WhatsApp call with ${displayName}, ${settings.userName}.${micHint}`;
 
   if (taskId) {
     completeTask(taskId, { reply: summary, verified: true, currentAction: 'Message relayed' });

@@ -34,7 +34,7 @@ $foundWins = 0
 $safeHint = ($TargetHint -replace '[^a-zA-Z0-9 _-]', '').Trim()
 
 foreach ($w in $wins) {
-  $wn = ([string]$w.Current.Name).Trim()
+  $wn = (([string]$w.Current.Name) -replace '[\x00-\x1f]', ' ').Trim()
   $wp = [int]$w.Current.ProcessId
   $matchTitle = ($wn -match 'WhatsApp|Voice call|Video call')
   if ($safeHint -and $wn -match [regex]::Escape($safeHint)) { $matchTitle = $true }
@@ -57,7 +57,7 @@ foreach ($w in $wins) {
   $lim = [Math]::Min($all.Count, 400)
   for ($i = 0; $i -lt $lim; $i++) {
     $el = $all.Item($i)
-    $nm = ([string]$el.Current.Name).Trim()
+    $nm = (([string]$el.Current.Name) -replace '[\x00-\x1f]', ' ').Trim()
     if (-not $nm) { continue }
     $ct = $el.Current.ControlType.ProgrammaticName
     if ($ct -eq 'ControlType.Button') {
