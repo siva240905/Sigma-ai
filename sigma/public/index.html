@@ -1,20 +1,81 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SIGMA</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>Sigma UI — Pill Mode</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-  <link rel="stylesheet" href="/orb.css" />
+  <link rel="stylesheet" href="/orb.css?v=10" />
 </head>
 <body>
-  <main class="orb-stage">
-    <button id="orbTriggerBtn" class="orb-trigger">
-      <canvas id="orbCanvas" width="380" height="56"></canvas>
-      <span id="orbLabel" class="orb-label"></span>
-    </button>
-  </main>
+  <div class="shell">
+    <div class="toprow">
+      <div>
+        <div class="name"><b>Σ</b> SIGMA</div>
+        <div class="sub">Pill Mode · light &amp; lag-free</div>
+      </div>
+    </div>
 
-  <script type="module" src="/orb.js?v=9"></script>
+    <div class="desktop">
+      <button class="sigma-pill" id="sigmaPill" type="button" data-state="idle" aria-label="Sigma pill — tap to talk">
+        <span class="pill-sigma" aria-hidden="true">Σ</span>
+        <span class="pill-clock" id="pillClock">-- -- · --:-- --</span>
+        <span class="pill-wave" aria-hidden="true">
+          <i style="--d:0.00s"></i><i style="--d:0.07s"></i><i style="--d:0.14s"></i><i style="--d:0.21s"></i><i style="--d:0.28s"></i><i style="--d:0.35s"></i><i style="--d:0.42s"></i><i style="--d:0.49s"></i><i style="--d:0.56s"></i><i style="--d:0.63s"></i><i style="--d:0.70s"></i><i style="--d:0.77s"></i><i style="--d:0.84s"></i>
+        </span>
+        <span class="pill-battery">
+          <span class="batt-shell" aria-hidden="true"><span class="batt-fill" id="pillBattFill" style="width: 100%;"></span></span>
+          <span id="pillBattText">--</span>
+        </span>
+        <span class="pill-live" id="pillLive" aria-live="polite">கேக்குறேன்… பேசுங்க bro</span>
+      </button>
+      <div class="state-label" id="stateLabel">Idle · tap the pill to talk</div>
+    </div>
+
+    <p class="reply" id="replyLine">Vanakkam. Naan ready. Enna vishayam?</p>
+
+    <div class="talk-row">
+      <button class="talk" id="talkBtn" type="button">🎙️ Talk to Sigma</button>
+    </div>
+
+    <form class="command" id="commandForm">
+      <input type="text" id="commandInput" placeholder="Type a command… e.g. enna time ippo?" autocomplete="off" aria-label="Type a command" />
+      <button type="submit">Send ➤</button>
+    </form>
+
+    <details id="chatDetails">
+      <summary>Conversation</summary>
+      <div class="details-body">
+        <div class="chat" id="chat"></div>
+      </div>
+    </details>
+
+    <details>
+      <summary>Settings</summary>
+      <div class="details-body">
+        <label class="field">
+          <span>Listening language</span>
+          <select id="langSelect">
+            <option value="ta-IN" selected>Tamil · ta-IN</option>
+            <option value="en-IN">English (India) · en-IN</option>
+          </select>
+        </label>
+        <div class="swatches" id="swatches">
+          <span class="lbl">Accent</span>
+          <button class="swatch" type="button" data-accent="#22d3ee" style="background:#22d3ee" aria-label="Cyan" aria-pressed="true"></button>
+          <button class="swatch" type="button" data-accent="#a78bfa" style="background:#a78bfa" aria-label="Violet" aria-pressed="false"></button>
+          <button class="swatch" type="button" data-accent="#fbbf24" style="background:#fbbf24" aria-label="Amber" aria-pressed="false"></button>
+          <button class="swatch" type="button" data-accent="#34d399" style="background:#34d399" aria-label="Green" aria-pressed="false"></button>
+          <button class="swatch" type="button" data-accent="#fb7185" style="background:#fb7185" aria-label="Rose" aria-pressed="false"></button>
+        </div>
+        <p class="hint">Tamil listening works best in Chrome / Edge with the mic allowed. No canvas, no blur — verum CSS animation dhaan, 8&nbsp;GB laptop-layum lag aagadhu.</p>
+      </div>
+    </details>
+
+    <footer>SIGMA PILL · 600 × 56 · RADIUS 999PX · #000 · GLOWING Σ</footer>
+  </div>
+
+  <script type="module" src="/orb.js?v=10"></script>
 </body>
 </html>

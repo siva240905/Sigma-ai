@@ -64,9 +64,20 @@ AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 IDC_HAND = 32649
 
-PILL_W = 384
-PILL_H = 52
-SCALE = 2  # 2x supersampling for crisp anti-aliased pill & battery graphics
+PILL_W = 460
+PILL_H_BASE = 54
+PILL_H = 92  # Maximum layered bitmap height; transparent bottom pixels pass clicks through
+SCALE = 2    # 2x supersampling for crisp anti-aliased pill & battery graphics
+
+
+def parse_hex_rgb(hex_color, default=(34, 211, 238)):
+    s = str(hex_color or '').strip().lstrip('#')
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except Exception:
+            pass
+    return default
 
 
 class POINT(ctypes.Structure):
@@ -285,7 +296,9 @@ class SiriOrbApp:
         self.drag_start_win = (0, 0)
         self.cmd_queue = queue.Queue()
         self.font = load_pill_font(15 * SCALE)
+        self.sigma_font = load_pill_font(19 * SCALE)
         self.transcript_font = load_pill_font(13 * SCALE, prefer_tamil=True)
+        self.accent_rgb = (34, 211, 238)
         self.transcript = ''
         self.last_battery = 100
         self.last_charging = False
@@ -423,90 +436,56 @@ class SiriOrbApp:
             self.last_battery_check = now_s
 
         clock_str = format_pill_clock()
-        idle_key = (self.state, clock_str, self.last_battery)
+        idle_key = (self.state, clock_str, self.last_battery, self.accent_rgb)
         if not force and self.state == 'idle' and self.last_idle_key == idle_key:
             return
         self.last_idle_key = idle_key
 
         w, h = PILL_W * SCALE, PILL_H * SCALE
+        cur_h = (PILL_H if self.state == 'listening' else PILL_H_BASE) * SCALE
         pad = 4 * SCALE
-        pill_rect = (pad, pad, w - pad, h - pad)
-        radius = (h - pad * 2) // 2
+        pill_rect = (pad, pad, w - pad, cur_h - pad)
+        radius = (PILL_H_BASE * SCALE - pad * 2) // 2
 
         img = Image.new('RGBA', (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
 
         active = self.state != 'idle'
         pulse = 0.55 + 0.45 * math.sin(self.phase) if active else 0.0
+        ar, ag, ab = self.accent_rgb
         border_col = (
-            (245, 245, 245, int(140 + pulse * 100))
-            if active
-            else (96, 102, 110, 130)
+            (ar, ag, ab, int(135 + pulse * 105))
+            if self.state == 'listening'
+            else ((245, 245, 245, int(125 + pulse * 95)) if active else (74, 82, 92, 120))
         )
 
-        # Matte black dynamic pill (#080808) with subtle thin outline
+        # Pure #000 pill capsule matching Sigma Pill Mode design
         d.rounded_rectangle(
             pill_rect,
             radius=radius,
-            fill=(8, 8, 8, 252),
+            fill=(0, 0, 0, 252),
             outline=border_col,
             width=max(2, int(1.3 * SCALE)),
         )
 
-        cy = h // 2
-        if self.state == 'listening' and self.transcript:
-            dot_r = 4 * SCALE
-            dot_cx = pad + 18 * SCALE
-            d.ellipse(
-                (dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r),
-                fill=(103, 232, 249, 255),
-            )
-            max_text_w = w - (dot_cx + 12 * SCALE) - (pad + 54 * SCALE)
-            txt = self.transcript
-            # Keep tail of live transcript visible as user continues speaking
-            while len(txt) > 1:
-                tb = d.textbbox((0, 0), txt, font=self.transcript_font)
-                if (tb[2] - tb[0]) <= max_text_w:
-                    break
-                txt = txt[1:]
-            if txt != self.transcript:
-                txt = '...' + txt.lstrip()
-            d.text((dot_cx + 12 * SCALE, cy), txt, font=self.transcript_font, fill=(245, 245, 245, 255), anchor='lm')
+        cy = (PILL_H_BASE * SCALE) // 2
+        sigma_x = pad + 18 * SCALE
+        sigma_alpha = int(205 + 50 * pulse) if active else 255
+        # Soft accent glow halo behind Σ + crisp foreground Σ
+        d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, 95), anchor='lm')
+        d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, sigma_alpha), anchor='lm')
+        sigma_box = d.textbbox((sigma_x, cy), '\u03A3', font=self.sigma_font, anchor='lm')
 
-            mini_weights = [0.35, 0.72, 1.0, 0.65, 0.4]
-            m_bar_w = max(2, int(2.2 * SCALE))
-            m_gap = int(3.0 * SCALE)
-            m_total = len(mini_weights) * m_bar_w + (len(mini_weights) - 1) * m_gap
-            mx0 = w - pad - 16 * SCALE - m_total
-            m_max_h = 18 * SCALE
-            for idx, wt_base in enumerate(mini_weights):
-                mod = 0.5 + 0.55 * abs(math.sin(self.phase * 1.55 + idx * 0.7))
-                amp = min(1.0, max(0.2, wt_base * mod + 0.1))
-                bh = max(m_bar_w, int(round(m_max_h * amp)))
-                bx0 = mx0 + idx * (m_bar_w + m_gap)
-                by0 = cy - bh // 2
-                d.rounded_rectangle(
-                    (bx0, by0, bx0 + m_bar_w, by0 + bh),
-                    radius=m_bar_w // 2,
-                    fill=(245, 245, 245, 245),
-                )
-
-            final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
-            raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
-            ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
-            self._blit_layered()
-            return
-
-        left_x = pad + 18 * SCALE
-        d.text((left_x, cy), clock_str, font=self.font, fill=(245, 245, 245, 255), anchor='lm')
+        left_x = sigma_box[2] + 12 * SCALE
+        d.text((left_x, cy), clock_str, font=self.font, fill=(255, 255, 255, 255), anchor='lm')
         clk_box = d.textbbox((left_x, cy), clock_str, font=self.font, anchor='lm')
 
-        # Right side: outlined horizontal rounded battery + numeric percentage (e.g., 39)
+        # Right side: outlined horizontal rounded battery + numeric percentage
         pct_text = str(self.last_battery)
         right_edge = w - pad - 18 * SCALE
         bbox = d.textbbox((0, 0), pct_text, font=self.font)
         pct_w = max(1, bbox[2] - bbox[0])
-        d.text((right_edge, cy), pct_text, font=self.font, fill=(245, 245, 245, 255), anchor='rm')
+        d.text((right_edge, cy), pct_text, font=self.font, fill=(255, 255, 255, 255), anchor='rm')
 
         bat_w = 24 * SCALE
         bat_h = 13 * SCALE
@@ -515,30 +494,27 @@ class SiriOrbApp:
         bat_y0 = cy - bat_h // 2
         bat_y1 = bat_y0 + bat_h
 
-        # Outlined battery track matching reference
         d.rounded_rectangle(
             (bat_x0, bat_y0, bat_x1, bat_y1),
             radius=3 * SCALE,
-            fill=(20, 22, 25, 235),
+            fill=(16, 18, 22, 235),
         )
 
-        # Clipped solid silver-white fill proportional to battery level
         fill_w = max(3 * SCALE, int(round(bat_w * (self.last_battery / 100.0))))
         fill_layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
         fd = ImageDraw.Draw(fill_layer)
-        fd.rectangle((bat_x0, bat_y0, bat_x0 + fill_w, bat_y1), fill=(245, 245, 245, 255))
+        fd.rectangle((bat_x0, bat_y0, bat_x0 + fill_w, bat_y1), fill=(255, 255, 255, 255))
 
         bat_mask = Image.new('L', (w, h), 0)
         md = ImageDraw.Draw(bat_mask)
         md.rounded_rectangle((bat_x0, bat_y0, bat_x1, bat_y1), radius=3 * SCALE, fill=255)
         img = Image.alpha_composite(img, Image.composite(fill_layer, Image.new('RGBA', (w, h), (0, 0, 0, 0)), bat_mask))
 
-        # Crisp battery shell border & positive terminal nub
         d2 = ImageDraw.Draw(img)
         d2.rounded_rectangle(
             (bat_x0, bat_y0, bat_x1, bat_y1),
             radius=3 * SCALE,
-            outline=(122, 128, 136, 220),
+            outline=(255, 255, 255, 190),
             width=max(2, int(1.1 * SCALE)),
         )
         nub_w = 2 * SCALE
@@ -548,15 +524,14 @@ class SiriOrbApp:
         d2.rounded_rectangle(
             (nub_x0, nub_y0, nub_x0 + nub_w, nub_y0 + nub_h),
             radius=1 * SCALE,
-            fill=(130, 134, 142, 220),
+            fill=(255, 255, 255, 190),
         )
 
-        # Middle audio waveform equalizer between clock & battery
-        # Static silhouette matches the double-peak symmetric reference shape; animates when active
-        wave_weights = [0.16, 0.24, 0.16, 0.42, 0.78, 1.00, 0.56, 0.34, 0.22, 0.48, 0.92, 0.72, 0.42, 0.24, 0.16]
+        # Middle 13-bar waveform equalizer matching .pill-wave
+        wave_weights = [0.24, 0.36, 0.56, 0.82, 1.00, 0.72, 0.44, 0.72, 1.00, 0.82, 0.56, 0.36, 0.24]
         n_bars = len(wave_weights)
-        bar_w = max(2, int(2.2 * SCALE))
-        bar_gap = int(3.2 * SCALE)
+        bar_w = max(2, int(2.6 * SCALE))
+        bar_gap = int(3.0 * SCALE)
         total_wave_w = n_bars * bar_w + (n_bars - 1) * bar_gap
         wave_space_left = clk_box[2] + 10 * SCALE
         wave_space_right = bat_x0 - 10 * SCALE
@@ -565,16 +540,20 @@ class SiriOrbApp:
 
         for idx, wt_base in enumerate(wave_weights):
             if self.state == 'listening':
-                mod = 0.55 + 0.55 * abs(math.sin(self.phase * 1.45 + idx * 0.55))
-                amp = min(1.0, max(0.16, wt_base * mod + 0.12))
+                mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.65 + idx * 0.58))
+                amp = min(1.0, max(0.22, wt_base * mod + 0.14))
+                bar_col = (ar, ag, ab, 255)
             elif self.state == 'speaking':
-                mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.85 + idx * 0.72))
-                amp = min(1.0, max(0.16, wt_base * mod + 0.15))
+                mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.45 + idx * 0.68))
+                amp = min(1.0, max(0.22, wt_base * mod + 0.12))
+                bar_col = (255, 255, 255, 255)
             elif self.state == 'thinking':
-                ripple = 0.35 + 0.65 * max(0.0, math.sin(self.phase * 1.9 - idx * 0.5))
-                amp = min(1.0, max(0.16, 0.22 + 0.78 * ripple * wt_base))
+                ripple = 0.35 + 0.65 * max(0.0, math.sin(self.phase * 1.5 - idx * 0.5))
+                amp = min(1.0, max(0.22, 0.24 + 0.76 * ripple * wt_base))
+                bar_col = (255, 255, 255, 195)
             else:
-                amp = wt_base
+                amp = wt_base * 0.65
+                bar_col = (255, 255, 255, 240)
 
             bh = max(bar_w, int(round(max_bar_h * amp)))
             bx0 = wave_x0 + idx * (bar_w + bar_gap)
@@ -582,13 +561,29 @@ class SiriOrbApp:
             d2.rounded_rectangle(
                 (bx0, by0, bx0 + bar_w, by0 + bh),
                 radius=bar_w // 2,
-                fill=(245, 245, 245, 250 if active else 235),
+                fill=bar_col,
             )
+
+        # Expandable row 2 (.pill-live) when listening
+        if self.state == 'listening':
+            live_text = self.transcript or 'கேக்குறேன்… பேசுங்க bro'
+            live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
+            max_text_w = w - 2 * pad - 44 * SCALE
+            txt = live_text
+            while len(txt) > 1:
+                tb = d2.textbbox((0, 0), txt, font=self.transcript_font)
+                if (tb[2] - tb[0]) <= max_text_w:
+                    break
+                txt = txt[1:]
+            if txt != live_text:
+                txt = '...' + txt.lstrip()
+            d2.text((w // 2, live_cy), txt, font=self.transcript_font, fill=(223, 244, 255, 255), anchor='mm')
 
         final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
         ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
         self._blit_layered()
+        return
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_SETCURSOR:
@@ -682,6 +677,8 @@ class SiriOrbApp:
         if op == 'show':
             if cmd.get('port'):
                 self.port = int(cmd['port'])
+            if cmd.get('accent'):
+                self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             self.topmost = bool(cmd.get('topmost', True))
             self.visible = True
             user32.ShowWindow(self.hwnd, SW_SHOWNA)
@@ -721,6 +718,8 @@ class SiriOrbApp:
             st = str(cmd.get('state', 'idle')).lower()
             if st in ('idle', 'listening', 'thinking', 'speaking'):
                 self.state = st
+            if cmd.get('accent'):
+                self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             if 'transcript' in cmd:
                 self.transcript = str(cmd.get('transcript') or '').strip()
             if self.state != 'listening':

@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   geminiModel: 'gemini-3.1-flash-lite',
   ttsEnabled: true,
   speechLang: 'ta-IN',
+  accentColor: '#22d3ee',
   voiceName: '',
   elevenLabsApiKey: '',
   elevenLabsVoiceId: '',

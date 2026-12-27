@@ -1,4 +1,3 @@
-import { mountHoloOrb } from '/orb-widget.js';
 import { cancelSpeech, initVoices, speakWithVoice } from '/tts-voice.js';
 
 window.addEventListener('error', (e) => {
@@ -9,15 +8,24 @@ window.addEventListener('error', (e) => {
   }).catch(() => {});
 });
 
-const orbCanvas = document.getElementById('orbCanvas');
-const orbTriggerBtn = document.getElementById('orbTriggerBtn');
-const orbLabel = document.getElementById('orbLabel');
-
-const orb = mountHoloOrb(orbCanvas);
+const sigmaPill = document.getElementById('sigmaPill');
+const pillClock = document.getElementById('pillClock');
+const pillBattFill = document.getElementById('pillBattFill');
+const pillBattText = document.getElementById('pillBattText');
+const pillLive = document.getElementById('pillLive');
+const stateLabel = document.getElementById('stateLabel');
+const replyLine = document.getElementById('replyLine');
+const talkBtn = document.getElementById('talkBtn');
+const commandForm = document.getElementById('commandForm');
+const commandInput = document.getElementById('commandInput');
+const chatEl = document.getElementById('chat');
+const langSelect = document.getElementById('langSelect');
+const swatchesEl = document.getElementById('swatches');
 
 let settings = {
   userName: 'Sir',
   speechLang: 'ta-IN',
+  accentColor: '#22d3ee',
   ttsEnabled: true,
   voiceName: '',
   hasElevenLabsVoice: false,
@@ -109,16 +117,15 @@ function getLiveCommandTranscript() {
     .trim();
 }
 
+function defaultLivePrompt() {
+  return getSpeechLang().startsWith('ta') ? 'கேக்குறேன்… பேசுங்க bro' : 'Listening… speak now';
+}
+
 function updateLiveTranscript(text, { force = false } = {}) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (clean && (activeMode === 'command' || desiredMode === 'command')) {
-    orbLabel.textContent = clean;
-    orbLabel.classList.add('has-transcript');
-  } else {
-    orbLabel.classList.remove('has-transcript');
-    if (activeMode !== 'command' && desiredMode !== 'command') {
-      orbLabel.textContent = idleLabel();
-    }
+  if (pillLive) {
+    pillLive.textContent = clean || defaultLivePrompt();
+    pillLive.classList.toggle('has-transcript', Boolean(clean));
   }
   const now = Date.now();
   if (!force && clean === lastReportedTranscript && now - lastTranscriptSentAt < 250) return;
@@ -289,16 +296,107 @@ function getTimeGreeting(name = settings.userName) {
   return `${wish}, ${name || 'Sir'}.`;
 }
 
-// Position Orb window cleanly only when opened directly (not hidden bridge)
-if (!isBridgeMode) {
-  try {
-    const w = 420;
-    const h = 104;
-    window.resizeTo(w, h);
-    window.moveTo(Math.max(0, Math.round((screen.availWidth - w) / 2)), 14);
-  } catch {}
-} else {
+if (isBridgeMode) {
   document.body.classList.add('is-hidden');
+}
+
+function tickPillClock() {
+  if (!pillClock) return;
+  const d = new Date();
+  pillClock.textContent =
+    d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }) +
+    ' · ' +
+    d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true }).toUpperCase();
+}
+
+function initPillClockAndBattery() {
+  tickPillClock();
+  setInterval(tickPillClock, 1000);
+  if (navigator.getBattery) {
+    navigator
+      .getBattery()
+      .then((b) => {
+        const upd = () => {
+          const pct = Math.round(b.level * 100);
+          if (pillBattText) pillBattText.textContent = String(pct);
+          if (pillBattFill) pillBattFill.style.width = `${pct}%`;
+        };
+        upd();
+        b.addEventListener('levelchange', upd);
+        b.addEventListener('chargingchange', upd);
+      })
+      .catch(() => {});
+  } else {
+    api('/api/telemetry')
+      .then((t) => {
+        const pct = Number(t?.batteryPercent ?? t?.battery?.percent);
+        if (Number.isFinite(pct) && pct >= 0) {
+          if (pillBattText) pillBattText.textContent = String(Math.round(pct));
+          if (pillBattFill) pillBattFill.style.width = `${Math.round(pct)}%`;
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function applyAccentAndLangUi() {
+  const accent = /^#[0-9a-f]{6}$/i.test(String(settings.accentColor || '')) ? settings.accentColor : '#22d3ee';
+  document.documentElement.style.setProperty('--accent', accent);
+  if (swatchesEl) {
+    swatchesEl.querySelectorAll('.swatch').forEach((btn) => {
+      const pressed = String(btn.getAttribute('data-accent') || '').toLowerCase() === accent.toLowerCase();
+      btn.setAttribute('aria-pressed', String(pressed));
+    });
+  }
+  const speechLang = getSpeechLang();
+  if (langSelect) {
+    if (![...langSelect.options].some((o) => o.value === speechLang)) {
+      const opt = document.createElement('option');
+      opt.value = speechLang;
+      opt.textContent = speechLang;
+      langSelect.appendChild(opt);
+    }
+    langSelect.value = speechLang;
+  }
+}
+
+function setReplyText(text) {
+  if (replyLine && text) replyLine.textContent = String(text);
+}
+
+function renderConversationMessages(messages) {
+  if (!chatEl) return;
+  chatEl.innerHTML = '';
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) {
+    appendChatBubble('sigma', `Vanakkam ${settings.userName || 'Sir'}. Naan ready. Enna vishayam?`);
+    return;
+  }
+  for (const m of list.slice(-30)) {
+    appendChatBubble(m.role === 'user' ? 'you' : 'sigma', m.text || '');
+  }
+}
+
+function appendChatBubble(who, text) {
+  if (!chatEl || !text) return;
+  const div = document.createElement('div');
+  div.className = `msg ${who === 'you' ? 'you' : 'sigma'}`;
+  const tag = document.createElement('span');
+  tag.className = 'who';
+  tag.textContent = who === 'you' ? String(settings.userName || 'YOU').toUpperCase() : 'SIGMA';
+  div.appendChild(tag);
+  div.appendChild(document.createTextNode(String(text)));
+  chatEl.appendChild(div);
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+async function refreshConversationHistory() {
+  try {
+    const data = await api('/api/conversations');
+    if (Array.isArray(data?.messages)) {
+      renderConversationMessages(data.messages);
+    }
+  } catch {}
 }
 
 async function api(url, options = {}) {
@@ -317,12 +415,24 @@ function postOrbTelemetry(patch = {}) {
 }
 
 function setOrbState(state, text) {
-  orb.setState(state);
-  orbTriggerBtn.classList.remove('listening', 'thinking', 'speaking');
-  if (state !== 'idle') orbTriggerBtn.classList.add(state);
-  orbLabel.textContent = text || idleLabel();
-  if (state !== 'listening') {
-    orbLabel.classList.remove('has-transcript');
+  if (sigmaPill) sigmaPill.dataset.state = state;
+  if (stateLabel) {
+    const labels = {
+      idle: screenShareActive ? 'Idle · screen sharing active' : 'Idle · tap the pill to talk',
+      listening: getSpeechLang().startsWith('ta') ? 'Listening · Tamil live text' : 'Listening · live text',
+      thinking: 'Thinking…',
+      speaking: 'Speaking…'
+    };
+    stateLabel.textContent = text === 'NO VOICE' || text === 'MIC BLOCKED' || text === 'NO MIC' || text === 'OFFLINE'
+      ? text
+      : labels[state] || labels.idle;
+  }
+  if (talkBtn) {
+    talkBtn.classList.toggle('live', state === 'listening');
+    talkBtn.textContent = state === 'listening' ? '⏹ Stop' : '🎙️ Talk to Sigma';
+  }
+  if (state === 'listening' && pillLive && !pillLive.textContent.trim()) {
+    pillLive.textContent = defaultLivePrompt();
   }
   if (state !== lastPostedSiriState) {
     lastPostedSiriState = state;
@@ -428,6 +538,8 @@ async function runCommand(text) {
   const cmd = text.trim();
   if (!cmd) return;
   desiredMode = 'idle';
+  appendChatBubble('you', cmd);
+  setReplyText(`> ${cmd}`);
   if (isBridgeMode) {
     setWaitingForServer(true);
     isSpeaking = true;
@@ -445,8 +557,13 @@ async function runCommand(text) {
     if (res.settingsChanged && typeof res.settingsChanged === 'object') {
       Object.assign(settings, res.settingsChanged);
       applyRecognitionLang();
+      applyAccentAndLangUi();
     }
     const spoken = res.spokenReply || res.reply;
+    if (res.reply) {
+      appendChatBubble('sigma', res.reply);
+      setReplyText(res.reply);
+    }
     if (isBridgeMode) {
       continuousVoiceActive = Boolean(res.continueListening && !res.shutdownSigma);
       continuousNoSpeechRetries = 0;
@@ -487,6 +604,7 @@ async function runCommand(text) {
     setWaitingForServer(false);
     isSpeaking = false;
     setOrbState('idle', 'OFFLINE');
+    setReplyText('Sigma server is offline. Please start Sigma.');
     if (!isBridgeMode) speak('Sigma server is offline. Please start Sigma.');
   }
 }
@@ -733,6 +851,11 @@ function initVoice() {
       wakeBlocked = true;
       desiredMode = 'idle';
       clearCommandTimer();
+      setReplyText(
+        lastRecognitionError === 'audio-capture'
+          ? 'Microphone kedaikala bro. Mic connect pannunga.'
+          : 'Mic permission illa bro. Browser la mic allow pannitu marubadiyum try pannunga.'
+      );
       setOrbState('idle', lastRecognitionError === 'audio-capture' ? 'NO MIC' : 'MIC BLOCKED');
       return;
     }
@@ -797,11 +920,11 @@ function initVoice() {
     }
     intentionalAbort = false;
 
-    if (!waitingForServerListen && !isSpeaking && !orbTriggerBtn.classList.contains('thinking') && (endedMode === 'command' || orbTriggerBtn.classList.contains('listening'))) {
+    if (!waitingForServerListen && !isSpeaking && sigmaPill?.dataset.state !== 'thinking' && (endedMode === 'command' || sigmaPill?.dataset.state === 'listening')) {
       setOrbState('idle', idleLabel());
     }
 
-    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && !orbTriggerBtn.classList.contains('thinking')) {
+    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && sigmaPill?.dataset.state !== 'thinking') {
       desiredMode = 'wake';
       const backoff = lastRecognitionError === 'network' ? 2000 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
       scheduleModeTransition(backoff);
@@ -842,9 +965,14 @@ function activateVoice() {
     return;
   }
   if (isListening && activeMode === 'command') {
+    const pendingText = getLiveCommandTranscript();
     continuousVoiceActive = false;
     continuousNoSpeechRetries = 0;
     continuousNetworkRetries = 0;
+    if (pendingText) {
+      commitBufferedCommand();
+      return;
+    }
     resetCommandTranscript();
     desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     activeMode = 'idle';
@@ -925,41 +1053,55 @@ async function startClap() {
   }
 }
 
-let suppressNextClick = false;
-let dragState = null;
+sigmaPill?.addEventListener('click', () => activateVoice());
+talkBtn?.addEventListener('click', () => activateVoice());
 
-orbTriggerBtn.addEventListener('mousedown', (e) => {
-  if (e.button !== 0) return;
-  dragState = { sx: e.screenX, sy: e.screenY, moved: false };
-});
-
-window.addEventListener('mousemove', (e) => {
-  if (!dragState) return;
-  const dx = e.screenX - dragState.sx;
-  const dy = e.screenY - dragState.sy;
-  if (!dragState.moved && Math.hypot(dx, dy) > 6) {
-    dragState.moved = true;
-    suppressNextClick = true;
+commandForm?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const cmd = String(commandInput?.value || '').trim();
+  if (!cmd) return;
+  if (commandInput) commandInput.value = '';
+  if (isListening && activeMode === 'command') {
+    continuousVoiceActive = false;
+    resetCommandTranscript();
+    desiredMode = 'idle';
+    activeMode = 'idle';
+    clearCommandTimer();
+    intentionalAbort = true;
+    try { recognition.abort(); } catch {}
   }
-  if (dragState.moved) {
-    try { window.moveBy(dx, dy); } catch {}
-    dragState.sx = e.screenX;
-    dragState.sy = e.screenY;
+  runCommand(cmd);
+});
+
+langSelect?.addEventListener('change', async () => {
+  const speechLang = langSelect.value || 'ta-IN';
+  settings.speechLang = speechLang;
+  applyRecognitionLang();
+  api('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({ speechLang })
+  }).catch(() => {});
+  if (activeMode === 'command' || activeMode === 'wake') {
+    const wasCommand = activeMode === 'command';
+    intentionalAbort = true;
+    try { recognition.abort(); } catch {}
+    if (wasCommand) startCommandListening(80);
   }
 });
 
-window.addEventListener('mouseup', () => {
-  dragState = null;
+swatchesEl?.addEventListener('click', (e) => {
+  const btn = e.target.closest('.swatch');
+  if (!btn) return;
+  const accentColor = btn.getAttribute('data-accent');
+  if (!accentColor) return;
+  settings.accentColor = accentColor;
+  applyAccentAndLangUi();
+  api('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({ accentColor })
+  }).catch(() => {});
 });
 
-orbTriggerBtn.addEventListener('click', (e) => {
-  if (suppressNextClick) {
-    suppressNextClick = false;
-    e.preventDefault();
-    return;
-  }
-  activateVoice();
-});
 document.addEventListener('visibilitychange', () => document.body.classList.toggle('is-hidden', document.hidden));
 
 (async function boot() {
@@ -976,11 +1118,16 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     orbChannel.postMessage({ type: 'claim', id: instanceId });
   }
 
+  initPillClockAndBattery();
   initVoices();
   initVoice();
   settings = await api('/api/settings').catch(() => settings);
   applyRecognitionLang();
-  if (!isBridgeMode) bringOrbFront(false);
+  applyAccentAndLangUi();
+  if (!isBridgeMode) {
+    bringOrbFront(false);
+    refreshConversationHistory();
+  }
   if (settings.clapWakeEnabled) {
     startClap();
   }
@@ -1055,6 +1202,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
         const patch = JSON.parse(ev.data || '{}');
         Object.assign(settings, patch);
         applyRecognitionLang();
+        applyAccentAndLangUi();
         if (settings.clapWakeEnabled && !clapActive) startClap();
         if (!settings.clapWakeEnabled && clapActive) stopClap();
         if (settings.wakeWordEnabled && !wakeBlocked && desiredMode !== 'command') {
@@ -1067,6 +1215,9 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
           try { recognition.abort(); } catch {}
         }
       } catch {}
+    });
+    events.addEventListener('conversation', () => {
+      if (!isBridgeMode) refreshConversationHistory();
     });
     events.addEventListener('replaced', () => {
       events.close();

@@ -429,8 +429,9 @@ export async function runOrbWindowAction(action = 'orb_front', { activate = true
 }
 
 export async function bringOrbToFront({ activate = true, topmost = true, ensureOpen = true, port } = {}) {
-  const activePort = Number(port || getSettings().port || 4242);
-  const siri = await runSiriOrb({ op: 'show', port: activePort, topmost }).catch(() => null);
+  const curSettings = getSettings();
+  const activePort = Number(port || curSettings.port || 4242);
+  const siri = await runSiriOrb({ op: 'show', port: activePort, topmost, accent: curSettings.accentColor || '#22d3ee' }).catch(() => null);
   let bridge = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
   if (!bridge.found && ensureOpen) {
     await openHudInDesktopBrowser(activePort, 'orb', { forceReopen: true });
@@ -452,7 +453,7 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
   const bridgeUrl = `${baseUrl}?bridge=1`;
   const browser = findDesktopBrowser();
   if (mode !== 'tab') {
-    await runSiriOrb({ op: 'show', port, topmost: true }).catch(() => {});
+    await runSiriOrb({ op: 'show', port, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
     if (!forceReopen) {
       const existing = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
       if (existing.found) {

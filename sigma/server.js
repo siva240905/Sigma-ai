@@ -876,6 +876,10 @@ async function handleRequest(req, res) {
       if (typeof body.speechLang === 'string' && body.speechLang.trim()) {
         patch.speechLang = body.speechLang.trim().slice(0, 20);
       }
+      if (typeof body.accentColor === 'string' && /^#[0-9a-f]{6}$/i.test(body.accentColor.trim())) {
+        patch.accentColor = body.accentColor.trim().toLowerCase();
+        runSiriOrb({ op: 'state', accent: patch.accentColor }).catch(() => {});
+      }
       if (typeof body.screenPermissionGranted === 'boolean') {
         patch.screenPermissionGranted = body.screenPermissionGranted;
       }
@@ -938,6 +942,7 @@ async function handleRequest(req, res) {
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
         speechLang: updated.speechLang || 'ta-IN',
+        accentColor: updated.accentColor || '#22d3ee',
         voiceName: updated.voiceName || '',
         hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
       });
@@ -1462,7 +1467,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
 
   if (process.platform === 'win32') {
     try { ensureWindowsTtsWorker(); } catch {}
-    runSiriOrb({ op: 'show', port: listenPort, topmost: true }).catch(() => {});
+    runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
   }
 
   startCloudBrainLoop({
