@@ -1,4 +1,5 @@
 import { cancelSpeech, initVoices, speakWithVoice } from '/tts-voice.js';
+import { hasTamilScript, toThanglish } from '/thanglish.js';
 
 window.addEventListener('error', (e) => {
   fetch('/api/orb/state', {
@@ -88,6 +89,9 @@ function pickBestAlternative(seg) {
   let best = seg[0];
   let bestConf = typeof best?.confidence === 'number' ? best.confidence : -1;
   let bestText = String(best?.transcript || '').trim();
+  let bestLatinText = !hasTamilScript(bestText) && /[a-z]/i.test(bestText) ? bestText : '';
+  let bestLatinConf = bestLatinText ? bestConf : -1;
+
   for (let j = 1; j < seg.length; j++) {
     const alt = seg[j];
     const text = String(alt?.transcript || '').trim();
@@ -98,9 +102,19 @@ function pickBestAlternative(seg) {
       bestConf = conf;
       bestText = text;
     }
+    if (!hasTamilScript(text) && /[a-z]/i.test(text) && (!bestLatinText || conf > bestLatinConf)) {
+      bestLatinText = text;
+      bestLatinConf = conf;
+    }
   }
+
+  // Prefer natural English/Latin alternative when confidence is close, and always convert Tamil script to Thanglish
+  const chosen =
+    bestLatinText && hasTamilScript(bestText) && (bestConf <= 0 || bestLatinConf >= bestConf - 0.15)
+      ? bestLatinText
+      : bestText;
   return {
-    transcript: bestText,
+    transcript: toThanglish(chosen),
     confidence: bestConf >= 0 ? bestConf : 1
   };
 }
@@ -120,7 +134,7 @@ function getLiveCommandTranscript() {
 }
 
 function defaultLivePrompt() {
-  return getSpeechLang().startsWith('ta') ? 'கேக்குறேன்… பேசுங்க bro' : 'Listening… speak now';
+  return getSpeechLang().startsWith('ta') ? 'Kekkuren… pesunga bro' : 'Listening… speak now';
 }
 
 function clearPillReplyTimer() {
@@ -168,7 +182,7 @@ function pushLiveOrbState(state, transcript, detail, { force = false } = {}) {
 }
 
 function updateLiveTranscript(text, { force = false } = {}) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const clean = toThanglish(String(text || '')).replace(/\s+/g, ' ').trim();
   const display = clean || (activeMode === 'command' || desiredMode === 'command' ? defaultLivePrompt() : '');
   if (sigmaPill) sigmaPill.classList.remove('has-reply');
   clearPillReplyTimer();
@@ -185,7 +199,7 @@ function updateLiveTranscript(text, { force = false } = {}) {
 }
 
 function showPillReply(text, { holdMs = 0 } = {}) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const clean = toThanglish(String(text || '')).replace(/\s+/g, ' ').trim();
   if (!clean) return;
   clearPillReplyTimer();
   if (sigmaPill) sigmaPill.classList.add('has-reply');
@@ -418,7 +432,7 @@ function applyAccentAndLangUi() {
 }
 
 function setReplyText(text) {
-  if (replyLine && text) replyLine.textContent = String(text);
+  if (replyLine && text) replyLine.textContent = toThanglish(String(text));
 }
 
 function renderConversationMessages(messages) {
@@ -442,7 +456,7 @@ function appendChatBubble(who, text) {
   tag.className = 'who';
   tag.textContent = who === 'you' ? String(settings.userName || 'YOU').toUpperCase() : 'SIGMA';
   div.appendChild(tag);
-  div.appendChild(document.createTextNode(String(text)));
+  div.appendChild(document.createTextNode(toThanglish(String(text))));
   chatEl.appendChild(div);
   chatEl.scrollTop = chatEl.scrollHeight;
 }
@@ -476,7 +490,7 @@ function setOrbState(state, text) {
   if (stateLabel) {
     const labels = {
       idle: screenShareActive ? 'Idle · screen sharing active' : 'Idle · tap the pill to talk',
-      listening: getSpeechLang().startsWith('ta') ? 'Listening · Tamil live text' : 'Listening · live text',
+      listening: getSpeechLang().startsWith('ta') ? 'Listening · English / Thanglish live' : 'Listening · English live',
       thinking: 'Thinking…',
       speaking: 'Speaking…'
     };

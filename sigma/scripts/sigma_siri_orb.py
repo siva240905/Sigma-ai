@@ -80,6 +80,81 @@ def parse_hex_rgb(hex_color, default=(34, 211, 238)):
     return default
 
 
+_TA_LOANWORDS = {
+    'சிக்மா': 'sigma', 'யூடியூப்': 'youtube', 'கூகுள்': 'google', 'குரோம்': 'chrome',
+    'வாட்ஸ்அப்': 'whatsapp', 'இன்ஸ்டாகிராம்': 'instagram', 'ஓபன்': 'open',
+    'க்ளோஸ்': 'close', 'ப்ளே': 'play', 'ஸ்டாப்': 'stop', 'சர்ச்': 'search',
+    'டைம்': 'time', 'டேட்': 'date', 'ஹலோ': 'hello', 'ஹாய்': 'hi', 'ப்ரோ': 'bro',
+    'தமிழ்': 'tamil', 'இங்கிலீஷ்': 'english', 'தங்கிலீஷ்': 'thanglish',
+}
+_TA_VOWELS = {'அ': 'a', 'ஆ': 'aa', 'இ': 'i', 'ஈ': 'ee', 'உ': 'u', 'ஊ': 'oo', 'எ': 'e', 'ஏ': 'e', 'ஐ': 'ai', 'ஒ': 'o', 'ஓ': 'o', 'ஔ': 'au'}
+_TA_CONS = {'க': 'k', 'ங': 'ng', 'ச': 's', 'ஞ': 'nj', 'ட': 'd', 'ண': 'n', 'த': 'th', 'ந': 'n', 'ன': 'n', 'ப': 'p', 'ம': 'm', 'ய': 'y', 'ர': 'r', 'ல': 'l', 'வ': 'v', 'ழ': 'zh', 'ள': 'l', 'ற': 'r', 'ஜ': 'j', 'ஷ': 'sh', 'ஸ': 's', 'ஹ': 'h'}
+_TA_MATRAS = {'\u0BBE': 'a', '\u0BBF': 'i', '\u0BC0': 'ee', '\u0BC1': 'u', '\u0BC2': 'oo', '\u0BC6': 'e', '\u0BC7': 'e', '\u0BC8': 'ai', '\u0BCA': 'o', '\u0BCB': 'o', '\u0BCC': 'au'}
+
+
+def tamil_to_thanglish(text):
+    s = str(text or '')
+    if not any('\u0B80' <= ch <= '\u0BFF' for ch in s):
+        return s
+    import re
+    def conv_word(m):
+        w = m.group(0)
+        if w in _TA_LOANWORDS:
+            return _TA_LOANWORDS[w]
+        units = []
+        i = 0
+        while i < len(w):
+            ch = w[i]
+            nxt = w[i + 1] if i + 1 < len(w) else ''
+            if ch in _TA_VOWELS:
+                units.append(('V', _TA_VOWELS[ch], False))
+            elif ch in _TA_CONS:
+                if nxt == '\u0BCD':
+                    units.append((ch, '', True))
+                    i += 1
+                elif nxt in _TA_MATRAS:
+                    units.append((ch, _TA_MATRAS[nxt], False))
+                    i += 1
+                else:
+                    units.append((ch, 'a', False))
+            i += 1
+        out = []
+        for idx, (b, v, pulli) in enumerate(units):
+            if b == 'V':
+                out.append(v)
+                continue
+            nxt_u = units[idx + 1] if idx + 1 < len(units) else None
+            prv_u = units[idx - 1] if idx > 0 else None
+            if pulli:
+                if b == 'ங' and nxt_u and nxt_u[0] == 'க': out.append('ng')
+                elif b == 'ஞ' and nxt_u and nxt_u[0] == 'ச': out.append('nj')
+                elif b == 'ண' and nxt_u and nxt_u[0] == 'ட': out.append('nd')
+                elif b == 'ந' and nxt_u and nxt_u[0] == 'த': out.append('ndh')
+                elif b == 'ன' and nxt_u and nxt_u[0] == 'ற': out.append('ndr')
+                elif b == 'ம' and nxt_u and nxt_u[0] == 'ப': out.append('mb')
+                elif b == 'த' and nxt_u and nxt_u[0] == 'த': pass
+                elif b == 'ச' and nxt_u and nxt_u[0] == 'ச': out.append('c')
+                elif b in ('ற', 'ட') and nxt_u and nxt_u[0] == b: out.append('t')
+                else: out.append(_TA_CONS.get(b, b))
+                continue
+            if prv_u and prv_u[2]:
+                pb = prv_u[0]
+                if (pb, b) in (('ங','க'),('ஞ','ச'),('ண','ட'),('ந','த'),('ன','ற'),('ம','ப')):
+                    out.append(v); continue
+                if pb == 'ச' and b == 'ச': out.append('h' + v); continue
+                if pb == 'த' and b == 'த': out.append('th' + v); continue
+                if pb == 'ற' and b == 'ற': out.append('r' + v); continue
+                if pb == 'ட' and b == 'ட': out.append('t' + v); continue
+                if pb in ('ண', 'ன') and b == 'ப': out.append('b' + v); continue
+            c = _TA_CONS.get(b, b)
+            if b == 'க' and idx > 0 and not (prv_u and prv_u[2]): c = 'g'
+            elif b == 'ட' and idx == 0: c = 't'
+            elif b == 'த': c = 'th' if (idx == 0 or (prv_u and prv_u[2])) else 'dh'
+            out.append(c + v)
+        return ''.join(out)
+    return re.sub(r'[\u0B80-\u0BFF]+', conv_word, s)
+
+
 class POINT(ctypes.Structure):
     _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
 
@@ -297,7 +372,7 @@ class SiriOrbApp:
         self.cmd_queue = queue.Queue()
         self.font = load_pill_font(15 * SCALE)
         self.sigma_font = load_pill_font(19 * SCALE)
-        self.transcript_font = load_pill_font(13 * SCALE, prefer_tamil=True)
+        self.transcript_font = load_pill_font(13 * SCALE)
         self.accent_rgb = (34, 211, 238)
         self.transcript = ''
         self.last_battery = 100
@@ -567,9 +642,9 @@ class SiriOrbApp:
                 fill=bar_col,
             )
 
-        # Expandable row 2 (.pill-live): live heard transcript when listening, or Sigma reply when speaking
+        # Expandable row 2 (.pill-live): English/Thanglish live transcript when listening, or Sigma reply when speaking
         if show_drawer:
-            live_text = self.transcript or ('கேக்குறேன்… பேசுங்க bro' if self.state == 'listening' else '')
+            live_text = tamil_to_thanglish(self.transcript) or ('Kekkuren... pesunga bro' if self.state == 'listening' else '')
             live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
             max_text_w = w - 2 * pad - 44 * SCALE
             txt = live_text
@@ -744,7 +819,7 @@ class SiriOrbApp:
             if cmd.get('accent'):
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             if 'transcript' in cmd:
-                self.transcript = str(cmd.get('transcript') or '').strip()
+                self.transcript = tamil_to_thanglish(str(cmd.get('transcript') or '').strip())
             if self.state == 'idle':
                 self.transcript = ''
             if self.visible:
