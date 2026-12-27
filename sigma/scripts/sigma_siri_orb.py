@@ -232,13 +232,22 @@ def get_work_area():
     return 0, 0, max(1, user32.GetSystemMetrics(0)), max(1, user32.GetSystemMetrics(1))
 
 
-def load_pill_font(px_size):
-    candidates = [
-        r'C:\Windows\Fonts\seguisb.ttf',
-        r'C:\Windows\Fonts\segoeui.ttf',
-        r'C:\Windows\Fonts\arialbd.ttf',
-        r'C:\Windows\Fonts\arial.ttf',
-    ]
+def load_pill_font(px_size, prefer_tamil=False):
+    candidates = (
+        [
+            r'C:\Windows\Fonts\Nirmala.ttc',
+            r'C:\Windows\Fonts\seguisb.ttf',
+            r'C:\Windows\Fonts\segoeui.ttf',
+            r'C:\Windows\Fonts\arial.ttf',
+        ]
+        if prefer_tamil
+        else [
+            r'C:\Windows\Fonts\seguisb.ttf',
+            r'C:\Windows\Fonts\segoeui.ttf',
+            r'C:\Windows\Fonts\arialbd.ttf',
+            r'C:\Windows\Fonts\arial.ttf',
+        ]
+    )
     for path in candidates:
         if os.path.exists(path):
             try:
@@ -276,6 +285,8 @@ class SiriOrbApp:
         self.drag_start_win = (0, 0)
         self.cmd_queue = queue.Queue()
         self.font = load_pill_font(15 * SCALE)
+        self.transcript_font = load_pill_font(13 * SCALE, prefer_tamil=True)
+        self.transcript = ''
         self.last_battery = 100
         self.last_charging = False
         self.last_battery_check = 0.0
@@ -443,6 +454,49 @@ class SiriOrbApp:
         )
 
         cy = h // 2
+        if self.state == 'listening' and self.transcript:
+            dot_r = 4 * SCALE
+            dot_cx = pad + 18 * SCALE
+            d.ellipse(
+                (dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r),
+                fill=(103, 232, 249, 255),
+            )
+            max_text_w = w - (dot_cx + 12 * SCALE) - (pad + 54 * SCALE)
+            txt = self.transcript
+            # Keep tail of live transcript visible as user continues speaking
+            while len(txt) > 1:
+                tb = d.textbbox((0, 0), txt, font=self.transcript_font)
+                if (tb[2] - tb[0]) <= max_text_w:
+                    break
+                txt = txt[1:]
+            if txt != self.transcript:
+                txt = '...' + txt.lstrip()
+            d.text((dot_cx + 12 * SCALE, cy), txt, font=self.transcript_font, fill=(245, 245, 245, 255), anchor='lm')
+
+            mini_weights = [0.35, 0.72, 1.0, 0.65, 0.4]
+            m_bar_w = max(2, int(2.2 * SCALE))
+            m_gap = int(3.0 * SCALE)
+            m_total = len(mini_weights) * m_bar_w + (len(mini_weights) - 1) * m_gap
+            mx0 = w - pad - 16 * SCALE - m_total
+            m_max_h = 18 * SCALE
+            for idx, wt_base in enumerate(mini_weights):
+                mod = 0.5 + 0.55 * abs(math.sin(self.phase * 1.55 + idx * 0.7))
+                amp = min(1.0, max(0.2, wt_base * mod + 0.1))
+                bh = max(m_bar_w, int(round(m_max_h * amp)))
+                bx0 = mx0 + idx * (m_bar_w + m_gap)
+                by0 = cy - bh // 2
+                d.rounded_rectangle(
+                    (bx0, by0, bx0 + m_bar_w, by0 + bh),
+                    radius=m_bar_w // 2,
+                    fill=(245, 245, 245, 245),
+                )
+
+            final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
+            raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
+            ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
+            self._blit_layered()
+            return
+
         left_x = pad + 18 * SCALE
         d.text((left_x, cy), clock_str, font=self.font, fill=(245, 245, 245, 255), anchor='lm')
         clk_box = d.textbbox((left_x, cy), clock_str, font=self.font, anchor='lm')
@@ -667,6 +721,10 @@ class SiriOrbApp:
             st = str(cmd.get('state', 'idle')).lower()
             if st in ('idle', 'listening', 'thinking', 'speaking'):
                 self.state = st
+            if 'transcript' in cmd:
+                self.transcript = str(cmd.get('transcript') or '').strip()
+            if self.state != 'listening':
+                self.transcript = ''
             if self.visible:
                 self._render_frame(force=True)
             return {'ok': True, 'state': self.state}

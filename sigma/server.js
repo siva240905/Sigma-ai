@@ -149,7 +149,7 @@ async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
-let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
+let lastOrbTelemetry = { state: 'idle', detail: '', transcript: '', lastEvent: '', lastError: '', updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
 let ttsWorkerProc = null;
@@ -873,6 +873,9 @@ async function handleRequest(req, res) {
         patch.geminiModel = body.geminiModel.trim();
       }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
+      if (typeof body.speechLang === 'string' && body.speechLang.trim()) {
+        patch.speechLang = body.speechLang.trim().slice(0, 20);
+      }
       if (typeof body.screenPermissionGranted === 'boolean') {
         patch.screenPermissionGranted = body.screenPermissionGranted;
       }
@@ -934,6 +937,7 @@ async function handleRequest(req, res) {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
+        speechLang: updated.speechLang || 'ta-IN',
         voiceName: updated.voiceName || '',
         hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
       });
@@ -1114,9 +1118,17 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/orb/state' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
+      const siriPatch = {};
       if (body.state) {
         lastOrbTelemetry.state = String(body.state);
-        runSiriOrb({ op: 'state', state: body.state }).catch(() => {});
+        siriPatch.state = body.state;
+      }
+      if (typeof body.transcript === 'string') {
+        lastOrbTelemetry.transcript = body.transcript;
+        siriPatch.transcript = body.transcript;
+      }
+      if (siriPatch.state || typeof siriPatch.transcript === 'string') {
+        runSiriOrb({ op: 'state', ...siriPatch }).catch(() => {});
       }
       if (typeof body.lastEvent === 'string') lastOrbTelemetry.lastEvent = body.lastEvent;
       if (typeof body.lastError === 'string') lastOrbTelemetry.lastError = body.lastError;

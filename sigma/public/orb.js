@@ -17,10 +17,12 @@ const orb = mountHoloOrb(orbCanvas);
 
 let settings = {
   userName: 'Sir',
+  speechLang: 'ta-IN',
   ttsEnabled: true,
   voiceName: '',
   hasElevenLabsVoice: false,
   wakeWordEnabled: false,
+  continuousVoice: true,
   clapWakeEnabled: false,
   clapCount: 1,
   clapSensitivity: 'medium'
@@ -49,6 +51,128 @@ let waitingResetTimer = null;
 let lastWakeTriggerAt = 0;
 let continuousVoiceActive = false;
 let continuousNoSpeechRetries = 0;
+let continuousNetworkRetries = 0;
+
+const SILENCE_SUBMIT_MS = 2500;
+let commandFinalParts = [];
+let commandInterimText = '';
+let commandLastFinalIdx = -1;
+let commandSilenceTimer = null;
+let lastReportedTranscript = '';
+let lastTranscriptSentAt = 0;
+let transcriptTelemetryTimer = null;
+
+function getSpeechLang() {
+  const lang = String(settings?.speechLang || '').trim();
+  return lang || 'ta-IN';
+}
+
+function applyRecognitionLang() {
+  if (recognition) {
+    recognition.lang = getSpeechLang();
+  }
+}
+
+function pickBestAlternative(seg) {
+  if (!seg || !seg.length) return { transcript: '', confidence: 0 };
+  let best = seg[0];
+  let bestConf = typeof best?.confidence === 'number' ? best.confidence : -1;
+  let bestText = String(best?.transcript || '').trim();
+  for (let j = 1; j < seg.length; j++) {
+    const alt = seg[j];
+    const text = String(alt?.transcript || '').trim();
+    if (!text) continue;
+    const conf = typeof alt?.confidence === 'number' ? alt.confidence : 0;
+    if (!bestText || conf > bestConf) {
+      best = alt;
+      bestConf = conf;
+      bestText = text;
+    }
+  }
+  return {
+    transcript: bestText,
+    confidence: bestConf >= 0 ? bestConf : 1
+  };
+}
+
+function clearCommandSilenceTimer() {
+  if (commandSilenceTimer) {
+    clearTimeout(commandSilenceTimer);
+    commandSilenceTimer = null;
+  }
+}
+
+function getLiveCommandTranscript() {
+  return [...commandFinalParts, ...(commandInterimText ? [commandInterimText] : [])]
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function updateLiveTranscript(text, { force = false } = {}) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean && (activeMode === 'command' || desiredMode === 'command')) {
+    orbLabel.textContent = clean;
+    orbLabel.classList.add('has-transcript');
+  } else {
+    orbLabel.classList.remove('has-transcript');
+    if (activeMode !== 'command' && desiredMode !== 'command') {
+      orbLabel.textContent = idleLabel();
+    }
+  }
+  const now = Date.now();
+  if (!force && clean === lastReportedTranscript && now - lastTranscriptSentAt < 250) return;
+  if (transcriptTelemetryTimer) {
+    clearTimeout(transcriptTelemetryTimer);
+    transcriptTelemetryTimer = null;
+  }
+  const flush = () => {
+    lastReportedTranscript = clean;
+    lastTranscriptSentAt = Date.now();
+    postOrbTelemetry({ transcript: clean, detail: clean || (activeMode === 'command' ? 'LISTENING' : idleLabel()) });
+  };
+  if (force || now - lastTranscriptSentAt >= 120) {
+    flush();
+  } else {
+    transcriptTelemetryTimer = setTimeout(flush, 120);
+  }
+}
+
+function resetCommandTranscript() {
+  clearCommandSilenceTimer();
+  commandFinalParts = [];
+  commandInterimText = '';
+  commandLastFinalIdx = -1;
+  updateLiveTranscript('', { force: true });
+}
+
+function commitBufferedCommand() {
+  clearCommandSilenceTimer();
+  const combined = getLiveCommandTranscript();
+  commandFinalParts = [];
+  commandInterimText = '';
+  commandLastFinalIdx = -1;
+  if (!combined) return false;
+  continuousNoSpeechRetries = 0;
+  continuousNetworkRetries = 0;
+  updateLiveTranscript(combined, { force: true });
+  postOrbTelemetry({ lastEvent: `cmd:${combined.slice(0, 40)}` });
+  desiredMode = 'idle';
+  activeMode = 'idle';
+  clearCommandTimer();
+  intentionalAbort = true;
+  try { recognition.abort(); } catch {}
+  runCommand(combined);
+  return true;
+}
+
+function scheduleSilenceCommit(ms = SILENCE_SUBMIT_MS) {
+  clearCommandSilenceTimer();
+  commandSilenceTimer = setTimeout(() => {
+    commandSilenceTimer = null;
+    commitBufferedCommand();
+  }, ms);
+}
 
 function clearWakeFlushTimer() {
   if (wakeFlushTimer) {
@@ -90,6 +214,7 @@ async function triggerBridgeWakeOnly() {
 
   if (alreadyGreetedLocally) {
     setWaitingForServer(false);
+    continuousVoiceActive = settings.continuousVoice !== false;
     startCommandListening(25);
     fetch('/api/overlay/activate', {
       method: 'POST',
@@ -120,10 +245,12 @@ async function triggerBridgeWakeOnly() {
     standaloneGreetedDay = today;
     if (!res?.needsGreeting) {
       setWaitingForServer(false);
+      continuousVoiceActive = settings.continuousVoice !== false;
       startCommandListening(25);
     }
   } catch {
     setWaitingForServer(false);
+    continuousVoiceActive = settings.continuousVoice !== false;
     startCommandListening(25);
   }
 }
@@ -165,8 +292,8 @@ function getTimeGreeting(name = settings.userName) {
 // Position Orb window cleanly only when opened directly (not hidden bridge)
 if (!isBridgeMode) {
   try {
-    const w = 400;
-    const h = 80;
+    const w = 420;
+    const h = 104;
     window.resizeTo(w, h);
     window.moveTo(Math.max(0, Math.round((screen.availWidth - w) / 2)), 14);
   } catch {}
@@ -194,9 +321,12 @@ function setOrbState(state, text) {
   orbTriggerBtn.classList.remove('listening', 'thinking', 'speaking');
   if (state !== 'idle') orbTriggerBtn.classList.add(state);
   orbLabel.textContent = text || idleLabel();
+  if (state !== 'listening') {
+    orbLabel.classList.remove('has-transcript');
+  }
   if (state !== lastPostedSiriState) {
     lastPostedSiriState = state;
-    postOrbTelemetry({ state, detail: text || '' });
+    postOrbTelemetry({ state, detail: text || '', ...(state !== 'listening' ? { transcript: '' } : {}) });
   }
 }
 
@@ -314,6 +444,7 @@ async function runCommand(text) {
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
     if (res.settingsChanged && typeof res.settingsChanged === 'object') {
       Object.assign(settings, res.settingsChanged);
+      applyRecognitionLang();
     }
     const spoken = res.spokenReply || res.reply;
     if (isBridgeMode) {
@@ -377,6 +508,8 @@ function scheduleModeTransition(delayMs = 45) {
       }
       try {
         activeMode = 'wake';
+        recognition.lang = getSpeechLang();
+        recognition.maxAlternatives = 3;
         recognition.continuous = true;
         recognition.interimResults = true;
         recognition.start();
@@ -388,7 +521,9 @@ function scheduleModeTransition(delayMs = 45) {
     if (desiredMode === 'command') {
       try {
         activeMode = 'command';
-        recognition.continuous = false;
+        recognition.lang = getSpeechLang();
+        recognition.maxAlternatives = 3;
+        recognition.continuous = true;
         recognition.interimResults = true;
         recognition.start();
       } catch (err) {
@@ -406,6 +541,27 @@ function scheduleModeTransition(delayMs = 45) {
   }, delayMs);
 }
 
+function refreshCommandSafetyTimer() {
+  clearCommandTimer();
+  commandSafetyTimer = setTimeout(() => {
+    if (activeMode !== 'command' || !isListening) return;
+    const live = getLiveCommandTranscript();
+    if (live) {
+      commitBufferedCommand();
+      return;
+    }
+    if (continuousVoiceActive) {
+      desiredMode = 'command';
+      try { recognition.stop(); } catch {}
+      return;
+    }
+    desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
+    activeMode = 'idle';
+    setOrbState('idle', idleLabel());
+    try { recognition.stop(); } catch {}
+  }, 15000);
+}
+
 function initVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
@@ -413,33 +569,19 @@ function initVoice() {
     return;
   }
   recognition = new SR();
-  recognition.lang = settings.speechLang || 'en-IN';
+  recognition.lang = getSpeechLang();
+  recognition.maxAlternatives = 3;
   recognition.interimResults = true;
   recognition.onstart = () => {
     isListening = true;
     lastRecognitionError = '';
+    commandLastFinalIdx = -1;
     activeMode = desiredMode === 'command' ? 'command' : 'wake';
     postOrbTelemetry({ lastEvent: `onstart:${activeMode}`, lastError: '' });
     if (activeMode === 'command') {
       commandAbortedRetries = 0;
-      clearCommandTimer();
-      commandSafetyTimer = setTimeout(() => {
-        if (activeMode === 'command' && isListening) {
-          if (continuousVoiceActive && continuousNoSpeechRetries < 5) {
-            continuousNoSpeechRetries += 1;
-            desiredMode = 'command';
-            try { recognition.stop(); } catch {}
-            return;
-          }
-          continuousVoiceActive = false;
-          continuousNoSpeechRetries = 0;
-          desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
-          activeMode = 'idle';
-          setOrbState('idle', idleLabel());
-          try { recognition.stop(); } catch {}
-        }
-      }, 12000);
-      setOrbState('listening', 'LISTENING');
+      refreshCommandSafetyTimer();
+      setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
     }
   };
   recognition.onaudiostart = () => {
@@ -447,6 +589,15 @@ function initVoice() {
   };
   recognition.onspeechstart = () => {
     postOrbTelemetry({ lastEvent: `speechstart:${activeMode}` });
+    if (activeMode === 'command' && commandSilenceTimer) {
+      // Push commit window out so speaking again won't get cut off mid-word
+      scheduleSilenceCommit(Math.max(SILENCE_SUBMIT_MS, 3500));
+    }
+  };
+  recognition.onspeechend = () => {
+    if (activeMode === 'command' && getLiveCommandTranscript()) {
+      scheduleSilenceCommit(SILENCE_SUBMIT_MS);
+    }
   };
   recognition.onresult = (e) => {
     if (isSpeaking || window.speechSynthesis?.speaking) return;
@@ -454,9 +605,46 @@ function initVoice() {
 
     const wakeRx = /\b(?:(?:hey|hi|ok|okay|yo|hello|a|say|face)\s+(?:sigma|cigma|sagma|stigma|seagma|signal|cinema)|(?:hey|hi|ok|okay|yo|hello)?\s*sigma)\b/i;
 
+    if (activeMode === 'command') {
+      let gotCommandText = false;
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const seg = e.results[i];
+        const best = pickBestAlternative(seg);
+        if (!best.transcript) continue;
+        gotCommandText = true;
+        if (seg.isFinal && i > commandLastFinalIdx) {
+          commandLastFinalIdx = i;
+          commandFinalParts.push(best.transcript);
+        }
+      }
+
+      const interimParts = [];
+      for (let k = Math.max(0, commandLastFinalIdx + 1); k < e.results.length; k++) {
+        const seg = e.results[k];
+        if (seg && !seg.isFinal) {
+          const best = pickBestAlternative(seg);
+          if (best.transcript) interimParts.push(best.transcript);
+        }
+      }
+      commandInterimText = interimParts.join(' ').trim();
+
+      const combinedLive = getLiveCommandTranscript();
+      if (gotCommandText || combinedLive) {
+        continuousNoSpeechRetries = 0;
+        continuousNetworkRetries = 0;
+        refreshCommandSafetyTimer();
+        updateLiveTranscript(combinedLive);
+        if (combinedLive) {
+          scheduleSilenceCommit(SILENCE_SUBMIT_MS);
+        }
+      }
+      return;
+    }
+
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const seg = e.results[i];
-      const trimmed = String(seg[0]?.transcript || '').trim();
+      const best = pickBestAlternative(seg);
+      const trimmed = best.transcript;
       if (!trimmed) continue;
 
       if (activeMode === 'wake') {
@@ -474,6 +662,7 @@ function initVoice() {
                   if (isBridgeMode) triggerBridgeWakeOnly();
                   else {
                     playChime();
+                    continuousVoiceActive = settings.continuousVoice !== false;
                     const today = new Date().toDateString();
                     if (standaloneGreetedDay !== today) {
                       standaloneGreetedDay = today;
@@ -492,7 +681,7 @@ function initVoice() {
         }
 
         clearWakeFlushTimer();
-        const conf = typeof seg[0]?.confidence === 'number' ? seg[0].confidence : 1;
+        const conf = best.confidence;
         if (conf > 0 && conf < 0.35) continue;
         if (!wakeRx.test(trimmed)) continue;
         if (Date.now() - lastWakeTriggerAt < 1200) return;
@@ -511,6 +700,7 @@ function initVoice() {
           } else {
             lastWakeTriggerAt = Date.now();
             playChime();
+            continuousVoiceActive = settings.continuousVoice !== false;
             const today = new Date().toDateString();
             if (standaloneGreetedDay !== today) {
               standaloneGreetedDay = today;
@@ -530,18 +720,6 @@ function initVoice() {
         }
         return;
       }
-
-      if (activeMode === 'command') {
-        if (!seg.isFinal) continue;
-        continuousNoSpeechRetries = 0;
-        postOrbTelemetry({ lastEvent: `cmd:${trimmed.slice(0, 40)}` });
-        desiredMode = 'idle';
-        activeMode = 'idle';
-        clearCommandTimer();
-        try { recognition.stop(); } catch {}
-        runCommand(trimmed);
-        return;
-      }
     }
   };
   recognition.onerror = (e) => {
@@ -550,6 +728,8 @@ function initVoice() {
     if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
+      continuousNetworkRetries = 0;
+      resetCommandTranscript();
       wakeBlocked = true;
       desiredMode = 'idle';
       clearCommandTimer();
@@ -557,22 +737,15 @@ function initVoice() {
       return;
     }
     if (activeMode === 'command' && ['no-speech', 'network'].includes(lastRecognitionError)) {
-      if (lastRecognitionError === 'no-speech' && continuousVoiceActive && continuousNoSpeechRetries < 5) {
-        continuousNoSpeechRetries += 1;
+      if (continuousVoiceActive || commandSilenceTimer || commandFinalParts.length > 0 || commandInterimText) {
         desiredMode = 'command';
         clearCommandTimer();
-        setOrbState('listening', 'LISTENING');
-        return;
-      }
-      if (lastRecognitionError === 'network' && continuousVoiceActive && continuousNoSpeechRetries < 2) {
-        continuousNoSpeechRetries += 1;
-        desiredMode = 'command';
-        clearCommandTimer();
-        setOrbState('listening', 'LISTENING');
+        setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
         return;
       }
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
+      continuousNetworkRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
       clearCommandTimer();
       setOrbState('idle', idleLabel());
@@ -584,35 +757,51 @@ function initVoice() {
     activeMode = 'idle';
     clearCommandTimer();
 
+    const hasBufferedSpeech = Boolean(commandSilenceTimer || commandFinalParts.length || commandInterimText);
     if (desiredMode === 'command' && !isSpeaking) {
       if (intentionalAbort) {
         intentionalAbort = false;
-        setOrbState('listening', 'LISTENING');
+        setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
         scheduleModeTransition(60);
         return;
       }
       if (lastRecognitionError === 'aborted' && commandAbortedRetries < 4) {
         commandAbortedRetries += 1;
-        setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(80);
+        setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
+        scheduleModeTransition(120);
         return;
       }
-      if (continuousVoiceActive && (!lastRecognitionError || lastRecognitionError === 'no-speech' || lastRecognitionError === 'network') && continuousNoSpeechRetries <= 5) {
-        setOrbState('listening', 'LISTENING');
-        scheduleModeTransition(lastRecognitionError === 'network' ? 650 : 140);
+      if (
+        (continuousVoiceActive || hasBufferedSpeech) &&
+        (!lastRecognitionError || lastRecognitionError === 'no-speech' || lastRecognitionError === 'network')
+      ) {
+        const restartDelay =
+          lastRecognitionError === 'network'
+            ? Math.min(1800, 650 + continuousNetworkRetries * 250)
+            : lastRecognitionError === 'no-speech'
+              ? 250
+              : 160;
+        if (lastRecognitionError === 'network') {
+          continuousNetworkRetries = Math.min(continuousNetworkRetries + 1, 5);
+        } else {
+          continuousNetworkRetries = 0;
+        }
+        setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
+        scheduleModeTransition(restartDelay);
         return;
       }
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
+      continuousNetworkRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     }
     intentionalAbort = false;
 
-    if (endedMode === 'command' || orbTriggerBtn.classList.contains('listening')) {
+    if (!waitingForServerListen && !isSpeaking && !orbTriggerBtn.classList.contains('thinking') && (endedMode === 'command' || orbTriggerBtn.classList.contains('listening'))) {
       setOrbState('idle', idleLabel());
     }
 
-    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen) {
+    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && !orbTriggerBtn.classList.contains('thinking')) {
       desiredMode = 'wake';
       const backoff = lastRecognitionError === 'network' ? 2000 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
       scheduleModeTransition(backoff);
@@ -626,6 +815,8 @@ function startCommandListening(startDelayMs = 15) {
   if (!recognition) return;
   muteUntil = 0;
   commandAbortedRetries = 0;
+  continuousNetworkRetries = 0;
+  resetCommandTranscript();
   desiredMode = 'command';
   setOrbState('listening', 'LISTENING');
   if (isListening) {
@@ -653,6 +844,8 @@ function activateVoice() {
   if (isListening && activeMode === 'command') {
     continuousVoiceActive = false;
     continuousNoSpeechRetries = 0;
+    continuousNetworkRetries = 0;
+    resetCommandTranscript();
     desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     activeMode = 'idle';
     clearCommandTimer();
@@ -786,6 +979,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   initVoices();
   initVoice();
   settings = await api('/api/settings').catch(() => settings);
+  applyRecognitionLang();
   if (!isBridgeMode) bringOrbFront(false);
   if (settings.clapWakeEnabled) {
     startClap();
@@ -805,6 +999,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       setWaitingForServer(true);
       isSpeaking = false;
       clearCommandTimer();
+      resetCommandTranscript();
       muteUntil = Date.now() + 9000;
       if (recognition && isListening) {
         activeMode = 'idle';
@@ -834,6 +1029,8 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       isSpeaking = false;
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
+      continuousNetworkRetries = 0;
+      resetCommandTranscript();
       postOrbTelemetry({ lastEvent: 'sse_stop_command' });
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
       activeMode = 'idle';
@@ -857,6 +1054,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       try {
         const patch = JSON.parse(ev.data || '{}');
         Object.assign(settings, patch);
+        applyRecognitionLang();
         if (settings.clapWakeEnabled && !clapActive) startClap();
         if (!settings.clapWakeEnabled && clapActive) stopClap();
         if (settings.wakeWordEnabled && !wakeBlocked && desiredMode !== 'command') {
