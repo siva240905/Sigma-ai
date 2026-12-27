@@ -147,7 +147,9 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
   // Call timer starts at 00:00 / 00:01.. (00..02 mins during connect window; ignores 09:46 / AM/PM chat times)
   const timerMatch = combinedText.match(/(?:^|[\s|])(0[0-2]:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
   const hasTimer = Boolean(timerMatch);
-  const endBtn = buttons.find((b) => /\b(?:end\s*call|leave\s*call|hang\s*up|end)\b/i.test(b.name));
+  const endBtn = buttons.find(
+    (b) => !/end-to-end/i.test(b.name) && /^(?:end\s*call|leave\s*call|hang\s*up|end)$/i.test(b.name.trim())
+  );
   const hasCallUiControls = Boolean(
     endBtn || /\b(?:mute|unmute|speaker|microphone|turn\s+on\s+video|share\s+screen|add\s+participant)\b/i.test(btnNames)
   );
