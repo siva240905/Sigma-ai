@@ -312,10 +312,6 @@ async function runCommand(text) {
     if (typeof res.voiceName === 'string') settings.voiceName = res.voiceName;
     if (typeof res.hasElevenLabsVoice === 'boolean') settings.hasElevenLabsVoice = res.hasElevenLabsVoice;
     if (typeof res.screenShareActive === 'boolean') screenShareActive = res.screenShareActive;
-    if (typeof res.brainMode === 'string') settings.brainMode = res.brainMode;
-    if (res.brainUsed) {
-      postOrbTelemetry({ detail: `BRAIN: ${String(res.brainUsed).toUpperCase()}` });
-    }
     if (res.settingsChanged && typeof res.settingsChanged === 'object') {
       Object.assign(settings, res.settingsChanged);
     }

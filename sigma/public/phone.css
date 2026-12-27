@@ -155,34 +155,6 @@ body {
   text-shadow: 0 0 12px rgba(52, 245, 197, 0.55);
 }
 
-.brain-select {
-  appearance: none;
-  padding-right: 14px;
-}
-
-.brain-badge {
-  align-self: flex-start;
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--muted);
-}
-
-.brain-badge.gemini {
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.45);
-}
-
-.brain-badge.ollama {
-  color: var(--cyan);
-  border-color: rgba(103, 232, 249, 0.45);
-}
-
 .reply-box {
   flex: 1;
   min-height: 76px;

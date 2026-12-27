@@ -16,9 +16,6 @@ const DEFAULT_SETTINGS = {
   userName: 'Sir',
   geminiApiKey: '',
   geminiModel: 'gemini-3.1-flash-lite',
-  brainMode: 'auto', // 'auto' | 'gemini' | 'ollama'
-  ollamaUrl: 'http://127.0.0.1:11434',
-  ollamaModel: 'qwen2.5:1.5b',
   ttsEnabled: true,
   voiceName: '',
   elevenLabsApiKey: '',

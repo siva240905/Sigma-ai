@@ -49,15 +49,9 @@ function printBanner() {
   console.log(`${C.dim}  Orb URL  : http://127.0.0.1:${port}/`);
   console.log(`  Phone Mic: ${phoneHttpsUrls.join(' , ') || `https://<PC-IP>:${httpsPort}/phone`}  (HTTPS for Mic)`);
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
-  console.log(`  AI Brain : ${(cur.brainMode || 'auto').toUpperCase()} (Cloud: ${cur.geminiApiKey ? cur.geminiModel : 'none'} | Offline Ollama: ${cur.ollamaModel || 'qwen2.5:1.5b'})`);
+  console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : brain auto|gemini|ollama | overlay | new chat | chats | plugins | setup | exit${C.reset}\n`);
-}
-
-function formatBrainTag(result) {
-  if (result?.brainUsed === 'gemini') return 'SIGMA · GEMINI';
-  if (result?.brainUsed === 'ollama') return `SIGMA · OLLAMA (${result.brainModel || 'qwen2.5:1.5b'})`;
-  return 'SIGMA';
+  console.log(`  Commands : overlay | orb web | new chat | chats | continue chat <n> | plugins | setup | exit${C.reset}\n`);
 }
 
 function redrawPrompt() {
@@ -73,7 +67,7 @@ async function bootServerOrAttach() {
         if (source === 'cli') return;
         const tag = source === 'phone' ? 'PHONE' : 'ORB';
         process.stdout.write(`\n${C.yellow}[${tag}] > ${input}${C.reset}\n`);
-        process.stdout.write(`${C.green}[${formatBrainTag(result)}] ${result.reply}${C.reset}\n`);
+        process.stdout.write(`${C.green}[SIGMA] ${result.reply}${C.reset}\n`);
         redrawPrompt();
       }
     });
@@ -398,7 +392,7 @@ async function handleLine(rawLine) {
         result = serverOwned ? await processAssistantInput(line) : await sendHttpCmd();
       }
     }
-    console.log(`${C.green}[${formatBrainTag(result)}] ${result.reply}${C.reset}`);
+    console.log(`${C.green}[SIGMA] ${result.reply}${C.reset}`);
     if (result.shutdownSigma) {
       if (serverOwned) triggerSigmaShutdown();
       else setTimeout(() => process.exit(0), 1400);
