@@ -9,6 +9,7 @@ import { completeTask, taskEvents, updateTask } from './task-monitor.js';
 
 const execFileAsync = promisify(execFile);
 const WA_CALL_SCRIPT = path.join(ROOT_DIR, 'scripts', 'whatsapp_call.py');
+const WA_UIA_SCRIPT = path.join(ROOT_DIR, 'scripts', 'whatsapp_uia.ps1');
 
 let deps = {
   focusWhatsAppWindow: null,
@@ -112,62 +113,12 @@ export function parseWhatsAppCallCommand(rawInput) {
   return { kind: 'place_call', toQuery: recipient, relayMessage };
 }
 
-async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
+export async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
   const safeHint = String(targetHint || '').replace(/[^a-zA-Z0-9 _-]/g, '').trim().slice(0, 40);
-  const ps = [
-    "$ErrorActionPreference='SilentlyContinue'",
-    'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes',
-    '$waRootPids = @(Get-Process | Where-Object { $_.ProcessName -match "^WhatsApp" } | ForEach-Object { $_.Id })',
-    '$wvPids = @(Get-CimInstance Win32_Process -Filter "Name = \'msedgewebview2.exe\'" | Where-Object { $waRootPids -contains [int]$_.ParentProcessId } | ForEach-Object { [int]$_.ProcessId })',
-    '$allWaPids = @($waRootPids + $wvPids | Select-Object -Unique)',
-    '$root = [System.Windows.Automation.AutomationElement]::RootElement',
-    '$winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)',
-    '$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)',
-    '$cBtn = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)',
-    '$cTxt = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)',
-    '$cHdr = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Header)',
-    '$cTit = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TitleBar)',
-    '$elemCond = New-Object System.Windows.Automation.OrCondition($cBtn, $cTxt, $cHdr, $cTit)',
-    '$texts = New-Object System.Collections.Generic.List[string]',
-    '$buttons = New-Object System.Collections.Generic.List[object]',
-    '$callWinBounds = $null',
-    '$foundWins = 0',
-    'foreach ($w in $wins) {',
-    '  $wn = [string]$w.Current.Name',
-    '  $wp = [int]$w.Current.ProcessId',
-    `  $matchTitle = ($wn -match "WhatsApp|Voice call|Video call")${safeHint ? ` -or ($wn -match [regex]::Escape("${safeHint}"))` : ''}`,
-    '  if (-not $matchTitle -and ($allWaPids -notcontains $wp)) { continue }',
-    '  $foundWins++',
-    '  $wrc = $w.Current.BoundingRectangle',
-    '  if (-not $wrc.IsEmpty -and ($wn -match "call" -or ($wrc.Width -lt 950 -and $wrc.Height -gt 240 -and $foundWins -gt 1))) {',
-    '    $callWinBounds = @([int]$wrc.Left, [int]$wrc.Top, [int]$wrc.Right, [int]$wrc.Bottom)',
-    '  }',
-    '  $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $elemCond)',
-    '  $lim = [Math]::Min($all.Count, 220)',
-    '  for ($i = 0; $i -lt $lim; $i++) {',
-    '    $el = $all.Item($i)',
-    '    $nm = ([string]$el.Current.Name).Trim()',
-    '    if (-not $nm) { continue }',
-    '    $ct = $el.Current.ControlType.ProgrammaticName',
-    '    if ($ct -eq "ControlType.Button") {',
-    '      $rc = $el.Current.BoundingRectangle',
-    '      if (-not $rc.IsEmpty -and $rc.Width -gt 8 -and $rc.Height -gt 8) {',
-    '        $buttons.Add(@{ name=$nm; x=[int]($rc.Left + $rc.Width/2); y=[int]($rc.Top + $rc.Height/2); left=[int]$rc.Left; top=[int]$rc.Top; right=[int]$rc.Right; bottom=[int]$rc.Bottom })',
-    '      }',
-    '    } else {',
-    '      if ($nm.Length -le 90) { $texts.Add($nm) }',
-    '    }',
-    '  }',
-    '}',
-    `[PSCustomObject]@{ mode='${mode}'; windowCount=$foundWins; callWinBounds=$callWinBounds; texts=@($texts | Select-Object -Unique | Select-Object -First 60); buttons=@($buttons) } | ConvertTo-Json -Compress -Depth 4`
-  ].join('; ');
-
   try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-      { timeout: 6500, windowsHide: true }
-    );
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', WA_UIA_SCRIPT, '-Mode', mode];
+    if (safeHint) args.push('-TargetHint', safeHint);
+    const { stdout } = await execFileAsync('powershell.exe', args, { timeout: 6500, windowsHide: true });
     const parsed = JSON.parse(String(stdout || '{}').trim() || '{}');
     return {
       windowCount: Number(parsed.windowCount || 0),
@@ -175,16 +126,24 @@ async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
       texts: Array.isArray(parsed.texts) ? parsed.texts : [],
       buttons: Array.isArray(parsed.buttons) ? parsed.buttons : []
     };
-  } catch {
+  } catch (err) {
+    console.warn('[WhatsApp UIA] query error:', err?.message || err);
     return { windowCount: 0, callWinBounds: null, texts: [], buttons: [] };
   }
 }
 
-function classifyWhatsAppCallState(uia, extraOcrText = '') {
+export function classifyWhatsAppCallState(uia, extraOcrText = '') {
   const texts = (uia.texts || []).map((t) => String(t));
   const buttons = (uia.buttons || []).map((b) => ({ ...b, name: String(b.name || '') }));
   const btnNames = buttons.map((b) => b.name).join(' | ');
-  const combinedText = [texts.join(' | '), String(extraOcrText || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' | ');
+  // Normalize Windows OCR glyph confusions on thin circular call timers (e.g. "oo:ol" -> "00:01", "oo:06" -> "00:06")
+  const normOcr = String(extraOcrText || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b([0oO]{2}|[0oO]\d):([0oO1lI\d]{2})\b/g, (_m, a, b) =>
+      `${a.replace(/[oO]/g, '0')}:${b.replace(/[oO]/g, '0').replace(/[lI]/g, '1')}`
+    );
+  const combinedText = [texts.join(' | '), normOcr].filter(Boolean).join(' | ');
   // Call timer starts at 00:00 / 00:01.. (strictly not hh:mm AM/PM chat message times)
   const timerMatch = combinedText.match(/(?:^|[\s|])(0\d:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
   const hasTimer = Boolean(timerMatch);
@@ -493,7 +452,7 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
     await new Promise((r) => setTimeout(r, 850));
     const [uia, screenCtx] = await Promise.all([
       runWhatsAppUia('poll_call', displayName),
-      captureScreenContext({ scope: 'active', includeOcr: true }).catch(() => null)
+      captureScreenContext({ scope: 'full', includeOcr: true }).catch(() => null)
     ]);
     const ocrText = String(screenCtx?.ocrText || '');
     const st = classifyWhatsAppCallState(uia, ocrText);
