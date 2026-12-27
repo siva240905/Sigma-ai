@@ -495,28 +495,43 @@ def hide_orb_bridge():
     hwnds = find_orb_windows()
     if not hwnds:
         return {'found': False, 'hwnd': 0}
-    hwnd = hwnds[0]
-    try:
-        GWL_EXSTYLE = -20
-        WS_EX_LAYERED = 0x00080000
-        WS_EX_TRANSPARENT = 0x00000020
-        WS_EX_TOOLWINDOW = 0x00000080
-        WS_EX_NOACTIVATE = 0x08000000
-        LWA_ALPHA = 2
-        sw = max(200, user32.GetSystemMetrics(0))
-        sh = max(200, user32.GetSystemMetrics(1))
-        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        )
-        user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
-        user32.ShowWindow(hwnd, SW_SHOWNA)
-        user32.SetWindowPos(hwnd, wt.HWND(0), sw - 180, sh - 180, 160, 160, SWP_NOACTIVATE | SWP_SHOWWINDOW)
-    except Exception:
-        pass
-    return {'found': True, 'hwnd': int(hwnd), 'bridged': True}
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_MINIMIZEBOX = 0x00020000
+    WS_MAXIMIZEBOX = 0x00010000
+    WS_BORDER = 0x00800000
+    WS_POPUP = 0x80000000
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_NOACTIVATE = 0x08000000
+    WS_EX_APPWINDOW = 0x00040000
+    SWP_FRAMECHANGED = 0x0020
+    LWA_ALPHA = 2
+    for hwnd in hwnds:
+        try:
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            new_style = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER)) | WS_POPUP
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+            user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            user32.ShowWindow(hwnd, SW_SHOWNA)
+            user32.SetWindowPos(
+                hwnd,
+                wt.HWND(0),
+                -3200,
+                -3200,
+                160,
+                160,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+        except Exception:
+            pass
+    return {'found': True, 'hwnd': int(hwnds[0]), 'count': len(hwnds), 'bridged': True}
 
 
 def bring_orb_front(activate=True, topmost=True):

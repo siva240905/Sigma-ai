@@ -52,7 +52,7 @@ import {
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
-import { runSiriOrb, stopFreefallWorker } from './lib/jiwa.js';
+import { runFreefallInput, runSiriOrb, stopFreefallWorker } from './lib/jiwa.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -149,7 +149,7 @@ async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
-let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', updatedAt: '' };
+let lastOrbTelemetry = { state: 'idle', detail: '', lastEvent: '', lastError: '', brainUsed: '', updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
 let ttsWorkerProc = null;
@@ -742,6 +742,7 @@ async function handleRequest(req, res) {
             sseClients.delete(prev);
           }
         }
+        runFreefallInput({ action: 'orb_bridge' }).catch(() => {});
       }
       res._sigmaRole = role;
       res.writeHead(200, {
@@ -871,6 +872,15 @@ async function handleRequest(req, res) {
       if (typeof body.geminiModel === 'string' && body.geminiModel.trim()) {
         patch.geminiModel = body.geminiModel.trim();
       }
+      if (['auto', 'gemini', 'ollama'].includes(String(body.brainMode || '').toLowerCase())) {
+        patch.brainMode = String(body.brainMode).toLowerCase();
+      }
+      if (typeof body.ollamaUrl === 'string' && body.ollamaUrl.trim()) {
+        patch.ollamaUrl = body.ollamaUrl.trim().replace(/\/+$/, '');
+      }
+      if (typeof body.ollamaModel === 'string' && body.ollamaModel.trim()) {
+        patch.ollamaModel = body.ollamaModel.trim().slice(0, 80);
+      }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
       if (typeof body.screenPermissionGranted === 'boolean') {
         patch.screenPermissionGranted = body.screenPermissionGranted;
@@ -933,6 +943,8 @@ async function handleRequest(req, res) {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
+        brainMode: updated.brainMode || 'auto',
+        ollamaModel: updated.ollamaModel || 'qwen2.5:1.5b',
         voiceName: updated.voiceName || '',
         hasElevenLabsVoice: Boolean(updated.elevenLabsApiKey && updated.elevenLabsVoiceId)
       });
@@ -964,8 +976,10 @@ async function handleRequest(req, res) {
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
       const elReady = Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0));
+      if (result.brainUsed) lastOrbTelemetry.brainUsed = String(result.brainUsed);
       sendJson(res, 200, {
         ...result,
+        brainMode: cur.brainMode || 'auto',
         hasElevenLabsVoice: elReady,
         screenPermissionGranted: Boolean(cur.screenPermissionGranted)
       });

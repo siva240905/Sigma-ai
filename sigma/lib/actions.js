@@ -464,7 +464,7 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
       const args = [
         `--user-data-dir=${profileDir}`,
         `--app=${bridgeUrl}`,
-        '--window-position=1740,900',
+        '--window-position=-3200,-3200',
         '--window-size=160,160',
         '--autoplay-policy=no-user-gesture-required',
         '--no-first-run',
@@ -477,12 +477,11 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
         '--class=SigmaOrb'
       ];
       await shellExecute(browser, args);
-      setTimeout(() => {
-        runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
-      }, 650);
-      setTimeout(() => {
-        runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
-      }, 1500);
+      for (const delay of [300, 900, 2000]) {
+        setTimeout(() => {
+          runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
+        }, delay);
+      }
       return browser;
     }
   } else if (browser) {
@@ -926,15 +925,57 @@ export async function sendMediaKey(charCode) {
   await runShellCommand(`(New-Object -ComObject WScript.Shell).SendKeys([char]${charCode})`);
 }
 
-async function askGeminiText(prompt, settings = getSettings()) {
-  if (!settings?.geminiApiKey) return '';
+function normalizeBrainMode(raw) {
+  const v = String(raw || 'auto').trim().toLowerCase();
+  if (v === 'gemini' || v === 'ollama' || v === 'auto') return v;
+  return 'auto';
+}
+
+async function askOllamaText(prompt, settings = getSettings()) {
+  const baseUrl = String(settings?.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+  const model = String(settings?.ollamaModel || 'qwen2.5:1.5b').trim() || 'qwen2.5:1.5b';
   const safePrompt = scrubSensitiveText(prompt);
-  const res = await postGeminiWithFallback(settings, {
-    contents: [{ role: 'user', parts: [{ text: safePrompt }] }],
-    generationConfig: { temperature: 0.4 }
+  const res = await fetch(`${baseUrl}/api/generate`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(25000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      prompt: `${safePrompt}\n\nKeep your reply short and concise.`,
+      stream: false,
+      options: { num_ctx: 2048, temperature: 0.45, num_predict: 220 }
+    })
   });
+  if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
   const data = await res.json();
-  return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  return String(data?.response || '').trim();
+}
+
+async function askGeminiText(prompt, settings = getSettings()) {
+  const mode = normalizeBrainMode(settings?.brainMode);
+  if (mode === 'ollama') {
+    return askOllamaText(prompt, settings);
+  }
+  if (settings?.geminiApiKey) {
+    try {
+      const safePrompt = scrubSensitiveText(prompt);
+      const res = await postGeminiWithFallback(settings, {
+        contents: [{ role: 'user', parts: [{ text: safePrompt }] }],
+        generationConfig: { temperature: 0.4 }
+      });
+      const data = await res.json();
+      const txt = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      if (txt) return txt;
+    } catch (err) {
+      if (mode === 'gemini') throw err;
+    }
+  } else if (mode === 'gemini') {
+    return '';
+  }
+  if (mode === 'auto') {
+    return askOllamaText(prompt, settings).catch(() => '');
+  }
+  return '';
 }
 
 export async function askGeminiVisionJson({ imageBase64, mimeType = 'image/jpeg', prompt, systemText = '' }, settings = getSettings()) {
@@ -1061,8 +1102,7 @@ async function postGeminiWithFallback(settings, body) {
   throw new Error(`Gemini error (${lastStatus}): ${String(lastMessage).slice(0, 120)}`);
 }
 
-async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '' } = {}) {
-  if (!settings.geminiApiKey) return null;
+function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '', shortReplyHint = false } = {}) {
   const profile = getProfile();
   const profileLine = profile?.summaryText ? `User personal profile & preferences: ${profile.summaryText}` : '';
   const isCodingOrFollowUp = Boolean(
@@ -1071,7 +1111,7 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
       /\b(code|html|css|js|javascript|python|react|node|sql|page|component|script|function|api|bug|error|ui|animation|responsive|theme)\b/i.test(message)
   );
 
-  const systemPrompt = [
+  return [
     isMobile
       ? `You are ${settings.assistantName} Mobile, a calm, concise J.A.R.V.I.S.-style AI assistant running directly on the user's phone (do NOT launch apps or browser windows on the PC unless the user explicitly says "on PC").`
       : `You are ${settings.assistantName}, a calm, concise, intelligent J.A.R.V.I.S.-style AI assistant running on the user's Windows PC.`,
@@ -1104,9 +1144,92 @@ async function callGeminiIfConfigured(message, settings, telemetry, state, { isM
     `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
-      : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
+      : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`,
+    shortReplyHint ? 'Keep replies very short (1-2 crisp sentences max unless writing code).' : ''
   ].filter(Boolean).join('\n');
+}
 
+function parseAiJsonReply(rawText) {
+  const clean = String(rawText || '').trim();
+  if (!clean) return null;
+  try {
+    return JSON.parse(clean);
+  } catch {
+    const fenced = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced) {
+      try {
+        return JSON.parse(fenced[1].trim());
+      } catch {}
+    }
+    const brace = clean.match(/\{[\s\S]*\}/);
+    if (brace) {
+      try {
+        return JSON.parse(brace[0]);
+      } catch {}
+    }
+    return { reply: clean, action: null };
+  }
+}
+
+async function callOllamaBrain(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '' } = {}) {
+  const baseUrl = String(settings?.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+  const model = String(settings?.ollamaModel || 'qwen2.5:1.5b').trim() || 'qwen2.5:1.5b';
+  const systemPrompt = buildSigmaSystemPrompt(message, settings, telemetry, state, {
+    isMobile,
+    preContext,
+    liveContextText,
+    shortReplyHint: true
+  });
+  const turns = preContext?.historyTurns?.length ? preContext.historyTurns : conversationMemory;
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...turns
+      .map((t) => ({
+        role: t.role === 'model' ? 'assistant' : 'user',
+        content: Array.isArray(t.parts) ? t.parts.map((p) => p?.text || '').join('') : String(t.text || '')
+      }))
+      .filter((m) => m.content),
+    { role: 'user', content: message }
+  ];
+
+  const res = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(30000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      messages,
+      stream: false,
+      format: 'json',
+      options: {
+        num_ctx: 2048,
+        temperature: 0.45,
+        num_predict: 220
+      }
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Ollama HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`);
+  }
+  const data = await res.json();
+  const rawContent = data?.message?.content || data?.response || '';
+  const parsed = parseAiJsonReply(rawContent);
+  if (!parsed?.reply) {
+    throw new Error('Ollama returned an empty response');
+  }
+  pushMemory('user', message);
+  pushMemory('model', parsed.reply);
+  return { ...parsed, brainModel: model };
+}
+
+async function callGeminiIfConfigured(message, settings, telemetry, state, { isMobile = false, preContext = null, liveContextText = '' } = {}) {
+  if (!settings.geminiApiKey) return null;
+  const systemPrompt = buildSigmaSystemPrompt(message, settings, telemetry, state, {
+    isMobile,
+    preContext,
+    liveContextText
+  });
   const turns = preContext?.historyTurns?.length ? preContext.historyTurns : conversationMemory;
   const payload = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -1983,6 +2106,9 @@ export async function processAssistantInput(rawInput, context = {}) {
     return {
       ...result,
       ...(keepVoiceAlive ? { continueListening: true } : {}),
+      brainMode: normalizeBrainMode(curSettings.brainMode),
+      brainUsed: result?.brainUsed || 'local',
+      brainModel: result?.brainModel || '',
       spokenReply: result?.spokenReply || buildSpokenSummary(result?.reply || ''),
       taskId: task.id,
       verified: isErr ? false : result?.verified !== false,
@@ -2277,6 +2403,30 @@ async function executeAssistantCommand(rawInput, context = {}) {
     screenShareActive = false;
     updateSettings({ screenPermissionGranted: false });
     return { reply: `Screen awareness permission revoked, ${settings.userName}.`, action: 'screen_permission_revoked', screenPermissionGranted: false, screenShareActive: false };
+  }
+
+  const brainCmd = lower.match(/^(?:(?:set|switch|change|use)\s+)?(?:sigma\s+)?brain(?:\s+mode)?\s*(?:to|=|:)?\s*(auto|gemini|ollama|offline|local|status)$/);
+  if (brainCmd) {
+    const req = brainCmd[1];
+    if (req === 'status') {
+      const mode = normalizeBrainMode(settings.brainMode);
+      return {
+        reply: `Brain mode is ${mode.toUpperCase()}, ${settings.userName}. Gemini: ${settings.geminiModel} | Offline Ollama: ${settings.ollamaModel || 'qwen2.5:1.5b'}.`,
+        action: 'brain_status',
+        brainMode: mode,
+        brainUsed: 'local'
+      };
+    }
+    const nextMode = req === 'offline' || req === 'local' ? 'ollama' : normalizeBrainMode(req);
+    const updated = updateSettings({ brainMode: nextMode });
+    return {
+      reply: `Brain set to ${nextMode.toUpperCase()}, ${settings.userName}.${nextMode === 'auto' ? ' Using Gemini first, with Ollama fallback when offline.' : nextMode === 'ollama' ? ` Using offline Ollama (${updated.ollamaModel || 'qwen2.5:1.5b'}).` : ' Using Gemini only.'}`,
+      action: 'set_brain_mode',
+      brainMode: nextMode,
+      brainUsed: 'local',
+      settingsChanged: { brainMode: nextMode },
+      verified: true
+    };
   }
 
   if (
@@ -3257,7 +3407,61 @@ async function executeAssistantCommand(rawInput, context = {}) {
     }
   }
 
-  if (settings.geminiApiKey) {
+  const brainMode = normalizeBrainMode(settings.brainMode);
+  const tryOllamaFallback = async (geminiErr = null) => {
+    if (taskId) updateTask(taskId, { status: 'Thinking', progress: 72, currentAction: `Reasoning offline with Ollama (${settings.ollamaModel || 'qwen2.5:1.5b'})...` });
+    try {
+      const telemetry = await getTelemetry();
+      const state = getState();
+      const ai = await callOllamaBrain(input, settings, telemetry, state, {
+        isMobile,
+        preContext: context?.preContext || null,
+        liveContextText: liveCtx?.contextText || ''
+      });
+      if (ai && ai.reply) {
+        const execResult = await executeStructuredAction(ai.action, { isMobile, input });
+        appendHistory({ input, action: execResult.tag || 'ollama', ok: true });
+        return {
+          reply: execResult.overrideReply || ai.reply,
+          action: execResult.tag || 'ai',
+          brainUsed: 'ollama',
+          brainModel: ai.brainModel || settings.ollamaModel || 'qwen2.5:1.5b',
+          phoneAction: execResult.phoneAction || null,
+          stateChanged: Boolean(execResult.stateChanged),
+          timer: execResult.timer || null,
+          shutdownSigma: Boolean(execResult.shutdownSigma)
+        };
+      }
+    } catch (ollamaErr) {
+      appendHistory({ input, action: 'ollama_error', ok: false });
+      const liveFallback = buildLiveAnswerFallback(input, liveCtx);
+      if (liveFallback) {
+        appendHistory({ input, action: 'live_news', ok: true });
+        return { reply: liveFallback, action: 'live_news', brainUsed: 'local' };
+      }
+      if (brainMode === 'ollama') {
+        return {
+          reply: `Offline Ollama brain is not reachable (${ollamaErr.message}), ${settings.userName}. Start Ollama and run: ollama pull ${settings.ollamaModel || 'qwen2.5:1.5b'}`,
+          action: 'error',
+          brainUsed: 'local'
+        };
+      }
+      const errSummary = geminiErr ? `${geminiErr.message} / Ollama: ${ollamaErr.message}` : ollamaErr.message;
+      return {
+        reply: `My cloud and offline AI brains could not respond (${errSummary}), ${settings.userName}. Local system commands remain active.`,
+        action: 'error',
+        brainUsed: 'local'
+      };
+    }
+    return null;
+  };
+
+  if (brainMode === 'ollama') {
+    const offRes = await tryOllamaFallback(null);
+    if (offRes) return offRes;
+  }
+
+  if (brainMode !== 'ollama' && settings.geminiApiKey) {
     if (taskId) updateTask(taskId, { status: 'Thinking', progress: 65, currentAction: 'Reasoning with Gemini AI...' });
     try {
       const telemetry = await getTelemetry();
@@ -3273,6 +3477,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
         return {
           reply: execResult.overrideReply || ai.reply,
           action: execResult.tag || 'ai',
+          brainUsed: 'gemini',
+          brainModel: settings.geminiModel || 'gemini',
           phoneAction: execResult.phoneAction || null,
           stateChanged: Boolean(execResult.stateChanged),
           timer: execResult.timer || null,
@@ -3284,19 +3490,28 @@ async function executeAssistantCommand(rawInput, context = {}) {
       const liveFallback = buildLiveAnswerFallback(input, liveCtx);
       if (liveFallback) {
         appendHistory({ input, action: 'live_news', ok: true });
-        return { reply: liveFallback, action: 'live_news' };
+        return { reply: liveFallback, action: 'live_news', brainUsed: 'local' };
+      }
+      if (brainMode === 'auto') {
+        const offRes = await tryOllamaFallback(err);
+        if (offRes) return offRes;
       }
       if (/^(hi|hello|hey|sigma|wake up|are you there)/.test(lower)) {
         return {
           reply: `${getTimeGreeting(settings.userName)} Local Sigma systems are online (cloud AI is currently busy).`,
-          action: 'greeting'
+          action: 'greeting',
+          brainUsed: 'local'
         };
       }
       return {
         reply: `My cloud AI link encountered an error (${err.message}), ${settings.userName}. Local system commands remain active.`,
-        action: 'error'
+        action: 'error',
+        brainUsed: 'local'
       };
     }
+  } else if (brainMode === 'auto' && !settings.geminiApiKey) {
+    const offRes = await tryOllamaFallback(null);
+    if (offRes) return offRes;
   }
 
   if (liveCtx?.contextText) {
