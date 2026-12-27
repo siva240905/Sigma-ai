@@ -67,8 +67,10 @@ let commandInterimText = '';
 let commandLastFinalIdx = -1;
 let commandSilenceTimer = null;
 let lastReportedTranscript = '';
+let lastReportedState = '';
 let lastTranscriptSentAt = 0;
 let transcriptTelemetryTimer = null;
+let pillReplyTimer = null;
 
 function getSpeechLang() {
   const lang = String(settings?.speechLang || '').trim();
@@ -121,27 +123,82 @@ function defaultLivePrompt() {
   return getSpeechLang().startsWith('ta') ? 'கேக்குறேன்… பேசுங்க bro' : 'Listening… speak now';
 }
 
-function updateLiveTranscript(text, { force = false } = {}) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (pillLive) {
-    pillLive.textContent = clean || defaultLivePrompt();
-    pillLive.classList.toggle('has-transcript', Boolean(clean));
+function clearPillReplyTimer() {
+  if (pillReplyTimer) {
+    clearTimeout(pillReplyTimer);
+    pillReplyTimer = null;
   }
+}
+
+function setPillLiveLabel(text, reason = 'update') {
+  if (!pillLive) return;
+  const next = String(text || '');
+  if (pillLive.textContent !== next) {
+    pillLive.textContent = next;
+    console.log(`[Sigma Pill] Label (${reason}):`, next || '(cleared)');
+  }
+}
+
+function pushLiveOrbState(state, transcript, detail, { force = false } = {}) {
   const now = Date.now();
-  if (!force && clean === lastReportedTranscript && now - lastTranscriptSentAt < 250) return;
-  if (transcriptTelemetryTimer) {
-    clearTimeout(transcriptTelemetryTimer);
-    transcriptTelemetryTimer = null;
+  const cleanTranscript = String(transcript || '').replace(/\s+/g, ' ').trim();
+  if (!force && cleanTranscript === lastReportedTranscript && state === lastReportedState && now - lastTranscriptSentAt < 250) {
+    return;
   }
-  const flush = () => {
-    lastReportedTranscript = clean;
+  const sendNow = () => {
+    transcriptTelemetryTimer = null;
+    lastReportedTranscript = cleanTranscript;
+    lastReportedState = state;
     lastTranscriptSentAt = Date.now();
-    postOrbTelemetry({ transcript: clean, detail: clean || (activeMode === 'command' ? 'LISTENING' : idleLabel()) });
+    postOrbTelemetry({
+      state,
+      transcript: cleanTranscript,
+      detail: detail || cleanTranscript || idleLabel()
+    });
   };
   if (force || now - lastTranscriptSentAt >= 120) {
-    flush();
-  } else {
-    transcriptTelemetryTimer = setTimeout(flush, 120);
+    if (transcriptTelemetryTimer) {
+      clearTimeout(transcriptTelemetryTimer);
+      transcriptTelemetryTimer = null;
+    }
+    sendNow();
+  } else if (!transcriptTelemetryTimer) {
+    transcriptTelemetryTimer = setTimeout(sendNow, Math.max(20, 120 - (now - lastTranscriptSentAt)));
+  }
+}
+
+function updateLiveTranscript(text, { force = false } = {}) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const display = clean || (activeMode === 'command' || desiredMode === 'command' ? defaultLivePrompt() : '');
+  if (sigmaPill) sigmaPill.classList.remove('has-reply');
+  clearPillReplyTimer();
+  setPillLiveLabel(display, clean ? 'heard' : 'listening');
+  if (pillLive) {
+    pillLive.classList.toggle('has-transcript', Boolean(clean));
+  }
+  pushLiveOrbState(
+    activeMode === 'command' || desiredMode === 'command' ? 'listening' : sigmaPill?.dataset.state || 'idle',
+    clean,
+    clean || (activeMode === 'command' ? 'LISTENING' : idleLabel()),
+    { force }
+  );
+}
+
+function showPillReply(text, { holdMs = 0 } = {}) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return;
+  clearPillReplyTimer();
+  if (sigmaPill) sigmaPill.classList.add('has-reply');
+  if (pillLive) pillLive.classList.remove('has-transcript');
+  setPillLiveLabel(clean, 'reply');
+  pushLiveOrbState(sigmaPill?.dataset.state || 'speaking', clean, clean, { force: true });
+  if (holdMs > 0) {
+    pillReplyTimer = setTimeout(() => {
+      pillReplyTimer = null;
+      if (sigmaPill?.dataset.state !== 'listening' && sigmaPill?.dataset.state !== 'speaking') {
+        setOrbState('idle', idleLabel());
+      }
+    }, holdMs);
   }
 }
 
@@ -431,12 +488,26 @@ function setOrbState(state, text) {
     talkBtn.classList.toggle('live', state === 'listening');
     talkBtn.textContent = state === 'listening' ? '⏹ Stop' : '🎙️ Talk to Sigma';
   }
-  if (state === 'listening' && pillLive && !pillLive.textContent.trim()) {
-    pillLive.textContent = defaultLivePrompt();
+  if (state === 'listening') {
+    clearPillReplyTimer();
+    if (sigmaPill) sigmaPill.classList.remove('has-reply');
+    const live = getLiveCommandTranscript();
+    setPillLiveLabel(live || defaultLivePrompt(), live ? 'heard' : 'listening');
+  } else if (state === 'idle') {
+    clearPillReplyTimer();
+    if (sigmaPill) sigmaPill.classList.remove('has-reply');
+    if (pillLive) pillLive.classList.remove('has-transcript');
+    setPillLiveLabel('', 'idle');
+  } else if (state === 'thinking') {
+    clearPillReplyTimer();
+    if (sigmaPill) sigmaPill.classList.remove('has-reply');
+    if (pillLive) pillLive.classList.remove('has-transcript');
+    setPillLiveLabel('', 'thinking');
   }
   if (state !== lastPostedSiriState) {
     lastPostedSiriState = state;
-    postOrbTelemetry({ state, detail: text || '', ...(state !== 'listening' ? { transcript: '' } : {}) });
+    const tx = state === 'listening' ? getLiveCommandTranscript() : state === 'speaking' ? String(pillLive?.textContent || '').trim() : '';
+    pushLiveOrbState(state, tx, text || '', { force: true });
   }
 }
 
@@ -472,7 +543,12 @@ function resumeAfterSpeech() {
 function speak(text, onDone = null) {
   if (!settings.ttsEnabled || (!settings.hasElevenLabsVoice && !('speechSynthesis' in window))) {
     muteUntil = 0;
-    setOrbState('idle', idleLabel());
+    if (text && !onDone) {
+      if (sigmaPill) sigmaPill.dataset.state = 'idle';
+      showPillReply(text, { holdMs: 3500 });
+    } else {
+      setOrbState('idle', idleLabel());
+    }
     if (onDone) onDone();
     else resumeAfterSpeech();
     return;
@@ -485,6 +561,7 @@ function speak(text, onDone = null) {
     try { recognition.abort(); } catch {}
   }
   setOrbState('speaking', 'SPEAKING');
+  showPillReply(text);
   speakWithVoice({
     text,
     voiceName: settings.voiceName || '',
@@ -567,6 +644,9 @@ async function runCommand(text) {
     if (isBridgeMode) {
       continuousVoiceActive = Boolean(res.continueListening && !res.shutdownSigma);
       continuousNoSpeechRetries = 0;
+      if (res.reply && settings.ttsEnabled && spoken) {
+        showPillReply(res.reply);
+      }
       // Windows speaker playback and listen_command/resume_wake events are coordinated by server.js
       if (!settings.ttsEnabled || !spoken) {
         setWaitingForServer(false);
@@ -574,7 +654,11 @@ async function runCommand(text) {
         muteUntil = Date.now() + 250;
         if (res.shutdownSigma) setTimeout(closeOrbWindow, 250);
         else if (res.continueListening) startCommandListening();
-        else {
+        else if (res.reply) {
+          setOrbState('idle', idleLabel());
+          showPillReply(res.reply, { holdMs: 3500 });
+          resumeAfterSpeech();
+        } else {
           setOrbState('idle', idleLabel());
           resumeAfterSpeech();
         }
@@ -751,7 +835,7 @@ function initVoice() {
         continuousNoSpeechRetries = 0;
         continuousNetworkRetries = 0;
         refreshCommandSafetyTimer();
-        updateLiveTranscript(combinedLive);
+        updateLiveTranscript(combinedLive, { force: true });
         if (combinedLive) {
           scheduleSilenceCommit(SILENCE_SUBMIT_MS);
         }
@@ -767,6 +851,9 @@ function initVoice() {
 
       if (activeMode === 'wake') {
         if (!seg.isFinal) {
+          if (wakeRx.test(trimmed)) {
+            updateLiveTranscript(trimmed);
+          }
           // Fast interim flush if user spoke bare "Hey Sigma" and paused
           if (wakeRx.test(trimmed)) {
             const afterInterim = trimmed
@@ -1124,6 +1211,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   settings = await api('/api/settings').catch(() => settings);
   applyRecognitionLang();
   applyAccentAndLangUi();
+  setOrbState('idle', idleLabel());
   if (!isBridgeMode) {
     bringOrbFront(false);
     refreshConversationHistory();
@@ -1235,5 +1323,4 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       }
     };
   } catch {}
-  setOrbState('idle', idleLabel());
 })();

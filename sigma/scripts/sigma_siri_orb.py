@@ -352,6 +352,8 @@ class SiriOrbApp:
 
         self.stdin_thread = threading.Thread(target=self._read_stdin, daemon=True)
         self.stdin_thread.start()
+        self.poll_thread = threading.Thread(target=self._poll_server_state, daemon=True)
+        self.poll_thread.start()
 
         # Consume Windows STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide) cleanly,
         # render initial frame, and wait for 'show'.
@@ -436,13 +438,14 @@ class SiriOrbApp:
             self.last_battery_check = now_s
 
         clock_str = format_pill_clock()
-        idle_key = (self.state, clock_str, self.last_battery, self.accent_rgb)
-        if not force and self.state == 'idle' and self.last_idle_key == idle_key:
+        idle_key = (self.state, clock_str, self.last_battery, self.accent_rgb, self.transcript)
+        if not force and self.state == 'idle' and not self.transcript and self.last_idle_key == idle_key:
             return
         self.last_idle_key = idle_key
 
+        show_drawer = (self.state == 'listening') or (self.state == 'speaking' and bool(self.transcript)) or (bool(self.transcript) and self.state != 'idle')
         w, h = PILL_W * SCALE, PILL_H * SCALE
-        cur_h = (PILL_H if self.state == 'listening' else PILL_H_BASE) * SCALE
+        cur_h = (PILL_H if show_drawer else PILL_H_BASE) * SCALE
         pad = 4 * SCALE
         pill_rect = (pad, pad, w - pad, cur_h - pad)
         radius = (PILL_H_BASE * SCALE - pad * 2) // 2
@@ -564,9 +567,9 @@ class SiriOrbApp:
                 fill=bar_col,
             )
 
-        # Expandable row 2 (.pill-live) when listening
-        if self.state == 'listening':
-            live_text = self.transcript or 'கேக்குறேன்… பேசுங்க bro'
+        # Expandable row 2 (.pill-live): live heard transcript when listening, or Sigma reply when speaking
+        if show_drawer:
+            live_text = self.transcript or ('கேக்குறேன்… பேசுங்க bro' if self.state == 'listening' else '')
             live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
             max_text_w = w - 2 * pad - 44 * SCALE
             txt = live_text
@@ -577,7 +580,8 @@ class SiriOrbApp:
                 txt = txt[1:]
             if txt != live_text:
                 txt = '...' + txt.lstrip()
-            d2.text((w // 2, live_cy), txt, font=self.transcript_font, fill=(223, 244, 255, 255), anchor='mm')
+            if txt:
+                d2.text((w // 2, live_cy), txt, font=self.transcript_font, fill=(223, 244, 255, 255), anchor='mm')
 
         final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
@@ -642,6 +646,25 @@ class SiriOrbApp:
             return 0
 
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _poll_server_state(self):
+        last_sig = None
+        while True:
+            try:
+                if self.visible and self.port:
+                    url = f'http://127.0.0.1:{self.port}/api/orb/status'
+                    with urllib.request.urlopen(url, timeout=0.6) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    st = str(data.get('state') or 'idle').lower()
+                    tx = str(data.get('transcript') or '').strip()
+                    ac = str(data.get('accentColor') or '').strip()
+                    sig = (st, tx, ac)
+                    if sig != last_sig:
+                        last_sig = sig
+                        self.cmd_queue.put({'op': 'state', 'state': st, 'transcript': tx, **({'accent': ac} if ac else {})})
+            except Exception:
+                pass
+            time.sleep(0.14 if self.state == 'listening' else 0.22)
 
     def _read_stdin(self):
         for raw_line in sys.stdin:
@@ -722,11 +745,11 @@ class SiriOrbApp:
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             if 'transcript' in cmd:
                 self.transcript = str(cmd.get('transcript') or '').strip()
-            if self.state != 'listening':
+            if self.state == 'idle':
                 self.transcript = ''
             if self.visible:
                 self._render_frame(force=True)
-            return {'ok': True, 'state': self.state}
+            return {'ok': True, 'state': self.state, 'transcript': self.transcript}
 
         return {'ok': False, 'error': f'Unknown op: {op}'}
 

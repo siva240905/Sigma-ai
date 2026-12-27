@@ -464,8 +464,9 @@ async function handleRequest(req, res) {
         await new Promise((r) => setTimeout(r, 220));
       }
       lastOrbTelemetry.state = 'listening';
+      lastOrbTelemetry.transcript = '';
       lastOrbTelemetry.detail = 'LISTENING';
-      runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+      runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
       if (!body.fast || firstGreeting) {
         broadcastSse('listen_command', { timestamp: Date.now() });
       }
@@ -999,11 +1000,13 @@ async function handleRequest(req, res) {
         await new Promise((r) => setTimeout(r, 220));
         if (result.continueListening) {
           lastOrbTelemetry.state = 'listening';
-          runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+          lastOrbTelemetry.transcript = '';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
           broadcastSse('listen_command', { timestamp: Date.now() });
         } else {
           lastOrbTelemetry.state = 'idle';
-          runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
+          lastOrbTelemetry.transcript = '';
+          runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
           broadcastSse('resume_wake', { timestamp: Date.now() });
         }
       }
@@ -1145,6 +1148,7 @@ async function handleRequest(req, res) {
     if (pathname === '/api/orb/status' && req.method === 'GET') {
       return sendJson(res, 200, {
         ...lastOrbTelemetry,
+        accentColor: getSettings().accentColor || '#22d3ee',
         orbClients: [...sseClients].filter((c) => c._sigmaRole === 'orb').length
       });
     }
@@ -1332,11 +1336,13 @@ async function handleRequest(req, res) {
         await new Promise((r) => setTimeout(r, 220));
         if (result.continueListening) {
           lastOrbTelemetry.state = 'listening';
-          runSiriOrb({ op: 'state', state: 'listening' }).catch(() => {});
+          lastOrbTelemetry.transcript = '';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
           broadcastSse('listen_command', { timestamp: Date.now() });
         } else {
           lastOrbTelemetry.state = 'idle';
-          runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
+          lastOrbTelemetry.transcript = '';
+          runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
           broadcastSse('resume_wake', { timestamp: Date.now() });
         }
       }
