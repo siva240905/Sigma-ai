@@ -182,32 +182,79 @@ function splitSpeechChunks(text, maxLen = 120) {
   return chunks.filter(Boolean);
 }
 
+function pickEnglishIndiaVoice(preferredName = '') {
+  const voices = refreshVoices();
+  if (!voices.length) return null;
+  const enInVoices = voices.filter((v) => /^en[-_]in\b/i.test(String(v.lang || '').trim()));
+  const pref = String(preferredName || '').trim().toLowerCase();
+  if (enInVoices.length) {
+    if (pref && !/^(normal|default|system|standard|reset|none)$/.test(pref)) {
+      const direct = findMatchingVoice(enInVoices, pref);
+      if (direct) return direct;
+    }
+    return enInVoices.find((v) => /natural|online|neerja|heera|prabhat|ravi/i.test(v.name)) || enInVoices[0];
+  }
+  return (
+    pickSpeechVoice(preferredName) ||
+    voices.find((v) => /^en/i.test(String(v.lang || ''))) ||
+    voices.find((v) => v.default) ||
+    voices[0] ||
+    null
+  );
+}
+
 function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEnd, onError }) {
   if (!('speechSynthesis' in window)) {
     if (onEnd) onEnd();
     return false;
   }
-  window.speechSynthesis.cancel();
+  try {
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.resume();
+  } catch {}
 
   speakTimer = setTimeout(async () => {
     speakTimer = null;
     if (seq !== speakSeq) return;
     const requested = String(voiceName || '').trim();
     const containsTamil = hasTamilText(text);
-    if (containsTamil || (requested && !/^(normal|default|system|standard|reset|none)$/i.test(requested))) {
-      await waitForVoices(400);
-      if (seq !== speakSeq) return;
-    }
+    const voices = await waitForVoices(400);
+    if (seq !== speakSeq) return;
 
     const chunks = splitSpeechChunks(text, 120);
     if (!chunks.length) {
       if (onEnd) onEnd();
       return;
     }
-    const voice = containsTamil ? pickTamilVoice(requested) : pickSpeechVoice(requested);
-    if (containsTamil && !voice) {
-      console.warn('[Sigma TTS] No Tamil voice installed (lang ta*); setting utterance.lang = "ta-IN".');
+    let voice = containsTamil ? pickTamilVoice(requested) : pickSpeechVoice(requested);
+    let effectiveLang = '';
+    if (containsTamil) {
+      if (voice) {
+        effectiveLang = voice.lang || 'ta-IN';
+      } else {
+        voice = pickEnglishIndiaVoice(requested);
+        effectiveLang = voice?.lang || 'en-IN';
+        console.warn(
+          '[Sigma TTS] No ta-IN voice found; falling back to en-IN voice:',
+          voice?.name || '(browser default)',
+          effectiveLang
+        );
+      }
+    } else {
+      if (!voice) {
+        voice = pickEnglishIndiaVoice(requested);
+      }
+      effectiveLang = voice?.lang || 'en-IN';
     }
+    console.log(
+      '[Sigma TTS] Selected voice:',
+      voice ? voice.name : '(browser default)',
+      '| lang:',
+      effectiveLang,
+      '| available:',
+      voices.length
+    );
+
     let done = false;
     let watchdog = null;
     let resumeTimer = null;
@@ -234,13 +281,8 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
         return;
       }
       const utterance = new SpeechSynthesisUtterance(chunks[idx]);
-      if (containsTamil) {
-        if (voice) utterance.voice = voice;
-        utterance.lang = 'ta-IN';
-      } else if (voice) {
-        utterance.voice = voice;
-        if (voice.lang) utterance.lang = voice.lang;
-      }
+      if (voice) utterance.voice = voice;
+      utterance.lang = effectiveLang || 'en-IN';
       utterance.rate = rate;
       utterance.onstart = () => {
         if (!started) {
@@ -254,6 +296,10 @@ function speakViaBrowser({ seq, text, voiceName = '', rate = 1.03, onStart, onEn
         if (done || seq !== speakSeq) return;
         speakNext(idx + 1);
       };
+      try {
+        if (idx === 0) window.speechSynthesis.cancel();
+        window.speechSynthesis.resume();
+      } catch {}
       window.speechSynthesis.speak(utterance);
     };
     speakNext(0);
