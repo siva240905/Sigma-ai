@@ -50,6 +50,13 @@ import {
   isNewsHeadlineRequest
 } from './live-news.js';
 import {
+  APP_ALIASES,
+  extractCommandIntent,
+  fuzzyMatchApp,
+  normalizeAppQuery,
+  resolveCanonicalAlias
+} from './app-aliases.js';
+import {
   completeTask,
   createConfirmation,
   createTask,
@@ -635,9 +642,19 @@ export async function resolveAndOpenApp(rawName) {
   }
 
   const compact = cleaned.replace(/[^a-z0-9]/g, '');
-  const mapped =
+  let mapped =
     APP_MAP[cleaned] ||
     Object.entries(APP_MAP).find(([k]) => k.replace(/[^a-z0-9]/g, '') === compact)?.[1];
+  if (!mapped) {
+    const aliasHit = resolveCanonicalAlias(rawName);
+    if (aliasHit) {
+      mapped = APP_MAP[aliasHit.entry.appKey] || APP_MAP[aliasHit.key];
+      if (!mapped && SITE_MAP[aliasHit.entry.appKey]) {
+        await openSafeUrl(SITE_MAP[aliasHit.entry.appKey]);
+        return { label: aliasHit.entry.label, kind: 'url' };
+      }
+    }
+  }
   if (mapped) {
     const hasFileTarget = Boolean(mapped.target && fs.existsSync(mapped.target));
     await launchTarget(
@@ -659,7 +676,30 @@ export async function resolveAndOpenApp(rawName) {
   const starts = startApps.find((a) => a.Name.toLowerCase().startsWith(cleaned));
   const compactStarts = compact ? startApps.find((a) => a.Name.toLowerCase().replace(/[^a-z0-9]/g, '').startsWith(compact)) : null;
   const contains = startApps.find((a) => a.Name.toLowerCase().includes(cleaned));
-  const match = exact || compactExact || starts || compactStarts || contains;
+  let match = exact || compactExact || starts || compactStarts || contains;
+  if (!match) {
+    const fuzzy = fuzzyMatchApp(rawName, { installedApps: startApps, mode: 'open' });
+    if (fuzzy.confident && fuzzy.best) {
+      if (fuzzy.best.appId) {
+        await launchTarget('', fuzzy.best.appId);
+        return { label: fuzzy.best.label, kind: 'app', procHint: fuzzy.best.proc || fuzzy.best.label.replace(/\s+/g, '') };
+      }
+      if (fuzzy.best.kind === 'site' && SITE_MAP[fuzzy.best.appKey]) {
+        await openSafeUrl(SITE_MAP[fuzzy.best.appKey]);
+        return { label: fuzzy.best.label, kind: 'url' };
+      }
+      const fuzzyMapped = APP_MAP[fuzzy.best.appKey] || APP_MAP[fuzzy.best.canonical];
+      if (fuzzyMapped) {
+        const hasFile = Boolean(fuzzyMapped.target && fs.existsSync(fuzzyMapped.target));
+        await launchTarget(
+          hasFile || !fuzzyMapped.appId ? fuzzyMapped.target || '' : '',
+          hasFile ? null : fuzzyMapped.appId || null,
+          fuzzyMapped.args || []
+        );
+        return { label: fuzzyMapped.label, kind: 'app', procHint: fuzzyMapped.proc || fuzzy.best.proc };
+      }
+    }
+  }
 
   if (match) {
     await launchTarget('', match.AppID);
@@ -702,27 +742,52 @@ export async function isProcessRunning(procHint) {
   return Boolean(res.ok && res.stdout.includes('RUNNING'));
 }
 
+export async function getRunningAppNames() {
+  try {
+    const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+      timeout: 3500,
+      windowsHide: true
+    });
+    const set = new Set();
+    for (const line of String(stdout || '').split(/\r?\n/)) {
+      const proc = line.split(',')[0]?.replace(/^"|"$/g, '').replace(/\.exe$/i, '').trim();
+      if (proc && proc !== 'svchost' && proc !== 'conhost' && proc !== 'System' && proc !== 'Registry') {
+        set.add(proc);
+      }
+    }
+    return [...set];
+  } catch {
+    return [];
+  }
+}
+
 export async function closeAppByName(rawName) {
-  const cleaned = rawName
-    .trim()
-    .replace(/[.!?]+$/, '')
-    .replace(/^(?:the|my)\s+/i, '')
-    .replace(/\s+(?:app|application|program|window)$/i, '')
-    .trim()
-    .toLowerCase();
+  const norm = normalizeAppQuery(rawName);
+  const cleaned = norm.cleaned;
 
   if (!cleaned || cleaned === 'explorer' || cleaned === 'file explorer') return null;
 
-  const mapped = APP_MAP[cleaned];
-  const procCandidate = mapped?.proc || cleaned.replace(/\s+/g, '');
-  const safeName = procCandidate.replace(/[^a-zA-Z0-9._-]/g, '');
+  const aliasHit = resolveCanonicalAlias(rawName);
+  let mapped = APP_MAP[cleaned] || (aliasHit ? APP_MAP[aliasHit.entry.appKey] || APP_MAP[aliasHit.key] : null);
+  let procCandidate = mapped?.proc || aliasHit?.entry?.proc || norm.compactLatin || cleaned.replace(/\s+/g, '');
+
+  if (!mapped && !aliasHit) {
+    const running = await getRunningAppNames();
+    const fuzzy = fuzzyMatchApp(rawName, { runningApps: running, mode: 'close' });
+    if (fuzzy.confident && fuzzy.best) {
+      mapped = APP_MAP[fuzzy.best.appKey] || APP_MAP[fuzzy.best.canonical] || null;
+      procCandidate = mapped?.proc || fuzzy.best.proc || procCandidate;
+    }
+  }
+
+  const safeName = String(procCandidate || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safeName) return null;
 
   const excludePs = buildExcludeOrbTreePs();
   const psScript = `${excludePs}; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $orbPids.Contains([int]$_.Id) -and ($_.ProcessName -ieq '${safeName}' -or $_.ProcessName -like '*${safeName}*') }; if ($p) { $name = $p[0].ProcessName; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $name }`;
   const res = await runShellCommand(psScript);
   if (res.ok && res.stdout) {
-    return mapped?.label || res.stdout.split(/\r?\n/)[0].trim();
+    return mapped?.label || aliasHit?.entry?.label || res.stdout.split(/\r?\n/)[0].trim();
   }
   return null;
 }
@@ -1010,21 +1075,23 @@ export async function findYouTubeVideo(rawQuery) {
   }
 }
 
-async function postGemini(model, apiKey, body) {
+async function postGemini(model, apiKey, body, timeoutMs = 15000) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
   return fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify(body)
   });
 }
 
-async function postGeminiWithFallback(settings, body) {
+async function postGeminiWithFallback(settings, body, opts = {}) {
   const preferred = (settings.geminiModel || 'gemini-3.1-flash-lite').trim();
-  const candidates = [...new Set([preferred, ...FALLBACK_MODELS])];
+  const allCandidates = [...new Set([preferred, ...FALLBACK_MODELS])];
+  const candidates = Number(opts?.maxAttempts) > 0 ? allCandidates.slice(0, Number(opts.maxAttempts)) : allCandidates;
+  const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
   let lastStatus = 0;
   let lastMessage = '';
   let hadBusy = false;
@@ -1033,7 +1100,7 @@ async function postGeminiWithFallback(settings, body) {
     const model = candidates[i];
     let res;
     try {
-      res = await postGemini(model, settings.geminiApiKey, body);
+      res = await postGemini(model, settings.geminiApiKey, body, timeoutMs);
     } catch (err) {
       hadBusy = true;
       lastMessage = err?.message || 'Network timeout';
@@ -1969,18 +2036,27 @@ export async function processAssistantInput(rawInput, context = {}) {
 
   const lowerRaw = rawTrimmed.toLowerCase().replace(/[.!?]+$/, '').trim();
   const pendingConfirm = getLatestPendingConfirmation();
-  const isNegativeConfirm = /^(?:no|n|cancel|deny|abort|stop|don't|do not|never|revoke|disable)(?:\s+.*)?$/i.test(lowerRaw);
+  const isNegativeConfirm = /^(?:no|n|nope|cancel|deny|abort|stop|don't|do not|never|revoke|disable|illa|illai|vendam|venam|இல்ல|இல்லை|வேண்டாம்)(?:\s+.*)?$/iu.test(lowerRaw);
   const isAlwaysScreenPhrase =
     pendingConfirm?.kind === 'screen_permission' &&
     !isNegativeConfirm &&
     (/\balways\b/i.test(lowerRaw) || /^(?:always\s+(?:allow|hello|halo|alow|screen)|allow\s+always|yes\s+always)$/i.test(lowerRaw));
+  const isAppConfirmEcho =
+    pendingConfirm?.kind === 'app_confirm' &&
+    !isNegativeConfirm &&
+    Boolean(pendingConfirm.prompt) &&
+    (() => {
+      const cand = pendingConfirm.prompt.replace(/-a\s+bro\??$/i, '').trim().toLowerCase();
+      return Boolean(cand && (lowerRaw === cand || lowerRaw.includes(cand)));
+    })();
   if (
     pendingConfirm &&
     !isNegativeConfirm &&
-    (/^(?:yes|y|yeah|yep|yup|sure|allow|allow once|always|always allow|always hello|allow always|always allow screen|allow screen|always allow to see(?: the)? screen|confirm|proceed|ok|okay|do it)$/i.test(
+    (/^(?:yes|y|yeah|yep|yup|sure|allow|allow once|always|always allow|always hello|allow always|always allow screen|allow screen|always allow to see(?: the)? screen|confirm|proceed|ok|okay|do it|aama|ama|aam|aa|ha|haan|sari|seri|bro|pannu|open pannu|close pannu|moodu|thira|ஆமா|சரி|ஓகே|பண்ணு)$/iu.test(
       lowerRaw
     ) ||
-      isAlwaysScreenPhrase)
+      isAlwaysScreenPhrase ||
+      isAppConfirmEcho)
   ) {
     const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /\balways\b/i.test(lowerRaw);
     if (pendingConfirm.kind === 'screen_permission') grantScreenPermission({ persist: alwaysScreen });
@@ -2049,7 +2125,17 @@ export async function processAssistantInput(rawInput, context = {}) {
     });
 
     if (result?.action === 'awaiting_confirmation') {
-      return { ...result, taskId: task.id, conversationId: activeConv.id, conversationTitle: activeConv.title };
+      const keepVoice =
+        (context?.source === 'orb' || context?.source === 'voice' || context?.source === 'gesture') &&
+        curSettings.continuousVoice !== false;
+      return {
+        ...result,
+        ...(keepVoice ? { continueListening: true } : {}),
+        spokenReply: result?.spokenReply || buildSpokenSummary(result?.reply || ''),
+        taskId: task.id,
+        conversationId: activeConv.id,
+        conversationTitle: activeConv.title
+      };
     }
 
     const isErr = result?.action === 'error' || result?.verified === false;
@@ -2158,8 +2244,220 @@ export function consumeFirstWakeGreeting(name = 'Sir') {
   return `${getTimeGreeting(name)} I'm listening.`;
 }
 
+function logIntentFlow(heard, intentStr, matchedApp, actionResult) {
+  console.log(`[SIGMA INTENT] ${heard} -> ${intentStr} -> ${matchedApp || 'none'} -> ${actionResult}`);
+}
+
+async function performCloseCandidate(targetQuery, labelHint, settings, taskId) {
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 55, currentAction: `Closing ${labelHint || targetQuery}...` });
+  const closed = await closeAppByName(targetQuery);
+  if (closed) {
+    await new Promise((r) => setTimeout(r, 320));
+    const stillRunning = await isProcessRunning(closed);
+    if (stillRunning) {
+      return {
+        reply: `Attempted to close ${closed}, but the process is still active, ${settings.userName}.`,
+        action: 'error',
+        verified: false,
+        logResult: `still running (${closed})`
+      };
+    }
+    return {
+      reply: `Closed ${closed} and verified exit, ${settings.userName}.`,
+      action: `close:${closed}`,
+      verified: true,
+      logResult: `closed ${closed}`
+    };
+  }
+  return null;
+}
+
+async function performOpenCandidate(candidate, rawTarget, settings, isMobile, taskId) {
+  if (isMobile) {
+    const mobileTarget = resolveMobileTarget(candidate?.appKey || candidate?.label || rawTarget);
+    if (mobileTarget) {
+      return {
+        reply: `Opening ${mobileTarget.label} on your phone, ${settings.userName}.`,
+        action: 'phone_open_url',
+        phoneAction: mobileTarget,
+        verified: true,
+        logResult: `phone opened ${mobileTarget.label}`
+      };
+    }
+  }
+  const openArg = candidate?.label || candidate?.appKey || rawTarget;
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 45, currentAction: `Launching ${openArg}...` });
+  let opened = await resolveAndOpenApp(openArg);
+  if (!opened && candidate?.appId) {
+    await launchTarget('', candidate.appId);
+    opened = { label: candidate.label, kind: 'app', procHint: candidate.proc || candidate.label.replace(/\s+/g, '') };
+  }
+  if (!opened) return null;
+
+  let verified = true;
+  if (opened.kind === 'app' && opened.procHint) {
+    await new Promise((r) => setTimeout(r, 180));
+    verified = await isProcessRunning(opened.procHint);
+  }
+  return {
+    reply: verified
+      ? `${opened.kind === 'url' ? 'Opening' : 'Launched and verified'} ${opened.label}, ${settings.userName}.`
+      : `Attempted to launch ${opened.label}, but could not confirm its process is running, ${settings.userName}.`,
+    action: verified ? `${opened.kind}:${opened.label}` : 'error',
+    verified,
+    logResult: `${verified ? 'opened' : 'launch attempted'} ${opened.label}`
+  };
+}
+
+function shouldDeferIntentToFixedHandlers(rawText, intent) {
+  const lower = String(rawText || '').toLowerCase();
+  const targetLow = String(intent?.target || '').toLowerCase();
+  if (!intent || intent.action === 'chat' || !intent.target) return true;
+  if (extractRequestedBrowser(rawText)) return true;
+  if (/^(?:the\s+|this\s+|current\s+)?(?:tab|window)$/i.test(targetLow) || /\b(?:tab|window)\b/.test(lower)) return true;
+  if (/\b(?:desktop|downloads|documents|pictures|videos)\s+folder\b/i.test(lower)) return true;
+  if (/\b(?:whatsapp\s+(?:call|msg|message)|send\s+(?:msg|message|mail|email)|call\s+\S+|screen\s*shar|gestures?|screenshot|play\s+song|spotify)\b/i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+async function handleExtractedAppIntent({ heard, rawInput, intent, isMobile, settings, taskId }) {
+  const intentTag = `${intent.action}(${intent.target || ''})`;
+  if (intent.action === 'search') {
+    const qText = String(intent.target || '').trim();
+    if (!qText || /\b(memory|notes?|tasks?|contacts?|history)\b/i.test(qText)) return null;
+    const isYt = /\byoutube\b/i.test(rawInput) || /\byoutube\b/i.test(qText);
+    const cleanQ = qText.replace(/\byoutube\b/gi, '').trim() || qText;
+    const url = isYt
+      ? `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQ)}`
+      : `https://www.google.com/search?q=${encodeURIComponent(cleanQ)}`;
+    if (isMobile) {
+      logIntentFlow(heard, intentTag, isYt ? 'YouTube' : 'Google', `phone search "${cleanQ}"`);
+      return {
+        reply: `Searching ${isYt ? 'YouTube' : 'Google'} on your phone for "${cleanQ}".`,
+        action: isYt ? 'phone_youtube' : 'phone_search',
+        phoneAction: { type: 'open_url', label: `${isYt ? 'YouTube' : 'Google'}: ${cleanQ}`, url }
+      };
+    }
+    await openSafeUrl(url);
+    appendHistory({ input: rawInput, action: isYt ? 'youtube_search' : 'web_search', ok: true });
+    logIntentFlow(heard, intentTag, isYt ? 'YouTube' : 'Google', `opened search "${cleanQ}"`);
+    return { reply: `Searching ${isYt ? 'YouTube' : 'Google'} for "${cleanQ}".`, action: isYt ? 'youtube_search' : 'web_search' };
+  }
+
+  const [installedApps, runningApps] = await Promise.all([
+    getInstalledStartApps().catch(() => []),
+    isMobile ? Promise.resolve([]) : getRunningAppNames()
+  ]);
+
+  const match = fuzzyMatchApp(intent.target, {
+    installedApps,
+    runningApps,
+    mode: intent.action === 'close' ? 'close' : 'open'
+  });
+
+  if (intent.action === 'close') {
+    if (match.confident && match.best) {
+      if (match.best.canonical === 'explorer' || match.best.appKey === 'explorer') {
+        logIntentFlow(heard, intentTag, 'File Explorer', 'protected explorer skipped');
+        return { reply: `File Explorer stays open for system safety, ${settings.userName}.`, action: 'close_guard' };
+      }
+      const res = await performCloseCandidate(match.best.proc || match.best.appKey || match.best.label, match.best.label, settings, taskId);
+      if (res) {
+        appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+        logIntentFlow(heard, intentTag, match.best.label, res.logResult);
+        return { reply: res.reply, action: res.action, verified: res.verified };
+      }
+      logIntentFlow(heard, intentTag, match.best.label, 'not running');
+      return {
+        reply: `${match.best.label} is not running right now, ${settings.userName}.`,
+        action: 'close_not_running',
+        verified: false
+      };
+    }
+
+    if (match.unsure && match.best) {
+      const cand = match.best;
+      const prompt = `${cand.label}-a bro?`;
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'app_confirm',
+        prompt,
+        execute: async () => {
+          const res = await performCloseCandidate(cand.proc || cand.appKey || cand.label, cand.label, settings, taskId);
+          if (res) {
+            appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+            logIntentFlow(heard, `confirm:${intentTag}`, cand.label, res.logResult);
+            return { reply: res.reply, action: res.action, verified: res.verified };
+          }
+          return { reply: `${cand.label} is not running right now, ${settings.userName}.`, action: 'close_not_running', verified: false };
+        }
+      });
+      logIntentFlow(heard, intentTag, `? ${cand.label}`, `asked "${prompt}"`);
+      return {
+        reply: prompt,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+      };
+    }
+
+    logIntentFlow(heard, intentTag, 'none', 'no matching running app');
+    return { reply: `Enthe app-nu puriyala bro — "${intent.target}" close panna mudiyala.`, action: 'close_miss', verified: false };
+  }
+
+  if (intent.action === 'open') {
+    if (match.confident && match.best) {
+      const res = await performOpenCandidate(match.best, intent.target, settings, isMobile, taskId);
+      if (res) {
+        appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+        logIntentFlow(heard, intentTag, match.best.label, res.logResult);
+        return {
+          reply: res.reply,
+          action: res.action,
+          verified: res.verified,
+          ...(res.phoneAction ? { phoneAction: res.phoneAction } : {})
+        };
+      }
+    }
+
+    if (match.unsure && match.best) {
+      const cand = match.best;
+      const prompt = `${cand.label}-a bro?`;
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'app_confirm',
+        prompt,
+        execute: async () => {
+          const res = await performOpenCandidate(cand, cand.label, settings, isMobile, taskId);
+          if (res) {
+            appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+            logIntentFlow(heard, `confirm:${intentTag}`, cand.label, res.logResult);
+            return {
+              reply: res.reply,
+              action: res.action,
+              verified: res.verified,
+              ...(res.phoneAction ? { phoneAction: res.phoneAction } : {})
+            };
+          }
+          return { reply: `${cand.label} launch panna mudiyala bro.`, action: 'error', verified: false };
+        }
+      });
+      logIntentFlow(heard, intentTag, `? ${cand.label}`, `asked "${prompt}"`);
+      return {
+        reply: prompt,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind }
+      };
+    }
+  }
+
+  return null;
+}
+
 async function executeAssistantCommand(rawInput, context = {}) {
-  let input = String(rawInput || '').trim();
+  const heardText = String(rawInput || '').trim();
+  let input = heardText;
   const settings = getSettings();
   const taskId = context?.taskId || '';
   if (!input) {
@@ -2211,6 +2509,33 @@ async function executeAssistantCommand(rawInput, context = {}) {
       reply: `${getTimeGreeting(settings.userName)} How can I help you today?`,
       action: 'greeting'
     };
+  }
+
+  // Before fixed commands: extract structured intent via Gemini (English / Tanglish / Tamil)
+  let extractedIntent = null;
+  if (!context?.skipIntentExtraction && !context?.skipChain) {
+    const looksLikeWorkflow = /^(?:save|run)\s+workflow\b/i.test(lower);
+    const chainedEarly = !isMobile ? splitChainedSteps(input) : [input];
+    if (!looksLikeWorkflow && chainedEarly.length <= 1) {
+      extractedIntent = await extractCommandIntent(input, settings, postGeminiWithFallback);
+      if (!shouldDeferIntentToFixedHandlers(input, extractedIntent)) {
+        const intentHandled = await handleExtractedAppIntent({
+          heard: heardText,
+          rawInput: input,
+          intent: extractedIntent,
+          isMobile,
+          settings,
+          taskId
+        });
+        if (intentHandled) return intentHandled;
+      }
+      logIntentFlow(
+        heardText,
+        `${extractedIntent.action}${extractedIntent.target ? `(${extractedIntent.target})` : ''} [${extractedIntent.via}]`,
+        'none',
+        'fixed/chat pipeline'
+      );
+    }
   }
 
   // Jiwa multilingual Hinglish / Thanglish / alias translation
