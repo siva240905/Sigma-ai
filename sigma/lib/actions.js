@@ -460,46 +460,40 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
   const baseUrl = `http://127.0.0.1:${port}/`;
   const bridgeUrl = `${baseUrl}?bridge=1`;
   const browser = findDesktopBrowser();
-  if (mode !== 'tab') {
-    await runSiriOrb({ op: 'show', port, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
-    if (!forceReopen) {
-      const existing = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
-      if (existing.found) {
-        return browser || 'existing-orb';
-      }
+  await runSiriOrb({ op: 'show', port, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
+  if (!forceReopen) {
+    const existing = await runOrbWindowAction('orb_bridge', { activate: false, topmost: false });
+    if (existing.found) {
+      return browser || 'existing-orb';
     }
-    const profileDir = ensureOrbBrowserProfile(port);
-    if (browser) {
-      const args = [
-        `--user-data-dir=${profileDir}`,
-        `--app=${bridgeUrl}`,
-        '--window-position=-3200,-3200',
-        '--window-size=160,160',
-        '--autoplay-policy=no-user-gesture-required',
-        '--use-fake-ui-for-media-stream',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--disable-extensions',
-        '--disable-sync',
-        '--disable-component-update',
-        '--no-pings',
-        '--renderer-process-limit=1',
-        '--class=SigmaOrb'
-      ];
-      await shellExecute(browser, args);
-      for (const delay of [300, 900, 2000]) {
-        setTimeout(() => {
-          runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
-        }, delay);
-      }
-      return browser;
+  }
+  const profileDir = ensureOrbBrowserProfile(port);
+  if (browser) {
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      `--app=${bridgeUrl}`,
+      '--window-position=-3200,-3200',
+      '--window-size=160,160',
+      '--autoplay-policy=no-user-gesture-required',
+      '--use-fake-ui-for-media-stream',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-component-update',
+      '--no-pings',
+      '--renderer-process-limit=1',
+      '--class=SigmaOrb'
+    ];
+    await shellExecute(browser, args);
+    for (const delay of [300, 900, 2000]) {
+      setTimeout(() => {
+        runOrbWindowAction('orb_bridge', { activate: false, topmost: false }).catch(() => {});
+      }, delay);
     }
-  } else if (browser) {
-    await shellExecute(browser, [baseUrl]);
     return browser;
   }
-  await shellExecute(baseUrl);
-  return 'default-browser';
+  return 'siri-pill-only';
 }
 
 export async function runShellCommand(command) {

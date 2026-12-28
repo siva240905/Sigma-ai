@@ -1224,8 +1224,7 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/open-browser' && req.method === 'POST') {
-      const body = await readBody(req).catch(() => ({}));
-      const launched = await openHudInDesktopBrowser(activeHttpPort, body.mode || 'tab', { forceReopen: Boolean(body.forceReopen) });
+      const launched = await openHudInDesktopBrowser(activeHttpPort, 'orb', { forceReopen: false });
       return sendJson(res, 200, { ok: true, launched });
     }
 
@@ -1555,6 +1554,20 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET') {
+      if ((pathname === '/' || pathname === '/index.html') && url.searchParams.get('bridge') !== '1') {
+        runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store'
+        });
+        res.end(
+          '<!doctype html><html><head><meta charset="utf-8"><title>Sigma Pill</title></head>' +
+            '<body style="margin:0;background:#000;color:#94a3b8;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh">' +
+            '<div style="text-align:center">Sigma Pill only mode is active on your desktop.<br><small>This browser page has been removed; you can close this tab.</small></div>' +
+            '<script>try{window.close();}catch{}</script></body></html>'
+        );
+        return;
+      }
       return serveStatic(pathname, res);
     }
 

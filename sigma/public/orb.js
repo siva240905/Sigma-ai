@@ -153,9 +153,13 @@ function clearPillReplyTimer() {
   }
 }
 
+let currentOrbState = 'idle';
+let currentLiveLabel = '';
+
 function setPillLiveLabel(text, reason = 'update') {
-  if (!pillLive) return;
   const next = String(text || '');
+  currentLiveLabel = next;
+  if (!pillLive) return;
   if (pillLive.textContent !== next) {
     pillLive.textContent = next;
     console.log(`[Sigma Pill] Label (${reason}):`, next || '(cleared)');
@@ -200,7 +204,7 @@ function updateLiveTranscript(text, { force = false } = {}) {
     pillLive.classList.toggle('has-transcript', Boolean(clean));
   }
   pushLiveOrbState(
-    activeMode === 'command' || desiredMode === 'command' ? 'listening' : sigmaPill?.dataset.state || 'idle',
+    activeMode === 'command' || desiredMode === 'command' ? 'listening' : currentOrbState || 'idle',
     clean,
     clean || (activeMode === 'command' ? 'LISTENING' : idleLabel()),
     { force }
@@ -214,11 +218,11 @@ function showPillReply(text, { holdMs = 0 } = {}) {
   if (sigmaPill) sigmaPill.classList.add('has-reply');
   if (pillLive) pillLive.classList.remove('has-transcript');
   setPillLiveLabel(clean, 'reply');
-  pushLiveOrbState(sigmaPill?.dataset.state || 'speaking', clean, clean, { force: true });
+  pushLiveOrbState(currentOrbState || 'speaking', clean, clean, { force: true });
   if (holdMs > 0) {
     pillReplyTimer = setTimeout(() => {
       pillReplyTimer = null;
-      if (sigmaPill?.dataset.state !== 'listening' && sigmaPill?.dataset.state !== 'speaking') {
+      if (currentOrbState !== 'listening' && currentOrbState !== 'speaking') {
         if (sigmaPill) sigmaPill.classList.remove('has-reply');
         setPillLiveLabel('', 'reply-clear');
         lastReportedTranscript = '';
@@ -543,6 +547,7 @@ function postOrbTelemetry(patch = {}) {
 }
 
 function setOrbState(state, text) {
+  currentOrbState = state;
   if (sigmaPill) sigmaPill.dataset.state = state;
   if (stateLabel) {
     const labels = {
@@ -577,7 +582,7 @@ function setOrbState(state, text) {
   }
   if (state !== lastPostedSiriState || (state === 'idle' && lastReportedTranscript)) {
     lastPostedSiriState = state;
-    const tx = state === 'listening' ? getLiveCommandTranscript() : state === 'speaking' ? String(pillLive?.textContent || '').trim() : '';
+    const tx = state === 'listening' ? getLiveCommandTranscript() : state === 'speaking' ? String(pillLive?.textContent || currentLiveLabel || '').trim() : '';
     pushLiveOrbState(state, tx, text || '', { force: true });
   }
 }
@@ -1137,7 +1142,7 @@ function initVoice() {
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     }
 
-    if (!waitingForServerListen && !isSpeaking && sigmaPill?.dataset.state !== 'thinking' && (endedMode === 'command' || sigmaPill?.dataset.state === 'listening')) {
+    if (!waitingForServerListen && !isSpeaking && currentOrbState !== 'thinking' && (endedMode === 'command' || currentOrbState === 'listening')) {
       setOrbState('idle', idleLabel());
     }
 
@@ -1146,7 +1151,7 @@ function initVoice() {
       return;
     }
 
-    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && sigmaPill?.dataset.state !== 'thinking') {
+    if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && currentOrbState !== 'thinking') {
       desiredMode = 'wake';
       const backoff = lastRecognitionError === 'network' ? 1800 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
       scheduleModeTransition(backoff);
@@ -1413,7 +1418,7 @@ function activateVoice() {
     startCommandListening();
     return;
   }
-  if ((isListening && activeMode === 'command') || (desiredMode === 'command' && sigmaPill?.dataset.state === 'listening')) {
+  if ((isListening && activeMode === 'command') || (desiredMode === 'command' && currentOrbState === 'listening')) {
     const pendingText = getLiveCommandTranscript();
     continuousVoiceActive = false;
     continuousNoSpeechRetries = 0;
@@ -1716,7 +1721,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     events.addEventListener('status', (ev) => {
       try {
         const st = JSON.parse(ev.data || '{}');
-        if (st?.status === 'Working' && st?.currentAction && stateLabel && sigmaPill?.dataset.state === 'thinking') {
+        if (st?.status === 'Working' && st?.currentAction && stateLabel && currentOrbState === 'thinking') {
           stateLabel.textContent = toThanglish(st.currentAction);
         }
       } catch {}

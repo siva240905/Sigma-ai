@@ -46,12 +46,12 @@ function printBanner() {
   console.log(`${C.cyan}${C.bold}  ========================================${C.reset}`);
   console.log(`${C.cyan}${C.bold}    SIGMA // COMMAND PROMPT + ORB + PHONE${C.reset}`);
   console.log(`${C.cyan}${C.bold}  ========================================${C.reset}`);
-  console.log(`${C.dim}  Orb URL  : http://127.0.0.1:${port}/`);
+  console.log(`${C.dim}  Mode     : Sigma Pill (Floating Desktop Pill Only)`);
   console.log(`  Phone Mic: ${phoneHttpsUrls.join(' , ') || `https://<PC-IP>:${httpsPort}/phone`}  (HTTPS for Mic)`);
   console.log(`  Phone URL: ${phoneHttpUrls.join(' , ') || `http://<PC-IP>:${port}/phone`}  |  PIN: ${cur.phonePin}`);
   console.log(`  AI Model : ${cur.geminiApiKey ? cur.geminiModel : 'Local Core (no Gemini key)'}`);
   console.log(`  Email    : ${cur.emailMode || 'gmail'} (${getState().contacts.length} contacts)`);
-  console.log(`  Commands : overlay | orb web | new chat | chats | continue chat <n> | plugins | setup | exit${C.reset}\n`);
+  console.log(`  Commands : overlay | new chat | chats | continue chat <n> | plugins | setup | exit${C.reset}\n`);
 }
 
 function redrawPrompt() {
