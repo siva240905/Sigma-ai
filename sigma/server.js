@@ -513,7 +513,11 @@ async function handleRequest(req, res) {
       const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
       if (!hasOrbBridge) {
         await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
-        await new Promise((r) => setTimeout(r, 700));
+        const deadline = Date.now() + 4500;
+        while (Date.now() < deadline) {
+          if ([...sseClients].some((c) => c._sigmaRole === 'orb')) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
       } else {
         runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
       }
@@ -827,6 +831,11 @@ async function handleRequest(req, res) {
       });
       res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, snapshot: getMonitorSnapshot() })}\n\n`);
       sseClients.add(res);
+      if (role === 'orb' && lastOrbTelemetry.state === 'listening') {
+        try {
+          res.write(`event: listen_command\ndata: ${JSON.stringify({ timestamp: Date.now(), catchup: true })}\n\n`);
+        } catch {}
+      }
       const keepAlive = setInterval(() => {
         try {
           res.write(': ping\n\n');
@@ -1563,6 +1572,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
   if (process.platform === 'win32') {
     try { ensureWindowsTtsWorker(); } catch {}
     runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
+    bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: listenPort }).catch(() => {});
   }
 
   configureWhatsAppCallDeps({

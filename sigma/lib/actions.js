@@ -476,6 +476,7 @@ export async function openHudInDesktopBrowser(port = 4242, mode = 'orb', { force
         '--window-position=-3200,-3200',
         '--window-size=160,160',
         '--autoplay-policy=no-user-gesture-required',
+        '--use-fake-ui-for-media-stream',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-extensions',
