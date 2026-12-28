@@ -713,7 +713,8 @@ function buildExcludeOrbTreePs() {
   return [
     "$allWmi = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue",
     "$orbPids = [System.Collections.Generic.HashSet[int]]::new()",
-    "foreach ($w in $allWmi) { if ($w.CommandLine -like '*orb-profile*') { [void]$orbPids.Add([int]$w.ProcessId) } }",
+    `[void]$orbPids.Add(${process.pid})`,
+    "foreach ($w in $allWmi) { if ($w.CommandLine -like '*orb-profile*' -or $w.CommandLine -like '*S:\\project\\sigma*' -or $w.CommandLine -like '*sigma_siri_orb*' -or $w.CommandLine -like '*sigma-tray*') { [void]$orbPids.Add([int]$w.ProcessId) } }",
     "$changed = $true; while ($changed) { $changed = $false; foreach ($w in $allWmi) { if ($orbPids.Contains([int]$w.ParentProcessId) -and $orbPids.Add([int]$w.ProcessId)) { $changed = $true } } }"
   ].join('; ');
 }
