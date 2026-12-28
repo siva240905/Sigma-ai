@@ -66,6 +66,10 @@ let lastWakeTriggerAt = 0;
 let continuousVoiceActive = false;
 let continuousNoSpeechRetries = 0;
 let continuousNetworkRetries = 0;
+let wakeNetworkErrors = 0;
+let preferRecorderFallback = false;
+let abortedByApp = false;
+let abortFailsafeTimer = null;
 
 const SILENCE_SUBMIT_MS = 2500;
 let commandFinalParts = [];
@@ -215,7 +219,11 @@ function showPillReply(text, { holdMs = 0 } = {}) {
     pillReplyTimer = setTimeout(() => {
       pillReplyTimer = null;
       if (sigmaPill?.dataset.state !== 'listening' && sigmaPill?.dataset.state !== 'speaking') {
+        if (sigmaPill) sigmaPill.classList.remove('has-reply');
+        setPillLiveLabel('', 'reply-clear');
+        lastReportedTranscript = '';
         setOrbState('idle', idleLabel());
+        pushLiveOrbState('idle', '', idleLabel(), { force: true });
       }
     }, holdMs);
   }
@@ -244,6 +252,7 @@ function commitBufferedCommand() {
   activeMode = 'idle';
   clearCommandTimer();
   intentionalAbort = true;
+  abortedByApp = true;
   try { recognition.abort(); } catch {}
   runCommand(combined);
   return true;
@@ -319,6 +328,7 @@ async function triggerBridgeWakeOnly() {
   activeMode = 'idle';
   clearCommandTimer();
   intentionalAbort = true;
+  abortedByApp = true;
   try { recognition.abort(); } catch {}
   try {
     const res = await api('/api/overlay/activate', {
@@ -565,7 +575,7 @@ function setOrbState(state, text) {
     if (pillLive) pillLive.classList.remove('has-transcript');
     setPillLiveLabel('', 'thinking');
   }
-  if (state !== lastPostedSiriState) {
+  if (state !== lastPostedSiriState || (state === 'idle' && lastReportedTranscript)) {
     lastPostedSiriState = state;
     const tx = state === 'listening' ? getLiveCommandTranscript() : state === 'speaking' ? String(pillLive?.textContent || '').trim() : '';
     pushLiveOrbState(state, tx, text || '', { force: true });
@@ -619,6 +629,7 @@ function speak(text, onDone = null) {
   if (recognition && isListening) {
     activeMode = 'idle';
     intentionalAbort = true;
+    abortedByApp = true;
     try { recognition.abort(); } catch {}
   }
   setOrbState('speaking', 'SPEAKING');
@@ -711,6 +722,7 @@ async function runCommand(text) {
       continuousVoiceActive = Boolean(res.continueListening && !res.shutdownSigma);
       continuousNoSpeechRetries = 0;
       if (res.reply && settings.ttsEnabled && spoken) {
+        setOrbState('speaking', 'SPEAKING');
         showPillReply(res.reply);
       }
       // Windows speaker playback and listen_command/resume_wake events are coordinated by server.js
@@ -851,10 +863,16 @@ function initVoice() {
   recognition.onstart = () => {
     isListening = true;
     lastRecognitionError = '';
+    abortedByApp = false;
     commandLastFinalIdx = -1;
+    if (abortFailsafeTimer) {
+      clearTimeout(abortFailsafeTimer);
+      abortFailsafeTimer = null;
+    }
     activeMode = desiredMode === 'command' ? 'command' : 'wake';
     postOrbTelemetry({ lastEvent: `onstart:${activeMode}`, lastError: '' });
     if (activeMode === 'command') {
+      wakeNetworkErrors = 0;
       commandAbortedRetries = 0;
       refreshCommandSafetyTimer();
       setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
@@ -994,6 +1012,7 @@ function initVoice() {
           activeMode = 'idle';
           clearCommandTimer();
           intentionalAbort = true;
+          abortedByApp = true;
           try { recognition.abort(); } catch {}
           runCommand(afterWake);
         }
@@ -1003,8 +1022,11 @@ function initVoice() {
   };
   recognition.onerror = (e) => {
     lastRecognitionError = String(e?.error || '');
+    if (lastRecognitionError === 'aborted' && (intentionalAbort || abortedByApp)) {
+      return;
+    }
     postOrbTelemetry({ lastEvent: `onerror:${activeMode}`, lastError: lastRecognitionError });
-    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
+    if (['not-allowed', 'audio-capture'].includes(lastRecognitionError)) {
       continuousVoiceActive = false;
       continuousNoSpeechRetries = 0;
       continuousNetworkRetries = 0;
@@ -1020,8 +1042,24 @@ function initVoice() {
       setOrbState('idle', lastRecognitionError === 'audio-capture' ? 'NO MIC' : 'MIC BLOCKED');
       return;
     }
+    if (lastRecognitionError === 'service-not-allowed') {
+      preferRecorderFallback = true;
+      if (activeMode === 'command') {
+        desiredMode = 'command';
+      } else {
+        desiredMode = 'idle';
+      }
+      return;
+    }
+    if (activeMode === 'wake' && lastRecognitionError === 'network') {
+      wakeNetworkErrors += 1;
+      if (wakeNetworkErrors >= 2) {
+        preferRecorderFallback = true;
+      }
+      return;
+    }
     if (activeMode === 'command' && ['no-speech', 'network'].includes(lastRecognitionError)) {
-      if (continuousVoiceActive || commandSilenceTimer || commandFinalParts.length > 0 || commandInterimText) {
+      if (continuousVoiceActive || commandSilenceTimer || commandFinalParts.length > 0 || commandInterimText || lastRecognitionError === 'network') {
         desiredMode = 'command';
         clearCommandTimer();
         setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
@@ -1040,13 +1078,25 @@ function initVoice() {
     const endedMode = activeMode;
     activeMode = 'idle';
     clearCommandTimer();
+    if (abortFailsafeTimer) {
+      clearTimeout(abortFailsafeTimer);
+      abortFailsafeTimer = null;
+    }
+    const wasAppAbort = intentionalAbort || abortedByApp;
+    intentionalAbort = false;
+    abortedByApp = false;
 
     const hasBufferedSpeech = Boolean(commandSilenceTimer || commandFinalParts.length || commandInterimText);
     if (desiredMode === 'command' && !isSpeaking) {
-      if (intentionalAbort) {
-        intentionalAbort = false;
+      if (wasAppAbort) {
         setOrbState('listening', getLiveCommandTranscript() || 'LISTENING');
-        scheduleModeTransition(60);
+        scheduleModeTransition(40);
+        return;
+      }
+      if (lastRecognitionError === 'service-not-allowed') {
+        preferRecorderFallback = true;
+        desiredMode = 'idle';
+        startRecorderFallback();
         return;
       }
       if (lastRecognitionError === 'aborted' && commandAbortedRetries < 4) {
@@ -1056,23 +1106,24 @@ function initVoice() {
         return;
       }
       if (
-        (continuousVoiceActive || hasBufferedSpeech) &&
+        (continuousVoiceActive || hasBufferedSpeech || lastRecognitionError === 'network') &&
         (!lastRecognitionError || lastRecognitionError === 'no-speech' || lastRecognitionError === 'network')
       ) {
-        if (lastRecognitionError === 'network' && continuousNetworkRetries >= 2 && !isBridgeMode) {
+        if (lastRecognitionError === 'network' && continuousNetworkRetries >= 1) {
           continuousNetworkRetries = 0;
+          preferRecorderFallback = true;
           desiredMode = 'idle';
           startRecorderFallback();
           return;
         }
         const restartDelay =
           lastRecognitionError === 'network'
-            ? Math.min(1800, 650 + continuousNetworkRetries * 250)
+            ? 350
             : lastRecognitionError === 'no-speech'
-              ? 250
-              : 160;
+              ? 220
+              : 140;
         if (lastRecognitionError === 'network') {
-          continuousNetworkRetries = Math.min(continuousNetworkRetries + 1, 5);
+          continuousNetworkRetries += 1;
         } else {
           continuousNetworkRetries = 0;
         }
@@ -1085,15 +1136,19 @@ function initVoice() {
       continuousNetworkRetries = 0;
       desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
     }
-    intentionalAbort = false;
 
     if (!waitingForServerListen && !isSpeaking && sigmaPill?.dataset.state !== 'thinking' && (endedMode === 'command' || sigmaPill?.dataset.state === 'listening')) {
       setOrbState('idle', idleLabel());
     }
 
+    if (preferRecorderFallback || (endedMode === 'wake' && lastRecognitionError === 'network' && wakeNetworkErrors >= 2)) {
+      desiredMode = 'idle';
+      return;
+    }
+
     if (settings.wakeWordEnabled && !wakeBlocked && !isSpeaking && !waitingForServerListen && sigmaPill?.dataset.state !== 'thinking') {
       desiredMode = 'wake';
-      const backoff = lastRecognitionError === 'network' ? 2000 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
+      const backoff = lastRecognitionError === 'network' ? 1800 : !lastRecognitionError || lastRecognitionError === 'no-speech' ? 120 : 420;
       scheduleModeTransition(backoff);
     } else {
       desiredMode = 'idle';
@@ -1105,6 +1160,54 @@ let fallbackRecorder = null;
 let fallbackStream = null;
 let fallbackChunks = [];
 let fallbackStopTimer = null;
+let fallbackVadCtx = null;
+let fallbackVadTimer = null;
+let fallbackCancel = false;
+let fallbackSpeechDetected = false;
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const s = String(reader.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Audio read error'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function cleanupFallbackAudio() {
+  if (fallbackStopTimer) {
+    clearTimeout(fallbackStopTimer);
+    fallbackStopTimer = null;
+  }
+  if (fallbackVadTimer) {
+    clearInterval(fallbackVadTimer);
+    fallbackVadTimer = null;
+  }
+  if (fallbackVadCtx && fallbackVadCtx.state !== 'closed') {
+    fallbackVadCtx.close().catch(() => {});
+  }
+  fallbackVadCtx = null;
+  if (fallbackStream) {
+    fallbackStream.getTracks().forEach((t) => t.stop());
+    fallbackStream = null;
+  }
+}
+
+function stopRecorderFallback(cancel = false) {
+  fallbackCancel = Boolean(cancel);
+  if (fallbackRecorder && fallbackRecorder.state === 'recording') {
+    try {
+      fallbackRecorder.stop();
+      return true;
+    } catch {}
+  }
+  cleanupFallbackAudio();
+  return false;
+}
 
 async function startRecorderFallback() {
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -1113,12 +1216,17 @@ async function startRecorderFallback() {
     return false;
   }
   if (fallbackRecorder && fallbackRecorder.state === 'recording') {
-    try { fallbackRecorder.stop(); } catch {}
+    stopRecorderFallback(!fallbackSpeechDetected);
     return true;
   }
   try {
-    fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    fallbackStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
     fallbackChunks = [];
+    fallbackCancel = false;
+    fallbackSpeechDetected = false;
+
     const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
       MediaRecorder.isTypeSupported?.(m)
     ) || '';
@@ -1127,33 +1235,32 @@ async function startRecorderFallback() {
       if (e.data && e.data.size > 0) fallbackChunks.push(e.data);
     };
     fallbackRecorder.onstop = async () => {
-      if (fallbackStopTimer) {
-        clearTimeout(fallbackStopTimer);
-        fallbackStopTimer = null;
-      }
-      if (fallbackStream) {
-        fallbackStream.getTracks().forEach((t) => t.stop());
-        fallbackStream = null;
-      }
+      const wasCancelled = fallbackCancel;
+      const hadSpeech = fallbackSpeechDetected;
+      const recType = fallbackRecorder?.mimeType || 'audio/webm';
       const chunks = fallbackChunks.slice();
       fallbackChunks = [];
-      const recType = fallbackRecorder?.mimeType || 'audio/webm';
       fallbackRecorder = null;
-      if (!chunks.length) {
+      cleanupFallbackAudio();
+
+      if (wasCancelled || !chunks.length) {
+        setOrbState('idle', idleLabel());
+        return;
+      }
+      if (!hadSpeech && chunks.reduce((a, b) => a + b.size, 0) < 2400) {
+        setReplyText('No speech heard — speak closer to your mic or tap the pill again.');
         setOrbState('idle', idleLabel());
         return;
       }
       setOrbState('thinking', 'TRANSCRIBING');
       setPillLiveLabel('Transcribing voice...', 'heard');
+      pushLiveOrbState('thinking', 'Transcribing voice...', 'TRANSCRIBING', { force: true });
       try {
         const blob = new Blob(chunks, { type: recType });
-        const buf = await blob.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const audioBase64 = await blobToBase64(blob);
         const res = await api('/api/transcribe', {
           method: 'POST',
-          body: JSON.stringify({ audioBase64: btoa(bin), mimeType: recType })
+          body: JSON.stringify({ audioBase64, mimeType: recType })
         });
         const tx = toThanglish(String(res.transcript || '').trim());
         if (tx) {
@@ -1168,26 +1275,84 @@ async function startRecorderFallback() {
         setOrbState('idle', idleLabel());
       }
     };
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        fallbackVadCtx = new AudioCtx();
+        if (fallbackVadCtx.state === 'suspended') await fallbackVadCtx.resume();
+        const src = fallbackVadCtx.createMediaStreamSource(fallbackStream);
+        const analyser = fallbackVadCtx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+        const buf = new Float32Array(analyser.fftSize);
+        let noiseFloor = 0.008;
+        let speechFrames = 0;
+        let silenceStartedAt = 0;
+        const startedAt = Date.now();
+
+        fallbackVadTimer = setInterval(() => {
+          if (!fallbackRecorder || fallbackRecorder.state !== 'recording') return;
+          analyser.getFloatTimeDomainData(buf);
+          let sq = 0;
+          for (let i = 0; i < buf.length; i++) sq += buf[i] * buf[i];
+          const rms = Math.sqrt(sq / buf.length);
+          const now = Date.now();
+          const threshold = Math.max(0.018, noiseFloor * 2.4);
+
+          if (rms >= threshold) {
+            speechFrames += 1;
+            silenceStartedAt = 0;
+            if (!fallbackSpeechDetected && speechFrames >= 3) {
+              fallbackSpeechDetected = true;
+              const heardMsg = 'Listening… voice detected';
+              setPillLiveLabel(heardMsg, 'heard');
+              pushLiveOrbState('listening', heardMsg, 'LISTENING', { force: true });
+            }
+          } else {
+            noiseFloor = noiseFloor * 0.92 + rms * 0.08;
+            if (fallbackSpeechDetected) {
+              if (!silenceStartedAt) silenceStartedAt = now;
+              if (now - silenceStartedAt >= 1650) {
+                stopRecorderFallback(false);
+              }
+            } else if (now - startedAt >= 10000) {
+              stopRecorderFallback(true);
+            }
+          }
+        }, 60);
+      }
+    } catch {}
+
     setOrbState('listening', 'LISTENING');
-    setPillLiveLabel('Recording (tap pill again when done)...', 'listening');
-    fallbackRecorder.start();
+    setPillLiveLabel(defaultLivePrompt(), 'listening');
+    postOrbTelemetry({ lastEvent: 'recorder_fallback:start', lastError: '' });
+    fallbackRecorder.start(250);
     fallbackStopTimer = setTimeout(() => {
       if (fallbackRecorder && fallbackRecorder.state === 'recording') {
-        try { fallbackRecorder.stop(); } catch {}
+        stopRecorderFallback(!fallbackSpeechDetected);
       }
-    }, 8000);
+    }, 12000);
     return true;
   } catch (err) {
-    setReplyText(`Mic access blocked: ${err.message}`);
-    setOrbState('idle', 'MIC BLOCKED');
+    cleanupFallbackAudio();
+    const name = String(err?.name || '');
+    const msg =
+      name === 'NotAllowedError' || name === 'PermissionDeniedError'
+        ? 'Mic permission illa bro. Browser URL bar la mic allow pannunga.'
+        : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+          ? 'Microphone kedaikala bro. Mic connect pannunga.'
+          : `Mic access blocked: ${err.message}`;
+    setReplyText(msg);
+    setOrbState('idle', name === 'NotFoundError' ? 'NO MIC' : 'MIC BLOCKED');
+    postOrbTelemetry({ lastEvent: 'recorder_fallback:error', lastError: name || err.message });
     return false;
   }
 }
 
 function startCommandListening(startDelayMs = 15) {
   wakeBlocked = false;
-  if (!recognition) initVoice();
-  if (!recognition) {
+  if (preferRecorderFallback || !recognition) {
     startRecorderFallback();
     return;
   }
@@ -1200,14 +1365,18 @@ function startCommandListening(startDelayMs = 15) {
   if (isListening) {
     if (activeMode === 'command') return;
     intentionalAbort = true;
+    abortedByApp = true;
     try { recognition.abort(); } catch {}
-    setTimeout(() => {
-      if (desiredMode === 'command' && activeMode !== 'command' && !isSpeaking) {
+    if (abortFailsafeTimer) clearTimeout(abortFailsafeTimer);
+    abortFailsafeTimer = setTimeout(() => {
+      abortFailsafeTimer = null;
+      if (desiredMode === 'command' && activeMode !== 'command' && !isSpeaking && isListening) {
         isListening = false;
         intentionalAbort = false;
-        scheduleModeTransition(15);
+        abortedByApp = false;
+        scheduleModeTransition(20);
       }
-    }, 350);
+    }, 850);
     return;
   }
   scheduleModeTransition(startDelayMs);
@@ -1216,18 +1385,26 @@ function startCommandListening(startDelayMs = 15) {
 function activateVoice() {
   wakeBlocked = false;
   setWaitingForServer(false);
-  if (!isBridgeMode) bringOrbFront(true);
+  if (isBridgeMode) bringOrbFront(true);
   playChime();
   if (settings.clapWakeEnabled && !clapActive) {
     startClap();
   }
   if (fallbackRecorder && fallbackRecorder.state === 'recording') {
-    try { fallbackRecorder.stop(); } catch {}
+    stopRecorderFallback(!fallbackSpeechDetected);
     return;
   }
   if (!recognition) initVoice();
-  if (!recognition) {
-    startRecorderFallback();
+  if (preferRecorderFallback || !recognition) {
+    continuousVoiceActive = true;
+    continuousNoSpeechRetries = 0;
+    const today = new Date().toDateString();
+    if (standaloneGreetedDay !== today) {
+      standaloneGreetedDay = today;
+      speak(`${getTimeGreeting()} I'm listening.`, () => startRecorderFallback());
+    } else {
+      startRecorderFallback();
+    }
     return;
   }
   if (isSpeaking) {
@@ -1340,6 +1517,7 @@ commandForm?.addEventListener('submit', (e) => {
     activeMode = 'idle';
     clearCommandTimer();
     intentionalAbort = true;
+    abortedByApp = true;
     try { recognition.abort(); } catch {}
   }
   runCommand(cmd);
@@ -1356,6 +1534,7 @@ langSelect?.addEventListener('change', async () => {
   if (activeMode === 'command' || activeMode === 'wake') {
     const wasCommand = activeMode === 'command';
     intentionalAbort = true;
+    abortedByApp = true;
     try { recognition.abort(); } catch {}
     if (wasCommand) startCommandListening(80);
   }
@@ -1381,13 +1560,26 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
 
 (async function boot() {
   const instanceId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const sseRole = isBridgeMode ? 'orb' : 'pill';
+  const lockChannelName = isBridgeMode ? 'sigma_orb_bridge_lock' : 'sigma_pill_tab_lock';
   let orbChannel = null;
   if ('BroadcastChannel' in window) {
-    orbChannel = new BroadcastChannel('sigma_orb_lock');
+    orbChannel = new BroadcastChannel(lockChannelName);
     orbChannel.onmessage = (e) => {
       if (e.data?.type === 'claim' && e.data.id !== instanceId) {
         orbChannel.close();
-        closeOrbWindow();
+        if (isBridgeMode) closeOrbWindow();
+        else {
+          stopClap();
+          stopRecorderFallback(true);
+          desiredMode = 'idle';
+          activeMode = 'idle';
+          if (recognition && isListening) {
+            abortedByApp = true;
+            try { recognition.abort(); } catch {}
+          }
+          setOrbState('idle', idleLabel());
+        }
       }
     };
     orbChannel.postMessage({ type: 'claim', id: instanceId });
@@ -1401,20 +1593,24 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
   applyAccentAndLangUi();
   setOrbState('idle', idleLabel());
   if (!isBridgeMode) {
-    bringOrbFront(false);
     refreshConversationHistory();
   }
   if (settings.clapWakeEnabled) {
     startClap();
   }
-  if (settings.wakeWordEnabled) {
+  if (settings.wakeWordEnabled && (isBridgeMode || !preferRecorderFallback)) {
     desiredMode = 'wake';
     scheduleModeTransition(500);
   }
   try {
-    const events = new EventSource('/api/events?role=orb');
+    const events = new EventSource(`/api/events?role=${sseRole}`);
     events.addEventListener('ready', () => setOrbState('idle', idleLabel()));
-    events.addEventListener('activate', () => {
+    events.addEventListener('activate', (ev) => {
+      let payload = {};
+      try { payload = JSON.parse(ev?.data || '{}'); } catch {}
+      if (payload.source === 'local_wake' && (activeMode === 'command' || fallbackRecorder?.state === 'recording')) {
+        return;
+      }
       postOrbTelemetry({ lastEvent: 'sse_activate' });
       activateVoice();
     });
@@ -1428,6 +1624,7 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
         activeMode = 'idle';
         desiredMode = 'idle';
         intentionalAbort = true;
+        abortedByApp = true;
         try { recognition.abort(); } catch {}
       }
     });
@@ -1437,12 +1634,18 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       isSpeaking = false;
       muteUntil = 0;
       intentionalAbort = false;
+      abortedByApp = false;
       continuousVoiceActive = true;
       continuousNoSpeechRetries = 0;
       postOrbTelemetry({ lastEvent: 'sse_listen_command' });
       desiredMode = 'command';
+      if (preferRecorderFallback || !recognition) {
+        startRecorderFallback();
+        return;
+      }
       if (recognition && isListening && activeMode !== 'command') {
         intentionalAbort = true;
+        abortedByApp = true;
         try { recognition.abort(); } catch {}
         return;
       }
@@ -1456,9 +1659,10 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
       continuousNetworkRetries = 0;
       resetCommandTranscript();
       postOrbTelemetry({ lastEvent: 'sse_stop_command' });
-      desiredMode = settings.wakeWordEnabled && !wakeBlocked ? 'wake' : 'idle';
+      desiredMode = settings.wakeWordEnabled && !wakeBlocked && !preferRecorderFallback ? 'wake' : 'idle';
       activeMode = 'idle';
       clearCommandTimer();
+      stopRecorderFallback(true);
       setOrbState('idle', idleLabel());
       if (recognition && isListening) {
         try { recognition.stop(); } catch {}
@@ -1523,7 +1727,18 @@ document.addEventListener('visibilitychange', () => document.body.classList.togg
     events.addEventListener('replaced', () => {
       events.close();
       orbChannel?.close();
-      closeOrbWindow();
+      if (isBridgeMode) closeOrbWindow();
+      else {
+        stopClap();
+        stopRecorderFallback(true);
+        desiredMode = 'idle';
+        activeMode = 'idle';
+        if (recognition && isListening) {
+          abortedByApp = true;
+          try { recognition.abort(); } catch {}
+        }
+        setOrbState('idle', idleLabel());
+      }
     });
     events.addEventListener('shutdown', () => {
       events.close();

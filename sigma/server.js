@@ -252,7 +252,7 @@ function speakOnWindows(text, voiceName = '') {
   lastOrbTelemetry.state = 'speaking';
   lastOrbTelemetry.detail = 'SPEAKING';
   lastOrbTelemetry.updatedAt = new Date().toISOString();
-  broadcastSse('abort_wake', { timestamp: Date.now() });
+  broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
   runSiriOrb({ op: 'state', state: 'speaking' }).catch(() => {});
 
   return new Promise((resolve) => {
@@ -301,6 +301,21 @@ function broadcastSse(eventName, payload) {
       sseClients.delete(client);
     }
   }
+}
+
+function broadcastSseRole(role, eventName, payload) {
+  const line = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  let delivered = 0;
+  for (const client of sseClients) {
+    if (client._sigmaRole !== role) continue;
+    try {
+      client.write(line);
+      delivered += 1;
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+  return delivered;
 }
 
 taskEvents.on('status', (data) => broadcastSse('status', data));
@@ -524,9 +539,10 @@ async function handleRequest(req, res) {
       if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
         stopWindowsSpeech();
         lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.transcript = '';
         lastOrbTelemetry.detail = 'SIGMA';
-        runSiriOrb({ op: 'state', state: 'idle' }).catch(() => {});
-        broadcastSse('stop_command', { timestamp: Date.now() });
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+        broadcastSseRole('orb', 'stop_command', { timestamp: Date.now() });
         return sendJson(res, 200, { ok: true, toggled: 'idle' });
       }
       if (source === 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
@@ -536,7 +552,7 @@ async function handleRequest(req, res) {
       const firstGreeting = cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
       sendJson(res, 200, { ok: true, activating: true, needsGreeting: Boolean(firstGreeting) });
       if (firstGreeting) {
-        broadcastSse('abort_wake', { timestamp: Date.now() });
+        broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
         const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
         if (!notCancelled) return;
         await new Promise((r) => setTimeout(r, 220));
@@ -546,7 +562,7 @@ async function handleRequest(req, res) {
       lastOrbTelemetry.detail = 'LISTENING';
       runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
       if (!body.fast || firstGreeting) {
-        broadcastSse('listen_command', { timestamp: Date.now() });
+        broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
       }
       return;
     }
@@ -1062,6 +1078,13 @@ async function handleRequest(req, res) {
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
       const elReady = Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0));
+      if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
+        lastOrbTelemetry.state = 'speaking';
+        lastOrbTelemetry.transcript = result.reply || '';
+        lastOrbTelemetry.detail = 'SPEAKING';
+        lastOrbTelemetry.updatedAt = new Date().toISOString();
+        runSiriOrb({ op: 'state', state: 'speaking', transcript: result.reply || '' }).catch(() => {});
+      }
       sendJson(res, 200, {
         ...result,
         hasElevenLabsVoice: elReady,
@@ -1089,12 +1112,12 @@ async function handleRequest(req, res) {
           lastOrbTelemetry.state = 'listening';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
-          broadcastSse('listen_command', { timestamp: Date.now() });
+          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
         } else {
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-          broadcastSse('resume_wake', { timestamp: Date.now() });
+          broadcastSseRole('orb', 'resume_wake', { timestamp: Date.now() });
         }
       }
       return;
@@ -1228,6 +1251,10 @@ async function handleRequest(req, res) {
       if (body.state) {
         lastOrbTelemetry.state = String(body.state);
         siriPatch.state = body.state;
+        if (lastOrbTelemetry.state === 'idle' && typeof body.transcript !== 'string') {
+          lastOrbTelemetry.transcript = '';
+          siriPatch.transcript = '';
+        }
       }
       if (typeof body.transcript === 'string') {
         lastOrbTelemetry.transcript = body.transcript;
@@ -1407,6 +1434,15 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, { deleted: deleteContact(id) });
     }
 
+    if (pathname === '/api/transcribe' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body.audioBase64) {
+        return sendJson(res, 400, { error: 'Audio payload required' });
+      }
+      const transcript = await transcribeAudioWithGemini(body.audioBase64, body.mimeType || 'audio/webm');
+      return sendJson(res, 200, { ok: true, transcript: String(transcript || '').trim() });
+    }
+
     if (pathname === '/api/voice/audio' && req.method === 'POST') {
       const body = await readBody(req);
       if (!body.audioBase64) {
@@ -1422,6 +1458,7 @@ async function handleRequest(req, res) {
       }
       const result = await processAssistantInput(transcript, { source: body.source || 'phone', mode: body.mode || '' });
       if (commandListener) commandListener(transcript, result, body.source || 'phone');
+      const cur = getSettings();
       sendJson(res, 200, { transcript, ...result });
       if (result.shutdownSigma) {
         stopWindowsSpeech();
@@ -1436,12 +1473,12 @@ async function handleRequest(req, res) {
           lastOrbTelemetry.state = 'listening';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
-          broadcastSse('listen_command', { timestamp: Date.now() });
+          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
         } else {
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-          broadcastSse('resume_wake', { timestamp: Date.now() });
+          broadcastSseRole('orb', 'resume_wake', { timestamp: Date.now() });
         }
       }
       return;
@@ -1601,7 +1638,9 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
           const res = await processAssistantInput(after, { source: 'orb' });
           if (commandListener) commandListener(after, res, 'orb');
         } else {
-          broadcastSse('activate', { timestamp: Date.now(), source: 'local_wake' });
+          if (!broadcastSseRole('orb', 'activate', { timestamp: Date.now(), source: 'local_wake' })) {
+            broadcastSse('activate', { timestamp: Date.now(), source: 'local_wake' });
+          }
         }
       }
     });
