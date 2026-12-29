@@ -372,7 +372,7 @@ class SiriOrbApp:
         self.cmd_queue = queue.Queue()
         self.font = load_pill_font(15 * SCALE)
         self.sigma_font = load_pill_font(19 * SCALE)
-        self.transcript_font = load_pill_font(13 * SCALE)
+        self.transcript_font = load_pill_font(13 * SCALE, prefer_tamil=True)
         self.accent_rgb = (34, 211, 238)
         self.transcript = ''
         self.mic_level = 0.0
@@ -648,7 +648,7 @@ class SiriOrbApp:
 
         # Expandable row 2 (.pill-live): English/Thanglish live transcript when listening, or Sigma reply when speaking
         if show_drawer:
-            live_text = tamil_to_thanglish(self.transcript) or ('Kekkuren... pesunga bro' if self.state == 'listening' else '')
+            live_text = str(self.transcript or '').strip() or ('Kekkuren... pesunga bro' if self.state == 'listening' else '')
             live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
             max_text_w = w - 2 * pad - 44 * SCALE
             txt = live_text
@@ -833,7 +833,7 @@ class SiriOrbApp:
             if cmd.get('accent'):
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             if 'transcript' in cmd:
-                self.transcript = tamil_to_thanglish(str(cmd.get('transcript') or '').strip())
+                self.transcript = str(cmd.get('transcript') or '').strip()
             elif self.state == 'idle':
                 self.transcript = ''
             if self.state == 'listening':

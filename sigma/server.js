@@ -53,6 +53,7 @@ import {
 } from './lib/actions.js';
 import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
+import { toThanglish } from './public/thanglish.js';
 import { runFreefallInput, runSiriOrb, stopFreefallWorker } from './lib/jiwa.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
@@ -235,12 +236,15 @@ function stopWindowsSpeech() {
 }
 
 function speakOnWindows(text, voiceName = '') {
-  const clean = String(text || '')
+  const rawClean = String(text || '')
     .replace(/https?:\/\/\S+/gi, 'link')
     .replace(/[*_`#]/g, '')
     .trim()
     .slice(0, 900);
+  const clean = toThanglish(rawClean).trim();
   if (!clean) return Promise.resolve(true);
+
+  console.log(`[SIGMA TTS] speaking: "${clean}"`);
 
   const prevPending = Boolean(ttsWorkerPending);
   stopWindowsSpeech();
@@ -1069,13 +1073,18 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/command' && req.method === 'POST') {
+      const cmdStart = Date.now();
       const body = await readBody(req);
+      console.log(`[SIGMA MIC] api_request /api/command source=${body.source || 'orb'} input=${JSON.stringify(body.input || '')}`);
       const result = await processAssistantInput(body.input, {
         source: body.source || 'orb',
         mode: body.mode || '',
         screenAuthorized: Boolean(body.screenAuthorized),
         conversationId: body.conversationId || ''
       });
+      console.log(
+        `[SIGMA MIC] api_response /api/command ${Date.now() - cmdStart}ms action=${result?.action || 'none'} reply=${JSON.stringify(result?.reply || '')}`
+      );
       if (commandListener) commandListener(body.input, result, body.source || 'orb');
       const cur = getSettings();
       const elReady = Boolean(cur.elevenLabsApiKey && cur.elevenLabsVoiceId && Date.now() > (globalThis.__sigmaElCooldownUntil || 0));
@@ -1280,7 +1289,7 @@ async function handleRequest(req, res) {
       if (typeof body.lastEvent === 'string') {
         lastOrbTelemetry.lastEvent = body.lastEvent;
         if (
-          /^(?:mic_click|mic_zero|mic_record_stop|mic_error|mic_transcript|mic_command)/.test(body.lastEvent)
+          /^(?:mic_|api_|speech_)/.test(body.lastEvent)
         ) {
           console.log(`[SIGMA MIC] ${body.lastEvent}${body.detail ? ` | ${body.detail}` : ''}${body.lastError ? ` | err=${body.lastError}` : ''}`);
         }

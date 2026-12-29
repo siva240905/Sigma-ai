@@ -2193,11 +2193,12 @@ export async function processAssistantInput(rawInput, context = {}) {
       }).catch(() => {});
     }
 
-    const keepVoiceAlive =
+    const keepVoiceAlive = Boolean(
       (context?.source === 'orb' || context?.source === 'voice' || context?.source === 'gesture') &&
-      curSettings.continuousVoice !== false &&
-      !result?.shutdownSigma &&
-      result?.continueListening !== false;
+        curSettings.continuousVoice !== false &&
+        !result?.shutdownSigma &&
+        result?.continueListening === true
+    );
 
     return {
       ...result,
@@ -2540,12 +2541,49 @@ async function executeAssistantCommand(rawInput, context = {}) {
 
   if (/^(?:good\s+(?:morning|afternoon|evening|night)|hi|hello|hey|vanakkam|வணக்கம்)(?:\s+(?:sollu|சொல்லு|bro|sigma))?$/iu.test(lower)) {
     const isTamilVanakkam = /vanakkam|வணக்கம்/iu.test(lower);
+    const reply = isTamilVanakkam
+      ? `Vanakkam ${settings.userName}! Sollunga bro, enna pannanum?`
+      : `${getTimeGreeting(settings.userName)} How can I help you today?`;
+    logIntentFlow(heardText, 'local:greeting', 'none', reply);
     return {
-      reply: isTamilVanakkam
-        ? `Vanakkam ${settings.userName}! Sollunga bro, enna pannanum?`
-        : `${getTimeGreeting(settings.userName)} How can I help you today?`,
-      action: 'greeting'
+      reply,
+      spokenReply: reply,
+      action: 'greeting',
+      continueListening: false,
+      verified: true
     };
+  }
+
+  // Instant local fast-path for "open chrome" / "open youtube" (zero Gemini wait)
+  if (!isMobile) {
+    if (/^(?:please\s+)?(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+browser)?$|^chrome\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
+      const opened = await resolveAndOpenApp('chrome');
+      const reply = 'Chrome open பண்ணிட்டேன் bro';
+      const spokenReply = 'Chrome open pannitten bro';
+      appendHistory({ input, action: 'app:Google Chrome', ok: Boolean(opened) });
+      logIntentFlow(heardText, 'local:open(Chrome)', 'Google Chrome', reply);
+      return {
+        reply,
+        spokenReply,
+        action: opened ? 'app:Google Chrome' : 'error',
+        continueListening: false,
+        verified: Boolean(opened)
+      };
+    }
+    if (/^(?:please\s+)?(?:open|launch|start)\s+(?:you\s*tube|yt)$|^(?:you\s*tube|yt)\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
+      const opened = await resolveAndOpenApp('youtube');
+      const reply = 'YouTube open பண்ணிட்டேன் bro';
+      const spokenReply = 'YouTube open pannitten bro';
+      appendHistory({ input, action: 'url:youtube', ok: Boolean(opened) });
+      logIntentFlow(heardText, 'local:open(YouTube)', 'YouTube', reply);
+      return {
+        reply,
+        spokenReply,
+        action: opened ? 'url:youtube' : 'error',
+        continueListening: false,
+        verified: Boolean(opened)
+      };
+    }
   }
 
   // Before fixed commands: extract structured intent via Gemini (English / Tanglish / Tamil)
