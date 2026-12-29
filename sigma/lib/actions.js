@@ -94,12 +94,12 @@ const APP_MAP = {
   'command prompt': { label: 'Command Prompt', target: 'cmd.exe', proc: 'cmd' },
   powershell: { label: 'PowerShell', target: 'powershell.exe', proc: 'powershell' },
   terminal: { label: 'Terminal', appId: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe!App', target: 'wt.exe', proc: 'WindowsTerminal' },
-  chrome: { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
-  'google chrome': { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome', args: ['--new-window'] },
-  brave: { label: 'Brave', target: 'brave.exe', proc: 'brave', args: ['--new-window'] },
-  'brave browser': { label: 'Brave', target: 'brave.exe', proc: 'brave', args: ['--new-window'] },
-  edge: { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
-  'microsoft edge': { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge', args: ['--new-window'] },
+  chrome: { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome' },
+  'google chrome': { label: 'Google Chrome', target: 'chrome.exe', proc: 'chrome' },
+  brave: { label: 'Brave', target: 'brave.exe', proc: 'brave' },
+  'brave browser': { label: 'Brave', target: 'brave.exe', proc: 'brave' },
+  edge: { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge' },
+  'microsoft edge': { label: 'Microsoft Edge', target: 'msedge.exe', proc: 'msedge' },
   vscode: { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
   'vs code': { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
   'visual studio code': { label: 'VS Code', appId: 'Microsoft.VisualStudioCode', target: 'code', proc: 'Code' },
@@ -378,6 +378,31 @@ export async function launchTarget(target, appId = null, extraArgs = []) {
   await shellExecute(target, extraArgs);
 }
 
+export async function bringAppToForegroundAndVerify(appQuery, { waitMs = 500 } = {}) {
+  const q = String(appQuery || '').trim();
+  if (!q) return { ok: false, foreground: false };
+
+  let focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  let check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
+  if (check?.foreground) {
+    return { ok: true, foreground: true, retried: false, target: check.target || focusRes?.target || q };
+  }
+
+  // Retry once if Windows blocked initial SetForegroundWindow
+  focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
+  await new Promise((r) => setTimeout(r, 180));
+  check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
+  return {
+    ok: Boolean(check?.found || focusRes?.ok),
+    foreground: Boolean(check?.foreground),
+    retried: true,
+    target: check?.target || focusRes?.target || q
+  };
+}
+
 export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -385,6 +410,7 @@ export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
   }
   const chosenBrowser = browser || String(getSettings()?.preferredBrowser || '').trim();
   const exe = chosenBrowser ? findBrowserExecutable(chosenBrowser) : findDesktopBrowser();
+  let browserProcHint = chosenBrowser || (exe ? path.basename(exe, '.exe').toLowerCase() : 'chrome');
   if (exe) {
     const args = [];
     if (chosenBrowser && profile) {
@@ -393,9 +419,12 @@ export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
     }
     args.push(parsed.toString());
     await shellExecute(exe, args);
-    return;
+    const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 500 });
+    return { browser: browserProcHint, ...fg };
   }
   await shellExecute(parsed.toString());
+  const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 500 });
+  return { browser: browserProcHint, ...fg };
 }
 
 const ORB_PROFILE_DIR = path.join(DATA_DIR, 'orb-profile');
@@ -595,16 +624,31 @@ export async function resolveAndOpenApp(rawName) {
       .trim();
     if (mappedBrowser) {
       const matchedProfile = restProfile ? findBrowserProfile(mappedBrowser.proc, restProfile) : null;
+      if (!matchedProfile) {
+        const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: mappedBrowser.proc }).catch(() => null);
+        if (existing?.found) {
+          const fg = await bringAppToForegroundAndVerify(mappedBrowser.proc, { waitMs: 500 });
+          return {
+            label: mappedBrowser.label,
+            kind: 'app',
+            procHint: mappedBrowser.proc,
+            alreadyOpen: true,
+            foreground: fg.foreground
+          };
+        }
+      }
       const launchArgs = [...(mappedBrowser.args || [])];
       if (matchedProfile) {
         launchArgs.push(`--profile-directory=${matchedProfile.dir}`);
       }
       await launchTarget(mappedBrowser.target || '', null, launchArgs);
+      const fg = await bringAppToForegroundAndVerify(mappedBrowser.proc, { waitMs: 500 });
       return {
         label: matchedProfile ? `${mappedBrowser.label} (${matchedProfile.name})` : mappedBrowser.label,
         kind: 'app',
         procHint: mappedBrowser.proc,
-        profileMatched: matchedProfile?.name || null
+        profileMatched: matchedProfile?.name || null,
+        foreground: fg.foreground
       };
     }
   }
@@ -624,21 +668,22 @@ export async function resolveAndOpenApp(rawName) {
     else if (!targetUrl && cleanSub) targetUrl = `https://www.google.com/search?q=${encodeURIComponent(cleanSub)}`;
 
     if (targetUrl) {
-      await openSafeUrl(targetUrl, {
+      const fg = await openSafeUrl(targetUrl, {
         browser: browserReq.browserProc,
         profile: browserReq.profileQuery
       });
       return {
         label: `${cleanSub} in ${browserReq.browserLabel}`,
         kind: 'url',
-        browser: browserReq.browserProc
+        browser: browserReq.browserProc,
+        foreground: Boolean(fg?.foreground)
       };
     }
   }
 
   if (SITE_MAP[cleaned]) {
-    await openSafeUrl(SITE_MAP[cleaned]);
-    return { label: cleaned, kind: 'url' };
+    const fg = await openSafeUrl(SITE_MAP[cleaned]);
+    return { label: cleaned, kind: 'url', foreground: Boolean(fg?.foreground) };
   }
 
   const compact = cleaned.replace(/[^a-z0-9]/g, '');
@@ -650,22 +695,36 @@ export async function resolveAndOpenApp(rawName) {
     if (aliasHit) {
       mapped = APP_MAP[aliasHit.entry.appKey] || APP_MAP[aliasHit.key];
       if (!mapped && SITE_MAP[aliasHit.entry.appKey]) {
-        await openSafeUrl(SITE_MAP[aliasHit.entry.appKey]);
-        return { label: aliasHit.entry.label, kind: 'url' };
+        const fg = await openSafeUrl(SITE_MAP[aliasHit.entry.appKey]);
+        return { label: aliasHit.entry.label, kind: 'url', foreground: Boolean(fg?.foreground) };
       }
     }
   }
   if (mapped) {
+    const procHint = mapped.proc || mapped.target?.replace(/\.exe$/i, '') || cleaned;
+    const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: procHint }).catch(() => null);
+    if (existing?.found) {
+      const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
+      return {
+        label: mapped.label,
+        kind: 'app',
+        procHint,
+        alreadyOpen: true,
+        foreground: fg.foreground
+      };
+    }
     const hasFileTarget = Boolean(mapped.target && fs.existsSync(mapped.target));
     await launchTarget(
       hasFileTarget || !mapped.appId ? mapped.target || '' : '',
       hasFileTarget ? null : mapped.appId || null,
       mapped.args || []
     );
+    const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
     return {
       label: mapped.label,
       kind: 'app',
-      procHint: mapped.proc || mapped.target?.replace(/\.exe$/i, '') || cleaned
+      procHint,
+      foreground: fg.foreground
     };
   }
 
@@ -681,29 +740,49 @@ export async function resolveAndOpenApp(rawName) {
     const fuzzy = fuzzyMatchApp(rawName, { installedApps: startApps, mode: 'open' });
     if (fuzzy.confident && fuzzy.best) {
       if (fuzzy.best.appId) {
+        const procHint = fuzzy.best.proc || fuzzy.best.label.replace(/\s+/g, '');
+        const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: fuzzy.best.label }).catch(() => null);
+        if (existing?.found) {
+          const fg = await bringAppToForegroundAndVerify(fuzzy.best.label, { waitMs: 500 });
+          return { label: fuzzy.best.label, kind: 'app', procHint, alreadyOpen: true, foreground: fg.foreground };
+        }
         await launchTarget('', fuzzy.best.appId);
-        return { label: fuzzy.best.label, kind: 'app', procHint: fuzzy.best.proc || fuzzy.best.label.replace(/\s+/g, '') };
+        const fg = await bringAppToForegroundAndVerify(fuzzy.best.label, { waitMs: 500 });
+        return { label: fuzzy.best.label, kind: 'app', procHint, foreground: fg.foreground };
       }
       if (fuzzy.best.kind === 'site' && SITE_MAP[fuzzy.best.appKey]) {
         await openSafeUrl(SITE_MAP[fuzzy.best.appKey]);
-        return { label: fuzzy.best.label, kind: 'url' };
+        return { label: fuzzy.best.label, kind: 'url', foreground: true };
       }
       const fuzzyMapped = APP_MAP[fuzzy.best.appKey] || APP_MAP[fuzzy.best.canonical];
       if (fuzzyMapped) {
+        const procHint = fuzzyMapped.proc || fuzzy.best.proc;
+        const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: procHint }).catch(() => null);
+        if (existing?.found) {
+          const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
+          return { label: fuzzyMapped.label, kind: 'app', procHint, alreadyOpen: true, foreground: fg.foreground };
+        }
         const hasFile = Boolean(fuzzyMapped.target && fs.existsSync(fuzzyMapped.target));
         await launchTarget(
           hasFile || !fuzzyMapped.appId ? fuzzyMapped.target || '' : '',
           hasFile ? null : fuzzyMapped.appId || null,
           fuzzyMapped.args || []
         );
-        return { label: fuzzyMapped.label, kind: 'app', procHint: fuzzyMapped.proc || fuzzy.best.proc };
+        const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
+        return { label: fuzzyMapped.label, kind: 'app', procHint, foreground: fg.foreground };
       }
     }
   }
 
   if (match) {
+    const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: match.Name }).catch(() => null);
+    if (existing?.found) {
+      const fg = await bringAppToForegroundAndVerify(match.Name, { waitMs: 500 });
+      return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, ''), alreadyOpen: true, foreground: fg.foreground };
+    }
     await launchTarget('', match.AppID);
-    return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, '') };
+    const fg = await bringAppToForegroundAndVerify(match.Name, { waitMs: 500 });
+    return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, ''), foreground: fg.foreground };
   }
 
   return null;
@@ -2316,16 +2395,18 @@ async function performOpenCandidate(candidate, rawTarget, settings, isMobile, ta
 
   let verified = true;
   if (opened.kind === 'app' && opened.procHint) {
-    await new Promise((r) => setTimeout(r, 120));
     verified = await isProcessRunning(opened.procHint, { ignoreOrbTree: false });
   }
+  const reply = verified
+    ? `${opened.label} முன்னாடி கொண்டு வந்துட்டேன் bro`
+    : `Attempted to launch ${opened.label}, but could not confirm its process is running, ${settings.userName}.`;
   return {
-    reply: verified
-      ? `${opened.kind === 'url' ? 'Opening' : 'Launched and verified'} ${opened.label}, ${settings.userName}.`
-      : `Attempted to launch ${opened.label}, but could not confirm its process is running, ${settings.userName}.`,
+    reply,
+    spokenReply: verified ? `${opened.label} munnadi kondu vandhutten bro` : reply,
     action: verified ? `${opened.kind}:${opened.label}` : 'error',
     verified,
-    logResult: `${verified ? 'opened' : 'launch attempted'} ${opened.label}`
+    foreground: Boolean(opened.foreground),
+    logResult: `${verified ? 'foreground' : 'launch attempted'} ${opened.label}`
   };
 }
 
@@ -2587,8 +2668,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
     const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
     if (/^(?:please\s+)?(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+browser)?$|^chrome\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
       const opened = await resolveAndOpenApp('chrome');
-      const reply = 'Chrome open பண்ணிட்டேன் bro';
-      const spokenReply = 'Chrome open pannitten bro';
+      const reply = 'Chrome முன்னாடி கொண்டு வந்துட்டேன் bro';
+      const spokenReply = 'Chrome munnadi kondu vandhutten bro';
       appendHistory({ input, action: 'app:Google Chrome', ok: Boolean(opened) });
       logIntentFlow(heardText, 'local:open(Chrome)', 'Google Chrome', reply);
       return {
@@ -2596,13 +2677,14 @@ async function executeAssistantCommand(rawInput, context = {}) {
         spokenReply,
         action: opened ? 'app:Google Chrome' : 'error',
         continueListening: keepOpen,
+        foreground: Boolean(opened?.foreground),
         verified: Boolean(opened)
       };
     }
     if (/^(?:please\s+)?(?:open|launch|start)\s+(?:you\s*tube|yt)$|^(?:you\s*tube|yt)\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
       const opened = await resolveAndOpenApp('youtube');
-      const reply = 'YouTube open பண்ணிட்டேன் bro';
-      const spokenReply = 'YouTube open pannitten bro';
+      const reply = 'YouTube முன்னாடி கொண்டு வந்துட்டேன் bro';
+      const spokenReply = 'YouTube munnadi kondu vandhutten bro';
       appendHistory({ input, action: 'url:youtube', ok: Boolean(opened) });
       logIntentFlow(heardText, 'local:open(YouTube)', 'YouTube', reply);
       return {
@@ -2610,6 +2692,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         spokenReply,
         action: opened ? 'url:youtube' : 'error',
         continueListening: keepOpen,
+        foreground: Boolean(opened?.foreground),
         verified: Boolean(opened)
       };
     }

@@ -416,10 +416,17 @@ def find_orb_windows():
 
 def force_foreground_hwnd(hwnd):
     if not hwnd:
-        return
+        return False
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+    except Exception:
+        pass
     fg = user32.GetForegroundWindow()
     if fg == hwnd:
-        return
+        return True
     cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
     fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
     tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
@@ -428,6 +435,11 @@ def force_foreground_hwnd(hwnd):
     if tgt_tid and tgt_tid != cur_tid:
         user32.AttachThreadInput(cur_tid, tgt_tid, True)
     try:
+        # Alt-key unlock prevents Windows taskbar blink and forces foreground focus handoff
+        VK_MENU = 0x12
+        KEYEVENTF_KEYUP = 0x0002
+        user32.keybd_event(VK_MENU, 0, 0, 0)
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
     finally:
@@ -435,6 +447,7 @@ def force_foreground_hwnd(hwnd):
             user32.AttachThreadInput(cur_tid, fg_tid, False)
         if tgt_tid and tgt_tid != cur_tid:
             user32.AttachThreadInput(cur_tid, tgt_tid, False)
+    return user32.GetForegroundWindow() == hwnd
 
 
 def _shape_orb_circle(hwnd):
@@ -718,7 +731,11 @@ def _find_matching_window(app_query=''):
         q = 'explorer'
     elif q in ('vscode', 'vs code', 'visual studio code'):
         q = 'code'
-    elif q in ('edge', 'microsoft edge'):
+    elif q in ('google chrome', 'chrome'):
+        q = 'chrome'
+    elif q in ('brave browser', 'brave'):
+        q = 'brave'
+    elif q in ('edge', 'microsoft edge', 'msedge'):
         q = 'msedge'
     elif q in ('word', 'microsoft word'):
         q = 'winword'
@@ -744,8 +761,13 @@ def _find_matching_window(app_query=''):
         t = _get_title(hwnd)
         if not t or _is_sigma_or_shell(t):
             return True
+        if _is_cloaked_or_tool(hwnd) and not user32.IsIconic(hwnd):
+            return True
+        rect = _get_rect(hwnd)
+        if not user32.IsIconic(hwnd) and (not rect or (rect[2] - rect[0]) < 180 or (rect[3] - rect[1]) < 100):
+            return True
         proc = _get_proc_name(hwnd)
-        if (q == 'explorer' and _get_class(hwnd) == 'CabinetWClass') or q in proc or q in t.lower():
+        if (q == 'explorer' and _get_class(hwnd) == 'CabinetWClass') or q == proc or q in proc or q in t.lower():
             candidates.append((hwnd, t, proc))
         return True
 
@@ -754,6 +776,10 @@ def _find_matching_window(app_query=''):
         return 0, '', ''
     for item in candidates:
         if item[0] == fg:
+            return item
+    # Prefer exact process-name match over substring title match
+    for item in candidates:
+        if item[2] == q:
             return item
     return candidates[0]
 
@@ -767,8 +793,34 @@ def perform_window_op(op, app_query=''):
         return {'ok': True, 'op': op, 'target': 'Window Switcher'}
 
     hwnd, title, proc = _find_matching_window(app_query)
+    if op == 'find':
+        fg = user32.GetForegroundWindow()
+        return {
+            'ok': True,
+            'op': op,
+            'found': bool(hwnd),
+            'hwnd': int(hwnd) if hwnd else 0,
+            'target': title or proc,
+            'proc': proc,
+            'foreground': bool(hwnd and fg == hwnd),
+        }
+    if op == 'check_fg':
+        fg = user32.GetForegroundWindow()
+        fg_proc = _get_proc_name(fg) if fg else ''
+        fg_title = _get_title(fg) if fg else ''
+        q_low = str(app_query or '').strip().lower()
+        is_fg = bool(hwnd and fg == hwnd) or bool(q_low and (q_low in fg_proc or q_low in fg_title.lower()))
+        return {
+            'ok': True,
+            'op': op,
+            'found': bool(hwnd),
+            'foreground': is_fg,
+            'fgProc': fg_proc,
+            'fgTitle': fg_title,
+            'target': title or proc or fg_title,
+        }
     if not hwnd:
-        return {'ok': False, 'op': op, 'error': f'No matching open window found for "{app_query}".'}
+        return {'ok': False, 'found': False, 'op': op, 'error': f'No matching open window found for "{app_query}".'}
 
     if op == 'minimize':
         user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
@@ -777,13 +829,18 @@ def perform_window_op(op, app_query=''):
         user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
         return {'ok': True, 'op': op, 'target': title or proc}
     if op in ('restore', 'focus'):
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        else:
-            user32.ShowWindow(hwnd, 5)  # SW_SHOW
-        force_foreground_hwnd(hwnd)
+        is_fg = force_foreground_hwnd(hwnd)
         rect = _get_rect(hwnd)
-        return {'ok': True, 'op': op, 'target': title or proc, 'bounds': list(rect) if rect else None}
+        return {
+            'ok': True,
+            'found': True,
+            'op': op,
+            'hwnd': int(hwnd),
+            'target': title or proc,
+            'proc': proc,
+            'foreground': bool(is_fg),
+            'bounds': list(rect) if rect else None,
+        }
     if op == 'close_window':
         # WM_SYSCOMMAND SC_CLOSE respects save prompts cleanly
         user32.PostMessageW(hwnd, 0x0112, 0xF060, 0)

@@ -64,9 +64,9 @@ AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 IDC_HAND = 32649
 
-PILL_W = 460
-PILL_H_BASE = 54
-PILL_H = 92  # Maximum layered bitmap height; transparent bottom pixels pass clicks through
+PILL_W = 350
+PILL_H_BASE = 40
+PILL_H = 72  # Compact layered bitmap height; top bezel placement keeps app windows uncovered
 SCALE = 2    # 2x supersampling for crisp anti-aliased pill & battery graphics
 
 
@@ -370,9 +370,9 @@ class SiriOrbApp:
         self.drag_start_cursor = (0, 0)
         self.drag_start_win = (0, 0)
         self.cmd_queue = queue.Queue()
-        self.font = load_pill_font(15 * SCALE)
-        self.sigma_font = load_pill_font(19 * SCALE)
-        self.transcript_font = load_pill_font(13 * SCALE, prefer_tamil=True)
+        self.font = load_pill_font(12 * SCALE)
+        self.sigma_font = load_pill_font(15 * SCALE)
+        self.transcript_font = load_pill_font(11 * SCALE, prefer_tamil=True)
         self.accent_rgb = (34, 211, 238)
         self.transcript = ''
         self.mic_level = 0.0
@@ -384,7 +384,7 @@ class SiriOrbApp:
 
         wl, wt_top, wr, _ = get_work_area()
         self.wx = wl + (wr - wl - PILL_W) // 2
-        self.wy = wt_top + 12
+        self.wy = wt_top + 4
 
         self.hinst = kernel32.GetModuleHandleW(None)
         self.hand_cursor = user32.LoadCursorW(None, ctypes.cast(IDC_HAND, wt.LPCWSTR))
@@ -565,27 +565,27 @@ class SiriOrbApp:
         )
 
         cy = (PILL_H_BASE * SCALE) // 2
-        sigma_x = pad + 18 * SCALE
+        sigma_x = pad + 12 * SCALE
         sigma_alpha = int(205 + 50 * pulse) if active else 255
         # Soft accent glow halo behind Σ + crisp foreground Σ
         d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, 95), anchor='lm')
         d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, sigma_alpha), anchor='lm')
         sigma_box = d.textbbox((sigma_x, cy), '\u03A3', font=self.sigma_font, anchor='lm')
 
-        left_x = sigma_box[2] + 12 * SCALE
+        left_x = sigma_box[2] + 9 * SCALE
         d.text((left_x, cy), clock_str, font=self.font, fill=(255, 255, 255, 255), anchor='lm')
         clk_box = d.textbbox((left_x, cy), clock_str, font=self.font, anchor='lm')
 
         # Right side: outlined horizontal rounded battery + numeric percentage
         pct_text = str(self.last_battery)
-        right_edge = w - pad - 18 * SCALE
+        right_edge = w - pad - 12 * SCALE
         bbox = d.textbbox((0, 0), pct_text, font=self.font)
         pct_w = max(1, bbox[2] - bbox[0])
         d.text((right_edge, cy), pct_text, font=self.font, fill=(255, 255, 255, 255), anchor='rm')
 
-        bat_w = 24 * SCALE
-        bat_h = 13 * SCALE
-        bat_x1 = right_edge - pct_w - 8 * SCALE - 3 * SCALE
+        bat_w = 19 * SCALE
+        bat_h = 10 * SCALE
+        bat_x1 = right_edge - pct_w - 6 * SCALE - 2 * SCALE
         bat_x0 = bat_x1 - bat_w
         bat_y0 = cy - bat_h // 2
         bat_y1 = bat_y0 + bat_h
@@ -626,13 +626,13 @@ class SiriOrbApp:
         # Middle 13-bar waveform equalizer matching .pill-wave
         wave_weights = [0.24, 0.36, 0.56, 0.82, 1.00, 0.72, 0.44, 0.72, 1.00, 0.82, 0.56, 0.36, 0.24]
         n_bars = len(wave_weights)
-        bar_w = max(2, int(2.6 * SCALE))
-        bar_gap = int(3.0 * SCALE)
+        bar_w = max(2, int(2.0 * SCALE))
+        bar_gap = int(2.2 * SCALE)
         total_wave_w = n_bars * bar_w + (n_bars - 1) * bar_gap
-        wave_space_left = clk_box[2] + 10 * SCALE
-        wave_space_right = bat_x0 - 10 * SCALE
+        wave_space_left = clk_box[2] + 7 * SCALE
+        wave_space_right = bat_x0 - 7 * SCALE
         wave_x0 = wave_space_left + ((wave_space_right - wave_space_left) - total_wave_w) // 2
-        max_bar_h = 20 * SCALE
+        max_bar_h = 15 * SCALE
 
         for idx, wt_base in enumerate(wave_weights):
             if self.state == 'listening':
