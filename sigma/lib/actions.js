@@ -719,11 +719,11 @@ function buildExcludeOrbTreePs() {
   ].join('; ');
 }
 
-export async function isProcessRunning(procHint) {
+export async function isProcessRunning(procHint, { ignoreOrbTree = true } = {}) {
   const safe = String(procHint || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safe) return false;
   const low = safe.toLowerCase();
-  if (!low.includes('chrome') && !low.includes('edge')) {
+  if (!ignoreOrbTree || (!low.includes('chrome') && !low.includes('edge'))) {
     try {
       const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
         timeout: 4000,
@@ -2313,8 +2313,8 @@ async function performOpenCandidate(candidate, rawTarget, settings, isMobile, ta
 
   let verified = true;
   if (opened.kind === 'app' && opened.procHint) {
-    await new Promise((r) => setTimeout(r, 180));
-    verified = await isProcessRunning(opened.procHint);
+    await new Promise((r) => setTimeout(r, 120));
+    verified = await isProcessRunning(opened.procHint, { ignoreOrbTree: false });
   }
   return {
     reply: verified
