@@ -466,7 +466,24 @@ export function extractLocalTanglishIntent(rawText) {
 export async function extractCommandIntent(rawText, settings, postGeminiFn) {
   const text = String(rawText || '').trim();
   const local = extractLocalTanglishIntent(text);
-  if (!text || !settings?.geminiApiKey || typeof postGeminiFn !== 'function') {
+  if (!text) return local;
+
+  if (/^(?:good\s+(?:morning|afternoon|evening|night)|hi|hello|hey|vanakkam|வணக்கம்)(?:\s+(?:sollu|சொல்லு|bro|sigma))?$/iu.test(text)) {
+    return { action: 'chat', target: '', via: 'fast' };
+  }
+
+  if (
+    (local.action === 'open' || local.action === 'close') &&
+    local.target &&
+    !/\b(?:and|then|with|in|on|for|about|saying|that)\b/i.test(text)
+  ) {
+    const fastAlias = resolveCanonicalAlias(local.target);
+    if (fastAlias && fastAlias.score >= 0.84) {
+      return { action: local.action, target: fastAlias.entry.label, via: 'alias_fast' };
+    }
+  }
+
+  if (!settings?.geminiApiKey || typeof postGeminiFn !== 'function') {
     return local;
   }
 
@@ -476,8 +493,8 @@ export async function extractCommandIntent(rawText, settings, postGeminiFn) {
     'Rules:',
     '- "open": open/launch an app or website (e.g. "open chrome", "notepad open pannu", "வாட்ஸ்அப் திற").',
     '- "close": close/quit an app (e.g. "close anti gravity", "antigravity-a close pannu", "ஆன்டிகிராவிட்டி மூடு").',
-    '- "search": web/YouTube search requests (e.g. "search python", "anirudh song search pannu", "தமிழ் நியூஸ் தேடு").',
-    '- "chat": questions, system status, time, weather, calls, messages, timers, or multi-step/other tasks.',
+    '- "search": web/YouTube search requests (e.g. "search python", "anirudh song search pannu").',
+    '- "chat": questions, greetings, system status, time, weather, calls, messages, timers, or multi-step/other tasks.',
     '- Normalize known Tamil/Tanglish app names to English target when clear: Antigravity, Chrome, Edge, VS Code, Notepad, Calculator, WhatsApp, YouTube.',
     `Command: ${JSON.stringify(text)}`
   ].join('\n');

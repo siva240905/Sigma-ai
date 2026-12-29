@@ -2363,16 +2363,33 @@ async function handleExtractedAppIntent({ heard, rawInput, intent, isMobile, set
     return { reply: `Searching ${isYt ? 'YouTube' : 'Google'} for "${cleanQ}".`, action: isYt ? 'youtube_search' : 'web_search' };
   }
 
-  const [installedApps, runningApps] = await Promise.all([
-    getInstalledStartApps().catch(() => []),
-    isMobile ? Promise.resolve([]) : getRunningAppNames()
-  ]);
+  const quickAlias = resolveCanonicalAlias(intent.target);
+  let match;
+  if (quickAlias && quickAlias.score >= 0.84) {
+    match = {
+      confident: true,
+      unsure: false,
+      best: {
+        source: 'alias',
+        canonical: quickAlias.key,
+        appKey: quickAlias.entry.appKey,
+        label: quickAlias.entry.label,
+        kind: quickAlias.entry.kind || 'app',
+        proc: quickAlias.entry.proc || ''
+      }
+    };
+  } else {
+    const [installedApps, runningApps] = await Promise.all([
+      getInstalledStartApps().catch(() => []),
+      isMobile ? Promise.resolve([]) : getRunningAppNames()
+    ]);
 
-  const match = fuzzyMatchApp(intent.target, {
-    installedApps,
-    runningApps,
-    mode: intent.action === 'close' ? 'close' : 'open'
-  });
+    match = fuzzyMatchApp(intent.target, {
+      installedApps,
+      runningApps,
+      mode: intent.action === 'close' ? 'close' : 'open'
+    });
+  }
 
   if (intent.action === 'close') {
     if (match.confident && match.best) {

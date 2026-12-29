@@ -40,6 +40,7 @@ import {
   clearConversationMemory,
   consumeFirstWakeGreeting,
   findYouTubeVideo,
+  getInstalledStartApps,
   getTimeGreeting,
   grantScreenPermission,
   observeScreenWithContext,
@@ -549,7 +550,7 @@ async function handleRequest(req, res) {
         return sendJson(res, 200, { ok: true, alreadyActive: true });
       }
       const cur = getSettings();
-      const firstGreeting = cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
+      const firstGreeting = source !== 'click' && cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
       sendJson(res, 200, { ok: true, activating: true, needsGreeting: Boolean(firstGreeting) });
       if (firstGreeting) {
         broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
@@ -1663,6 +1664,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
 
   if (process.platform === 'win32') {
     try { ensureWindowsTtsWorker(); } catch {}
+    setTimeout(() => getInstalledStartApps().catch(() => {}), 1500);
     runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
     bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: listenPort }).catch(() => {});
   }
