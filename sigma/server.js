@@ -72,6 +72,7 @@ import {
   getTelegramBotStatus,
   sendTelegramTestMessage,
   setTelegramActivityHandler,
+  setTelegramDesktopControl,
   startTelegramBotLoop,
   stopTelegramBotLoop
 } from './lib/telegram-bot.js';
@@ -547,6 +548,43 @@ async function ensureHttpsPfx() {
   );
   fs.writeFileSync(metaPath, JSON.stringify({ ips: currentIps, createdAt: Date.now() }), 'utf8');
   return { pfx: fs.readFileSync(pfxPath), passphrase };
+}
+
+async function activateDesktopOrbRemote(mode = 'activate') {
+  if (mode === 'deactivate') {
+    stopWindowsSpeech();
+    lastOrbTelemetry.state = 'idle';
+    lastOrbTelemetry.transcript = '';
+    lastOrbTelemetry.detail = 'SIGMA';
+    lastOrbTelemetry.micLevel = 0;
+    lastOrbTelemetry.micBands = [];
+    lastOrbTelemetry.updatedAt = new Date().toISOString();
+    runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+    broadcastSseRole('orb', 'stop_command', { timestamp: Date.now(), reason: 'telegram_deactivate' });
+    return { ok: true, state: 'idle' };
+  }
+
+  const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
+  if (!hasOrbBridge) {
+    await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      if ([...sseClients].some((c) => c._sigmaRole === 'orb')) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  } else {
+    runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
+  }
+
+  stopWindowsSpeech();
+  lastOrbTelemetry.state = 'listening';
+  lastOrbTelemetry.transcript = '';
+  lastOrbTelemetry.detail = 'LISTENING';
+  lastOrbTelemetry.updatedAt = new Date().toISOString();
+  runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
+  runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
+  broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), source: 'telegram' });
+  return { ok: true, state: 'listening' };
 }
 
 async function handleRequest(req, res) {
@@ -1938,7 +1976,9 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     }
   });
   startGmailMonitorLoop();
+  setTelegramDesktopControl((mode) => activateDesktopOrbRemote(mode));
   setTelegramActivityHandler(({ phase, input, reply }) => {
+    if (lastOrbTelemetry.detail === 'LISTENING' && lastOrbTelemetry.state === 'listening') return;
     if (phase === 'thinking') {
       lastOrbTelemetry.state = 'thinking';
       lastOrbTelemetry.detail = 'TELEGRAM';

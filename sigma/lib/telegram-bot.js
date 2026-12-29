@@ -11,6 +11,7 @@ let pollAbort = null;
 let pollGen = 0;
 let nextOffset = 0;
 let activityHandler = null;
+let desktopControlHandler = null;
 let botState = {
   running: false,
   botUsername: '',
@@ -23,6 +24,31 @@ let botState = {
 
 export function setTelegramActivityHandler(fn) {
   activityHandler = typeof fn === 'function' ? fn : null;
+}
+
+export function setTelegramDesktopControl(fn) {
+  desktopControlHandler = typeof fn === 'function' ? fn : null;
+}
+
+export function parseTelegramDesktopControlPhrase(text = '') {
+  const clean = String(text || '').trim().replace(/[.!?]+$/, '').trim();
+  if (!clean) return null;
+  if (
+    /^(?:(?:hi|hey|hello|ok|okay|ஹாய்|ஏய்)\s+)?(?:sigma|சிக்மா)\s*(?:activate(?:\s+pannu)?|wake(?:\s+up)?|start|on\s+pannu|ஆக்டிவேட்(?:\s+பண்ணு)?)$/iu.test(
+      clean
+    ) ||
+    /^(?:activate|wake(?:\s+up)?)\s+(?:sigma|சிக்மா)$/iu.test(clean)
+  ) {
+    return 'activate';
+  }
+  if (
+    /^(?:(?:hi|hey|hello|ok|okay|ஹாய்|ஏய்)\s+)?(?:sigma|சிக்மா)\s*(?:deactivate|sleep|stop\s+listening|off\s+pannu|போதும்)$/iu.test(
+      clean
+    )
+  ) {
+    return 'deactivate';
+  }
+  return null;
 }
 
 export function parseAllowedUserIds(raw = '') {
@@ -261,7 +287,7 @@ export async function handleTelegramUpdate(update, deps = {}) {
 
     if (/^\/start(?:\s|$)/i.test(commandText)) {
       const hi = formatTelegramReply({
-        reply: 'Sigma Telegram Bot ready bro! Text அல்லது Voice note அனுப்புங்க.'
+        reply: 'Sigma Telegram Bot ready bro! "Hi Sigma Activate" சொல்லுங்க அல்லது command அனுப்புங்க.'
       });
       await sendTelegramResponse({
         token,
@@ -272,6 +298,36 @@ export async function handleTelegramUpdate(update, deps = {}) {
         fetchImpl
       });
       return { handled: true, action: 'start' };
+    }
+
+    const desktopAction = parseTelegramDesktopControlPhrase(commandText);
+    if (desktopAction) {
+      const controlFn = deps.onDesktopControl || desktopControlHandler;
+      if (controlFn) {
+        await controlFn(desktopAction);
+      }
+      const replyText =
+        desktopAction === 'activate'
+          ? 'Laptop-ல Sigma Pill activate பண்ணிட்டேன், இப்போ கேக்குது.'
+          : 'Laptop-ல Sigma Pill listening நிறுத்திட்டேன்.';
+      const formattedCtrl = formatTelegramReply({ reply: replyText, transcript, isError: false });
+      botState.lastMessageAt = Date.now();
+      botState.lastAction = `telegram_${desktopAction}`;
+      botState.lastError = '';
+      await sendTelegramResponse({
+        token,
+        chatId,
+        text: formattedCtrl.textReply,
+        voiceText: formattedCtrl.voiceReply,
+        replyToMessageId: msg.message_id,
+        fetchImpl
+      });
+      return {
+        handled: true,
+        transcript,
+        action: `telegram_${desktopAction}`,
+        reply: formattedCtrl.textReply
+      };
     }
 
     tgJsonCall(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }, { fetchImpl, timeoutMs: 4000 }).catch(() => {});
