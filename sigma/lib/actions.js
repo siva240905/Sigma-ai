@@ -391,9 +391,12 @@ export async function bringAppToForegroundAndVerify(appQuery, { waitMs = 500 } =
     return { ok: true, foreground: true, retried: false, target: check.target || focusRes?.target || q };
   }
 
-  // Retry once if Windows blocked initial SetForegroundWindow
+  // Wait briefly if newly launched app window was still initializing, then retry focus once
+  if (!check?.found) {
+    await new Promise((r) => setTimeout(r, 400));
+  }
   focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
-  await new Promise((r) => setTimeout(r, 180));
+  await new Promise((r) => setTimeout(r, 200));
   check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
   return {
     ok: Boolean(check?.found || focusRes?.ok),
@@ -2534,6 +2537,7 @@ async function handleExtractedAppIntent({ heard, rawInput, intent, isMobile, set
           reply: res.reply,
           action: res.action,
           verified: res.verified,
+          ...(typeof res.foreground === 'boolean' ? { foreground: res.foreground } : {}),
           ...(res.phoneAction ? { phoneAction: res.phoneAction } : {})
         };
       }

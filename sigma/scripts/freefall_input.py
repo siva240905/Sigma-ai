@@ -418,6 +418,10 @@ def force_foreground_hwnd(hwnd):
     if not hwnd:
         return False
     try:
+        user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+    except Exception:
+        pass
+    try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         else:
@@ -440,6 +444,10 @@ def force_foreground_hwnd(hwnd):
         KEYEVENTF_KEYUP = 0x0002
         user32.keybd_event(VK_MENU, 0, 0, 0)
         user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        try:
+            user32.SwitchToThisWindow(hwnd, True)
+        except Exception:
+            pass
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
     finally:
