@@ -68,6 +68,13 @@ import {
   stopGmailMonitorLoop,
   validateAppPassword
 } from './lib/gmail-imap.js';
+import {
+  getTelegramBotStatus,
+  sendTelegramTestMessage,
+  setTelegramActivityHandler,
+  startTelegramBotLoop,
+  stopTelegramBotLoop
+} from './lib/telegram-bot.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -457,6 +464,8 @@ export function triggerSigmaShutdown() {
   stopLocalWakeEngine();
   stopFreefallWorker();
   stopWhatsAppCallScreening();
+  stopGmailMonitorLoop();
+  stopTelegramBotLoop();
   for (const res of sseClients) {
     try {
       res.write('event: shutdown\ndata: {"shutdown":true}\n\n');
@@ -993,12 +1002,15 @@ async function handleRequest(req, res) {
         hasCloudBrain: Boolean(s.gistId && (s.gistToken || s.cloudBrainUrl)),
         hasGmailAppPassword: validateAppPassword(s.gmailImapAppPassword || s.smtpPassword || '').valid,
         gmailMonitor: getGmailMonitorStatus(),
+        hasTelegramToken: Boolean(s.telegramBotToken),
+        telegramBot: getTelegramBotStatus(),
         lanIps,
         notifyUrl: `http://${primaryIp}:${activeHttpPort}/api/notify`,
         geminiApiKey: s.geminiApiKey ? '••••••••' : '',
         elevenLabsApiKey: s.elevenLabsApiKey ? '••••••••' : '',
         smtpPassword: s.smtpPassword ? '••••••••' : '',
         gmailImapAppPassword: s.gmailImapAppPassword ? '••••••••' : '',
+        telegramBotToken: s.telegramBotToken ? '••••••••' : '',
         gistToken: s.gistToken ? '••••••••' : '',
         googleClientSecret: s.googleClientSecret ? '••••••••' : '',
         googleRefreshToken: s.googleRefreshToken ? '••••••••' : '',
@@ -1093,6 +1105,23 @@ async function handleRequest(req, res) {
       if (typeof body.gmailImapEnabled === 'boolean') {
         patch.gmailImapEnabled = body.gmailImapEnabled;
       }
+      if (typeof body.telegramBotToken === 'string' && body.telegramBotToken !== '••••••••') {
+        patch.telegramBotToken = body.telegramBotToken.trim();
+      }
+      if (typeof body.telegramUserId === 'string') {
+        patch.telegramUserId = body.telegramUserId.trim().slice(0, 64);
+      }
+      if (typeof body.telegramBotEnabled === 'boolean') {
+        patch.telegramBotEnabled = body.telegramBotEnabled;
+      } else if (
+        (typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim() && body.telegramBotToken !== '••••••••') ||
+        (typeof body.telegramUserId === 'string' && body.telegramUserId.trim())
+      ) {
+        const curTg = getSettings();
+        if (patch.telegramBotToken || curTg.telegramBotToken) {
+          patch.telegramBotEnabled = true;
+        }
+      }
       if (typeof body.geminiApiKey === 'string' && body.geminiApiKey !== '••••••••') {
         patch.geminiApiKey = body.geminiApiKey.trim();
       }
@@ -1117,6 +1146,17 @@ async function handleRequest(req, res) {
           startGmailMonitorLoop();
         } else {
           stopGmailMonitorLoop();
+        }
+      }
+      if (
+        typeof body.telegramBotEnabled === 'boolean' ||
+        typeof body.telegramBotToken === 'string' ||
+        typeof body.telegramUserId === 'string'
+      ) {
+        if (updated.telegramBotEnabled) {
+          startTelegramBotLoop().catch(() => {});
+        } else {
+          stopTelegramBotLoop();
         }
       }
       broadcastSse('settings', {
@@ -1784,6 +1824,19 @@ async function handleRequest(req, res) {
       return sendJson(res, resMail.ok ? 200 : 400, resMail);
     }
 
+    if (pathname === '/api/telegram/status' && req.method === 'GET') {
+      return sendJson(res, 200, getTelegramBotStatus());
+    }
+
+    if (pathname === '/api/telegram/test' && req.method === 'POST') {
+      try {
+        const resTg = await sendTelegramTestMessage();
+        return sendJson(res, resTg.ok ? 200 : 400, resTg);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'Telegram test failed' });
+      }
+    }
+
     if (req.method === 'GET') {
       if (pathname === '/settings') {
         return serveStatic('/settings.html', res);
@@ -1885,6 +1938,28 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     }
   });
   startGmailMonitorLoop();
+  setTelegramActivityHandler(({ phase, input, reply }) => {
+    if (phase === 'thinking') {
+      lastOrbTelemetry.state = 'thinking';
+      lastOrbTelemetry.detail = 'TELEGRAM';
+      lastOrbTelemetry.transcript = String(input || '').slice(0, 100);
+      runSiriOrb({ op: 'state', state: 'thinking', transcript: lastOrbTelemetry.transcript }).catch(() => {});
+    } else if (phase === 'done') {
+      lastOrbTelemetry.state = 'speaking';
+      lastOrbTelemetry.detail = 'TELEGRAM';
+      lastOrbTelemetry.transcript = String(reply || '').slice(0, 100);
+      runSiriOrb({ op: 'state', state: 'speaking', transcript: lastOrbTelemetry.transcript }).catch(() => {});
+      setTimeout(() => {
+        if (lastOrbTelemetry.detail === 'TELEGRAM') {
+          lastOrbTelemetry.state = 'idle';
+          lastOrbTelemetry.detail = '';
+          lastOrbTelemetry.transcript = '';
+          runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+        }
+      }, 3000);
+    }
+  });
+  startTelegramBotLoop().catch(() => {});
   if (settings.whatsappCallScreeningEnabled) {
     startWhatsAppCallScreening();
   }

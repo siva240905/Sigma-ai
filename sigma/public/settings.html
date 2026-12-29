@@ -139,8 +139,29 @@
     </div>
 
     <div class="card">
+      <h2>4. Telegram Bot Mode (Free &bull; Long-Polling)</h2>
+      <div class="sub">No webhook, no tunnel, no VPN. Only your allowed Telegram User ID is processed; messages older than 2 minutes while laptop was off are skipped. Replies with Text + Tamil Voice Note.</div>
+      <div class="row">
+        <label style="margin:0;color:var(--text)"><input id="tgEnabled" type="checkbox" /> Enable Telegram Bot</label>
+      </div>
+      <div>
+        <label>Telegram Bot Token (from @BotFather)</label>
+        <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." />
+      </div>
+      <div>
+        <label>Your Allowed Telegram User ID (from @userinfobot)</label>
+        <input id="tgUserId" type="text" placeholder="e.g. 987654321" />
+      </div>
+      <div class="row">
+        <button class="primary" onclick="saveTelegram()">Save Telegram Settings</button>
+        <button onclick="testTelegram()">Test Telegram Reply</button>
+        <span id="tgStatus" class="status"></span>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="row" style="justify-content:space-between">
-        <h2>4. Recent Notifications</h2>
+        <h2>5. Recent Notifications</h2>
         <button onclick="loadAll()">Refresh</button>
       </div>
       <div id="recentList" class="list"></div>
@@ -174,6 +195,13 @@
       document.getElementById('gmailEmail').value = s.gmailImapEmail || s.smtpEmail || '';
       document.getElementById('gmailPass').value = s.gmailImapAppPassword || '';
       document.getElementById('gmailStatus').textContent = s.gmailMonitor?.lastCheckResult?.status || '';
+      document.getElementById('tgEnabled').checked = Boolean(s.telegramBotEnabled);
+      document.getElementById('tgToken').value = s.telegramBotToken || '';
+      document.getElementById('tgUserId').value = s.telegramUserId || '';
+      const tg = s.telegramBot || {};
+      document.getElementById('tgStatus').textContent = tg.running
+        ? ('Polling ON ' + (tg.botUsername || '') + (tg.lastError ? ' | ' + tg.lastError : ''))
+        : (tg.lastError || (tg.enabled ? 'Stopped' : 'OFF'));
       updateMacroExample(s.notifyUrl, s.notifySecret);
 
       const sumRes = await fetch('/api/notifications/summary');
@@ -234,6 +262,31 @@
       const out = await res.json();
       document.getElementById('gmailStatus').textContent = out.status || out.error || 'Checked';
       await loadAll();
+    }
+
+    async function saveTelegram() {
+      const telegramBotEnabled = document.getElementById('tgEnabled').checked;
+      const telegramBotToken = document.getElementById('tgToken').value.trim();
+      const telegramUserId = document.getElementById('tgUserId').value.trim();
+      const payload = { telegramBotEnabled, telegramUserId };
+      if (telegramBotToken && telegramBotToken !== '••••••••') {
+        payload.telegramBotToken = telegramBotToken;
+      }
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const out = await res.json();
+      document.getElementById('tgStatus').textContent = res.ok ? 'Telegram settings saved!' : (out.error || 'Save error');
+      setTimeout(loadAll, 800);
+    }
+
+    async function testTelegram() {
+      document.getElementById('tgStatus').textContent = 'Sending test voice + text...';
+      const res = await fetch('/api/telegram/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const out = await res.json();
+      document.getElementById('tgStatus').textContent = out.message || out.error || 'Done';
     }
 
     loadAll();

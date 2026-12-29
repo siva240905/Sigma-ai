@@ -53,6 +53,9 @@ const DEFAULT_SETTINGS = {
   gmailImapEmail: '',
   gmailImapAppPassword: '',
   gmailLastUid: 0,
+  telegramBotEnabled: false,
+  telegramBotToken: '',
+  telegramUserId: '',
   port: 4242,
   httpsPort: 4443
 };
