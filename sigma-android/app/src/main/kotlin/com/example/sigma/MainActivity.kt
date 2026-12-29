@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var bgBtn: Button
     private lateinit var bubbleBtn: Button
     private lateinit var pilotBtn: Button
+    private lateinit var notifyBtn: Button
     private lateinit var statusLabel: TextView
     private var pendingPermissionRequest: PermissionRequest? = null
     private var pendingVoiceStart = false
@@ -559,6 +560,10 @@ class MainActivity : ComponentActivity() {
         pilotBtn.postDelayed({ refreshNativeBar() }, 250)
     }
 
+    private fun openNotifyMonitor() {
+        startActivity(Intent(this, NotifyMonitorActivity::class.java))
+    }
+
     private fun openAssistantSettings() {
         try {
             startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
@@ -638,6 +643,7 @@ class MainActivity : ComponentActivity() {
 
         bubbleBtn = makePill("ORB") { toggleFloatingBubble() }
         pilotBtn = makePill("PILOT") { togglePilotOverlay() }
+        notifyBtn = makePill("NOTIFY") { openNotifyMonitor() }
         val asstBtn = makePill("ASST") { openAssistantSettings() }
 
         val gap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -647,6 +653,7 @@ class MainActivity : ComponentActivity() {
         bar.addView(bgBtn)
         bar.addView(bubbleBtn, gap)
         bar.addView(pilotBtn, gap)
+        bar.addView(notifyBtn, gap)
         bar.addView(asstBtn, gap)
 
         val divider = View(this).apply {
@@ -742,12 +749,15 @@ class MainActivity : ComponentActivity() {
         val bgOn = SigmaWakeService.isRunning || isBgEnabled()
         val orbOn = SigmaFloatingOrbService.isShowing
         val pilotOn = SigmaFloatingOrbService.isPilotBarShowing
+        val notifyOn = SigmaNotifyConfig.isEnabled(this) && SigmaNotifyConfig.isAccessGranted(this)
         bgBtn.text = if (bgOn) "BG ON" else "BG"
         stylePill(bgBtn, bgOn)
         bubbleBtn.text = if (orbOn) "ORB ON" else "ORB"
         stylePill(bubbleBtn, orbOn)
         pilotBtn.text = if (pilotOn) "PILOT ON" else "PILOT"
         stylePill(pilotBtn, pilotOn)
+        notifyBtn.text = if (notifyOn) "NTFY ON" else "NOTIFY"
+        stylePill(notifyBtn, notifyOn)
         statusLabel.text = if (pilotOn) "● PILOT ON" else if (bgOn) "● SIGMA READY" else "○ BG PAUSED"
         statusLabel.setTextColor(Color.parseColor(if (pilotOn || bgOn) "#F5F5F5" else "#9CA3AF"))
     }
@@ -1217,6 +1227,12 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun togglePilotBar(): Boolean {
             runOnUiThread { togglePilotOverlay() }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openNotifyMonitorScreen(): Boolean {
+            runOnUiThread { openNotifyMonitor() }
             return true
         }
 

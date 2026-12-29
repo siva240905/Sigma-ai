@@ -55,6 +55,19 @@ import { startCloudBrainLoop, stopCloudBrainLoop } from './lib/cloud-brain.js';
 import { startLocalWakeEngine, stopLocalWakeEngine } from './lib/local-wake.js';
 import { toThanglish } from './public/thanglish.js';
 import { runFreefallInput, runSiriOrb, stopFreefallWorker } from './lib/jiwa.js';
+import {
+  getNotificationSummary,
+  getRecentNotifications,
+  receiveNotification,
+  setNotificationDispatcher
+} from './lib/notifications.js';
+import {
+  checkGmailNow,
+  getGmailMonitorStatus,
+  startGmailMonitorLoop,
+  stopGmailMonitorLoop,
+  validateAppPassword
+} from './lib/gmail-imap.js';
 import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
 import {
   completeTask,
@@ -175,14 +188,34 @@ function ensureWindowsTtsWorker() {
     'Add-Type -AssemblyName System.Speech',
     '$s=[System.Speech.Synthesis.SpeechSynthesizer]::new()',
     '$s.SetOutputToDefaultAudioDevice()',
+    '$winRtReady=$false; $taVoice=$null; $wrSynth=$null',
+    'try{',
+    '  $null=[Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]',
+    '  $taVoice=[Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -like "ta*" } | Select-Object -First 1',
+    '  if($taVoice){ $wrSynth=[Windows.Media.SpeechSynthesis.SpeechSynthesizer]::new(); $wrSynth.Voice=$taVoice; $winRtReady=$true }',
+    '}catch{}',
     'while(($line=[Console]::In.ReadLine()) -ne $null){',
     '  if(-not $line){ continue }',
     '  try{',
     '    $obj=$line | ConvertFrom-Json',
-    '    $s.Rate=0',
-    '    if($obj.voice){ try{ $s.SelectVoice([string]$obj.voice) }catch{} }',
     '    $txt=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$obj.b64))',
-    '    $s.Speak($txt)',
+    '    if($obj.tamil -and $winRtReady -and $wrSynth){',
+    '      $op=$wrSynth.SynthesizeTextToStreamAsync($txt)',
+    '      while($op.Status -eq "Started"){ Start-Sleep -Milliseconds 15 }',
+    '      $stream=$op.GetResults()',
+    '      $len=[int]$stream.Size',
+    '      $reader=New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))',
+    '      $lop=$reader.LoadAsync($len); while($lop.Status -eq "Started"){ Start-Sleep -Milliseconds 10 }; $null=$lop.GetResults()',
+    '      $bytes=New-Object byte[] $len; $reader.ReadBytes($bytes)',
+    '      $ms=New-Object System.IO.MemoryStream(,$bytes)',
+    '      $sp=New-Object System.Media.SoundPlayer($ms)',
+    '      $sp.PlaySync()',
+    '      $sp.Dispose(); $ms.Dispose(); $reader.Dispose(); $stream.Dispose()',
+    '    }else{',
+    '      $s.Rate=0',
+    '      if($obj.voice){ try{ $s.SelectVoice([string]$obj.voice) }catch{} }',
+    '      $s.Speak($txt)',
+    '    }',
     '    [Console]::Out.WriteLine("DONE:" + [string]$obj.token)',
     '  }catch{',
     '    [Console]::Out.WriteLine("ERR:" + [string]$obj.token)',
@@ -245,10 +278,11 @@ function speakOnWindows(text, voiceName = '') {
     .replace(/[*_`#]/g, '')
     .trim()
     .slice(0, 900);
-  const clean = toThanglish(rawClean).trim();
+  const hasTamil = /[\u0B80-\u0BFF]/.test(rawClean);
+  const clean = (hasTamil ? rawClean : toThanglish(rawClean)).trim();
   if (!clean) return Promise.resolve(true);
 
-  console.log(`[SIGMA TTS] speaking: "${clean}"`);
+  console.log(`[SIGMA TTS] speaking${hasTamil ? ' (ta-IN)' : ''}: "${clean}"`);
 
   const prevPending = Boolean(ttsWorkerPending);
   stopWindowsSpeech();
@@ -291,6 +325,7 @@ function speakOnWindows(text, voiceName = '') {
     try {
       const payload = JSON.stringify({
         token: myToken,
+        tamil: hasTamil,
         voice: String(voiceName || ''),
         b64: Buffer.from(clean, 'utf8').toString('base64')
       });
@@ -597,23 +632,13 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/sigma.apk' && req.method === 'GET') {
-      const apkPath = path.resolve(
-        ROOT_DIR,
-        '..',
-        'sigma-android',
-        'android',
-        'src-tauri',
-        'gen',
-        'android',
-        'app',
-        'build',
-        'outputs',
-        'apk',
-        'arm64',
-        'debug',
-        'app-arm64-debug.apk'
-      );
-      if (!fs.existsSync(apkPath)) return sendJson(res, 404, { error: 'Sigma Android APK not built yet' });
+      const candidates = [
+        path.resolve(ROOT_DIR, '..', 'sigma-android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'),
+        path.join(DATA_DIR, 'sigma-mobile.apk'),
+        path.join(PUBLIC_DIR, 'sigma-mobile.apk')
+      ];
+      const apkPath = candidates.find((p) => fs.existsSync(p));
+      if (!apkPath) return sendJson(res, 404, { error: 'Sigma Android APK not built yet' });
       const stat = fs.statSync(apkPath);
       res.writeHead(200, {
         'Content-Type': 'application/vnd.android.package-archive',
@@ -828,7 +853,7 @@ async function handleRequest(req, res) {
       return sendJson(res, 404, { error: { message: 'Unknown Sigma PC Brain endpoint' } });
     }
 
-    if (pathname.startsWith('/api/') && !isLocalRequest(req)) {
+    if (pathname.startsWith('/api/') && pathname !== '/api/notify' && !isLocalRequest(req)) {
       const s = getSettings();
       const pin = String(req.headers['x-sigma-pin'] || '').trim();
       if (!s.phonePin || pin !== String(s.phonePin)) {
@@ -956,6 +981,8 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/settings' && req.method === 'GET') {
       const s = getSettings();
+      const lanIps = getCurrentLanIps();
+      const primaryIp = lanIps[0] || '127.0.0.1';
       return sendJson(res, 200, {
         ...s,
         hasGeminiKey: Boolean(s.geminiApiKey),
@@ -964,13 +991,19 @@ async function handleRequest(req, res) {
         hasGoogleContacts: Boolean(s.googleRefreshToken),
         hasGoogleClientConfig: Boolean(s.googleClientId && s.googleClientSecret),
         hasCloudBrain: Boolean(s.gistId && (s.gistToken || s.cloudBrainUrl)),
+        hasGmailAppPassword: validateAppPassword(s.gmailImapAppPassword || s.smtpPassword || '').valid,
+        gmailMonitor: getGmailMonitorStatus(),
+        lanIps,
+        notifyUrl: `http://${primaryIp}:${activeHttpPort}/api/notify`,
         geminiApiKey: s.geminiApiKey ? '••••••••' : '',
         elevenLabsApiKey: s.elevenLabsApiKey ? '••••••••' : '',
         smtpPassword: s.smtpPassword ? '••••••••' : '',
+        gmailImapAppPassword: s.gmailImapAppPassword ? '••••••••' : '',
         gistToken: s.gistToken ? '••••••••' : '',
         googleClientSecret: s.googleClientSecret ? '••••••••' : '',
         googleRefreshToken: s.googleRefreshToken ? '••••••••' : '',
-        phonePin: isLocalRequest(req) ? s.phonePin : '••••'
+        phonePin: isLocalRequest(req) ? s.phonePin : '••••',
+        notifySecret: isLocalRequest(req) ? s.notifySecret : '••••••••'
       });
     }
 
@@ -1035,6 +1068,31 @@ async function handleRequest(req, res) {
       if (typeof body.smtpPassword === 'string' && body.smtpPassword !== '••••••••') {
         patch.smtpPassword = body.smtpPassword;
       }
+      if (typeof body.notifySecret === 'string' && body.notifySecret !== '••••••••' && body.notifySecret.trim()) {
+        patch.notifySecret = body.notifySecret.trim().slice(0, 64);
+      }
+      if (typeof body.gmailImapEmail === 'string') {
+        const nextMail = body.gmailImapEmail.trim();
+        if (nextMail !== getSettings().gmailImapEmail) {
+          patch.gmailLastUid = 0;
+        }
+        patch.gmailImapEmail = nextMail;
+      }
+      if (typeof body.gmailImapAppPassword === 'string' && body.gmailImapAppPassword !== '••••••••') {
+        const rawPass = body.gmailImapAppPassword.trim();
+        if (rawPass) {
+          const check = validateAppPassword(rawPass);
+          if (!check.valid) {
+            return sendJson(res, 400, { ok: false, error: check.error });
+          }
+          patch.gmailImapAppPassword = check.compact;
+        } else {
+          patch.gmailImapAppPassword = '';
+        }
+      }
+      if (typeof body.gmailImapEnabled === 'boolean') {
+        patch.gmailImapEnabled = body.gmailImapEnabled;
+      }
       if (typeof body.geminiApiKey === 'string' && body.geminiApiKey !== '••••••••') {
         patch.geminiApiKey = body.geminiApiKey.trim();
       }
@@ -1054,6 +1112,13 @@ async function handleRequest(req, res) {
         patch.gistToken = body.gistToken.trim();
       }
       const updated = updateSettings(patch);
+      if (typeof body.gmailImapEnabled === 'boolean' || typeof body.gmailImapAppPassword === 'string' || typeof body.gmailImapEmail === 'string') {
+        if (updated.gmailImapEnabled) {
+          startGmailMonitorLoop();
+        } else {
+          stopGmailMonitorLoop();
+        }
+      }
       broadcastSse('settings', {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
@@ -1673,7 +1738,56 @@ async function handleRequest(req, res) {
       }
     }
 
+    if (pathname === '/api/notify' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const s = getSettings();
+      const sentSecret = String(body.secret || req.headers['x-notify-secret'] || '').trim();
+      if (!s.notifySecret || sentSecret !== String(s.notifySecret)) {
+        console.log('[SIGMA NOTIFY] rejected request: invalid secret');
+        return sendJson(res, 401, { ok: false, error: 'Invalid secret key' });
+      }
+      const result = await receiveNotification({
+        app: body.app,
+        title: body.title,
+        text: body.text,
+        source: body.source || 'phone',
+        important: body.important !== false,
+        silent: Boolean(body.silent)
+      });
+      console.log(`[SIGMA NOTIFY] ${result.duplicate ? 'duplicate skipped' : 'accepted'}: ${body.app} | ${body.title}`);
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    if (pathname === '/api/notify/test' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const result = await receiveNotification({
+        app: body.app || 'WhatsApp',
+        title: body.title || 'அம்மா',
+        text: body.text || 'சாப்பிட்டியா?',
+        source: 'test',
+        important: true,
+        silent: false
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/notifications/summary' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ...getNotificationSummary({ limit: 8, forVoice: false }),
+        recent: getRecentNotifications(12),
+        gmail: getGmailMonitorStatus()
+      });
+    }
+
+    if (pathname === '/api/gmail/check' && req.method === 'POST') {
+      const resMail = await checkGmailNow();
+      return sendJson(res, resMail.ok ? 200 : 400, resMail);
+    }
+
     if (req.method === 'GET') {
+      if (pathname === '/settings') {
+        return serveStatic('/settings.html', res);
+      }
       if ((pathname === '/' || pathname === '/index.html') && url.searchParams.get('bridge') !== '1') {
         runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
         res.writeHead(200, {
@@ -1751,6 +1865,26 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     speakFallback: speakOnWindows,
     broadcastEvent: broadcastSse
   });
+  setNotificationDispatcher(async (item) => {
+    const s = getSettings();
+    lastOrbTelemetry.state = 'speaking';
+    lastOrbTelemetry.detail = 'NOTIFY';
+    lastOrbTelemetry.transcript = item.pillText;
+    lastOrbTelemetry.updatedAt = new Date().toISOString();
+    runSiriOrb({ op: 'state', state: 'speaking', transcript: item.pillText }).catch(() => {});
+    if (s.ttsEnabled && item.voiceText) {
+      await speakOnWindows(item.voiceText, s.voiceName);
+    } else {
+      await new Promise((r) => setTimeout(r, 3500));
+    }
+    if (lastOrbTelemetry.detail === 'NOTIFY' && lastOrbTelemetry.transcript === item.pillText) {
+      lastOrbTelemetry.state = 'idle';
+      lastOrbTelemetry.detail = '';
+      lastOrbTelemetry.transcript = '';
+      runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+    }
+  });
+  startGmailMonitorLoop();
   if (settings.whatsappCallScreeningEnabled) {
     startWhatsAppCallScreening();
   }

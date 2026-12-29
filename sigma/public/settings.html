@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="ta">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sigma Notification & Gmail Settings</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #07090d;
+      --card: #10151e;
+      --border: #232c3b;
+      --accent: #22d3ee;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
+    h1 { margin: 0 0 4px; font-size: 20px; color: var(--accent); }
+    .sub { color: var(--muted); font-size: 13px; margin: 0; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: grid;
+      gap: 10px;
+    }
+    h2 { margin: 0; font-size: 15px; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+    input[type="text"], input[type="password"], input[type="email"] {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0b0f16;
+      color: var(--text);
+      font-size: 14px;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .row input { flex: 1; min-width: 180px; }
+    button {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #172030;
+      color: var(--text);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #04131a;
+      border-color: transparent;
+    }
+    pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 10px;
+      background: #06080c;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    .status { font-size: 13px; color: var(--accent); min-height: 18px; }
+    .list { display: grid; gap: 6px; font-size: 13px; }
+    .item { padding: 8px 10px; border-radius: 8px; background: #0b0f16; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div>
+      <h1>SIGMA Notification &amp; Gmail Monitor</h1>
+      <p class="sub">Lightweight phone &rarr; laptop Pill bridge + read-only Gmail IMAP monitor (OTP numbers hidden from voice).</p>
+    </div>
+
+    <div class="card">
+      <h2>1. Phone &rarr; Laptop Bridge</h2>
+      <div>
+        <label>Laptop Notify Endpoint (put this in Sigma Phone App or MacroDroid)</label>
+        <div class="row">
+          <input id="notifyUrl" type="text" readonly />
+          <button onclick="copyField('notifyUrl')">Copy URL</button>
+        </div>
+      </div>
+      <div>
+        <label>All Laptop LAN IPs</label>
+        <div id="lanIps" class="sub">Loading...</div>
+      </div>
+      <div>
+        <label>Secret Key (required in POST /api/notify)</label>
+        <div class="row">
+          <input id="notifySecret" type="text" />
+          <button onclick="copyField('notifySecret')">Copy Secret</button>
+          <button onclick="saveNotifySecret()">Save Secret</button>
+        </div>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="sendTestNotification()">Test Notification (Pill + Tamil Voice)</button>
+        <span id="testStatus" class="status"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. MacroDroid HTTP Request Example</h2>
+      <div class="sub">Method: <b>POST</b> | Content-Type: <b>application/json</b></div>
+      <pre id="macroExample"></pre>
+    </div>
+
+    <div class="card">
+      <h2>3. Gmail IMAP Monitor (Every 2 mins &bull; Read-Only)</h2>
+      <div class="sub">Use a 16-letter Google <b>App Password</b> only (never your normal Gmail password). Promo mails stay silent; important mails show on Pill &amp; speak (OTP digits hidden). Never replies/sends/deletes.</div>
+      <div class="row">
+        <label style="margin:0;color:var(--text)"><input id="gmailEnabled" type="checkbox" /> Enable Gmail Monitor (2 min)</label>
+      </div>
+      <div>
+        <label>Gmail Address</label>
+        <input id="gmailEmail" type="email" placeholder="you@gmail.com" />
+      </div>
+      <div>
+        <label>16-Letter Google App Password</label>
+        <input id="gmailPass" type="password" placeholder="xxxx xxxx xxxx xxxx" />
+      </div>
+      <div class="row">
+        <button class="primary" onclick="saveGmail()">Save Gmail Settings</button>
+        <button onclick="checkGmailNow()">Check Gmail Now</button>
+        <span id="gmailStatus" class="status"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2>4. Recent Notifications</h2>
+        <button onclick="loadAll()">Refresh</button>
+      </div>
+      <div id="recentList" class="list"></div>
+    </div>
+  </div>
+
+  <script>
+    function copyField(id) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      navigator.clipboard?.writeText(el.value || '');
+      document.getElementById('testStatus').textContent = 'Copied!';
+    }
+
+    function updateMacroExample(url, secret) {
+      document.getElementById('macroExample').textContent = JSON.stringify({
+        app: '{not_app_name}',
+        title: '{not_title}',
+        text: '{notification}',
+        secret: secret || '<your-secret>'
+      }, null, 2) + '\n\nPOST URL: ' + (url || 'http://<LAPTOP_IP>:4242/api/notify');
+    }
+
+    async function loadAll() {
+      const res = await fetch('/api/settings');
+      const s = await res.json();
+      document.getElementById('notifyUrl').value = s.notifyUrl || '';
+      document.getElementById('lanIps').textContent = (s.lanIps || []).join(', ') || 'No LAN IP detected';
+      document.getElementById('notifySecret').value = s.notifySecret || '';
+      document.getElementById('gmailEnabled').checked = Boolean(s.gmailImapEnabled);
+      document.getElementById('gmailEmail').value = s.gmailImapEmail || s.smtpEmail || '';
+      document.getElementById('gmailPass').value = s.gmailImapAppPassword || '';
+      document.getElementById('gmailStatus').textContent = s.gmailMonitor?.lastCheckResult?.status || '';
+      updateMacroExample(s.notifyUrl, s.notifySecret);
+
+      const sumRes = await fetch('/api/notifications/summary');
+      const sum = await sumRes.json();
+      const box = document.getElementById('recentList');
+      const items = sum.recent || [];
+      box.innerHTML = items.length
+        ? items.map((i) => `<div class="item"><b>${i.pillText.replace(/</g, '&lt;')}</b>${i.silent ? ' <span style="color:#94a3b8">(silent promo)</span>' : ''}</div>`).join('')
+        : '<div class="sub">No notifications received yet.</div>';
+    }
+
+    async function saveNotifySecret() {
+      const secret = document.getElementById('notifySecret').value.trim();
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notifySecret: secret })
+      });
+      const out = await res.json();
+      document.getElementById('testStatus').textContent = res.ok ? 'Secret saved!' : (out.error || 'Error');
+      await loadAll();
+    }
+
+    async function sendTestNotification() {
+      document.getElementById('testStatus').textContent = 'Sending test...';
+      const res = await fetch('/api/notify/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: 'WhatsApp', title: 'அம்மா', text: 'சாப்பிட்டியா?' })
+      });
+      const out = await res.json();
+      document.getElementById('testStatus').textContent = out.duplicate
+        ? 'Duplicate blocked (wait 60s between identical tests)'
+        : 'Sent to Pill + Voice!';
+      await loadAll();
+    }
+
+    async function saveGmail() {
+      const gmailImapEnabled = document.getElementById('gmailEnabled').checked;
+      const gmailImapEmail = document.getElementById('gmailEmail').value.trim();
+      const gmailImapAppPassword = document.getElementById('gmailPass').value.trim();
+      const payload = { gmailImapEnabled, gmailImapEmail };
+      if (gmailImapAppPassword && gmailImapAppPassword !== '••••••••') {
+        payload.gmailImapAppPassword = gmailImapAppPassword;
+      }
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const out = await res.json();
+      document.getElementById('gmailStatus').textContent = res.ok ? 'Gmail settings saved!' : (out.error || 'Invalid settings');
+    }
+
+    async function checkGmailNow() {
+      document.getElementById('gmailStatus').textContent = 'Checking IMAP...';
+      const res = await fetch('/api/gmail/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const out = await res.json();
+      document.getElementById('gmailStatus').textContent = out.status || out.error || 'Checked';
+      await loadAll();
+    }
+
+    loadAll();
+  </script>
+</body>
+</html>

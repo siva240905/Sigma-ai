@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,11 @@ const DEFAULT_SETTINGS = {
   googleClientSecret: '',
   googleRefreshToken: '',
   googleLastSyncAt: '',
+  notifySecret: '',
+  gmailImapEnabled: false,
+  gmailImapEmail: '',
+  gmailImapAppPassword: '',
+  gmailLastUid: 0,
   port: 4242,
   httpsPort: 4443
 };
@@ -100,8 +106,16 @@ function writeJson(filePath, data) {
 
 export function getSettings() {
   const saved = readJson(SETTINGS_FILE, DEFAULT_SETTINGS);
+  let dirty = false;
   if (!saved.phonePin) {
     saved.phonePin = String(Math.floor(1000 + Math.random() * 9000));
+    dirty = true;
+  }
+  if (!saved.notifySecret) {
+    saved.notifySecret = crypto.randomBytes(6).toString('hex');
+    dirty = true;
+  }
+  if (dirty) {
     writeJson(SETTINGS_FILE, { ...DEFAULT_SETTINGS, ...saved });
   }
   return {

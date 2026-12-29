@@ -106,6 +106,12 @@ $orbItem.Add_Click({ Open-SigmaOrb })
 $cliItem = New-Object System.Windows.Forms.ToolStripMenuItem('Open Sigma Command Prompt')
 $cliItem.Add_Click({ Open-SigmaTerminal })
 
+$settingsItem = New-Object System.Windows.Forms.ToolStripMenuItem('Notification & Gmail Settings')
+$settingsItem.Add_Click({
+  Start-SigmaServer
+  Start-Process "http://127.0.0.1:$port/settings"
+})
+
 $briefItem = New-Object System.Windows.Forms.ToolStripMenuItem('Run Quick Briefing')
 $briefItem.Add_Click({
   try {
@@ -139,6 +145,7 @@ $exitItem.Add_Click({
 
 $menu.Items.AddRange(@(
   $orbItem,
+  $settingsItem,
   $cliItem,
   $briefItem,
   (New-Object System.Windows.Forms.ToolStripSeparator),

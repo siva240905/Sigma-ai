@@ -57,6 +57,7 @@ TPM_RIGHTBUTTON = 0x0002
 CMD_ACTIVATE = 101
 CMD_HIDE_ORB = 102
 CMD_CLOSE_SIGMA = 103
+CMD_SETTINGS = 104
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
@@ -462,6 +463,7 @@ class SiriOrbApp:
             return
         try:
             user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, 'Activate Voice (Listen)')
+            user32.AppendMenuW(menu, MF_STRING, CMD_SETTINGS, 'Settings (Notify & Gmail)')
             user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Sigma Bar')
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE_SIGMA, 'Close SIGMA')
@@ -479,6 +481,12 @@ class SiriOrbApp:
             )
             if cmd_id == CMD_ACTIVATE:
                 self._post_activate()
+            elif cmd_id == CMD_SETTINGS:
+                try:
+                    import webbrowser
+                    webbrowser.open(f'http://127.0.0.1:{self.port}/settings')
+                except Exception:
+                    pass
             elif cmd_id == CMD_HIDE_ORB:
                 self.visible = False
                 user32.ShowWindow(self.hwnd, SW_HIDE)

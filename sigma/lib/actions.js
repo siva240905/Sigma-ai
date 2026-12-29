@@ -76,6 +76,7 @@ import {
   startNewConversationSession,
   switchConversationSession
 } from './context-engine.js';
+import { getNotificationSummary } from './notifications.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -2193,6 +2194,32 @@ export async function processAssistantInput(rawInput, context = {}) {
   const preContext = buildContextForGemini(rawTrimmed, activeConv.id);
   const task = createTask(rawTrimmed, context?.source || 'overlay');
   const curSettings = getSettings();
+
+  if (
+    /^(?:(?:enna|what(?:'s|s| is)?|any|show|read|check|list|tell me)\s+)?(?:notifications?|alerts?|நோட்டிபிகேஷன்|அறிவிப்பு)/i.test(
+      lowerRaw
+    ) ||
+    /(?:என்ன\s*(?:notification|நோட்டிபிகேஷன்|மெசேஜ்|message)\s*வந்திருக்கு|notification\s*வந்திருக்கு|enna\s*notification|what\s*notifications?\s*(?:came|received|arrived))/i.test(
+      lowerRaw
+    )
+  ) {
+    const summary = getNotificationSummary({ limit: 5, forVoice: true });
+    completeTask(task.id, summary.summaryText);
+    recordTurn({
+      conversationId: activeConv.id,
+      userInput: rawTrimmed,
+      assistantReply: summary.summaryText,
+      action: 'notification_summary',
+      verified: true
+    });
+    return {
+      reply: summary.summaryText,
+      action: 'notification_summary',
+      notifications: summary.items,
+      conversationId: activeConv.id,
+      conversationTitle: activeConv.title
+    };
+  }
   const shouldWakePointer =
     !context?.isMobile &&
     !context?.dryRun &&
