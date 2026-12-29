@@ -684,6 +684,12 @@ async function startGeminiMicSession(triggerSource = 'click') {
     return false;
   }
 
+  // If Sigma started speaking or session was closed while getUserMedia was pending, release tracks immediately
+  if (!conversationSessionActive || isSpeaking) {
+    try { stream.getTracks().forEach((t) => { try { t.stop(); } catch {} }); } catch {}
+    return false;
+  }
+
   const audioTrack = stream.getAudioTracks()[0];
   activeMicDeviceName = String(audioTrack?.label || 'Default Microphone').trim() || 'Default Microphone';
   activeMicStream = stream;
@@ -709,6 +715,10 @@ async function startGeminiMicSession(triggerSource = 'click') {
     if (AudioCtx) {
       activeAudioCtx = new AudioCtx();
       if (activeAudioCtx.state === 'suspended') await activeAudioCtx.resume();
+      if (!conversationSessionActive || isSpeaking) {
+        releaseMicResources();
+        return false;
+      }
       const src = activeAudioCtx.createMediaStreamSource(stream);
       activeAnalyser = activeAudioCtx.createAnalyser();
       activeAnalyser.fftSize = 512;
