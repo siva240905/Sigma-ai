@@ -8,6 +8,10 @@ export const PLUGINS_DIR = path.join(ROOT_DIR, 'plugins');
 let loadedPlugins = [];
 let lastSignature = '';
 
+export function getLoadedPluginCount() {
+  return loadedPlugins.length;
+}
+
 export async function loadPlugins(force = false) {
   if (!fs.existsSync(PLUGINS_DIR)) {
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });

@@ -12,6 +12,7 @@ let pollGen = 0;
 let nextOffset = 0;
 let activityHandler = null;
 let desktopControlHandler = null;
+let shutdownHandler = null;
 let botState = {
   running: false,
   botUsername: '',
@@ -28,6 +29,10 @@ export function setTelegramActivityHandler(fn) {
 
 export function setTelegramDesktopControl(fn) {
   desktopControlHandler = typeof fn === 'function' ? fn : null;
+}
+
+export function setTelegramShutdownHandler(fn) {
+  shutdownHandler = typeof fn === 'function' ? fn : null;
 }
 
 export function parseTelegramDesktopControlPhrase(text = '') {
@@ -336,7 +341,9 @@ export async function handleTelegramUpdate(update, deps = {}) {
     }
 
     const result = await execFn(commandText, { source: 'telegram' });
-    const rawReply = String(result?.reply || '').trim() || `${commandText} செஞ்சிட்டேன்.`;
+    const rawReply = result?.shutdownSigma
+      ? 'Sigma server நிறுத்திட்டேன். மறுபடியும் வேணும்னா Laptop Tray-ல Start பண்ணுங்க.'
+      : String(result?.reply || '').trim() || `${commandText} செஞ்சிட்டேன்.`;
     const formatted = formatTelegramReply({ reply: rawReply, transcript, isError: false });
 
     botState.lastMessageAt = Date.now();
@@ -355,7 +362,21 @@ export async function handleTelegramUpdate(update, deps = {}) {
     if (activityHandler) {
       try { activityHandler({ phase: 'done', input: commandText, reply: formatted.voiceReply }); } catch {}
     }
-    return { handled: true, transcript, action: result?.action || 'executed', reply: formatted.textReply };
+    if (result?.shutdownSigma) {
+      const stopFn = deps.onShutdown || shutdownHandler;
+      if (stopFn) {
+        setTimeout(() => {
+          try { stopFn(); } catch {}
+        }, 400);
+      }
+    }
+    return {
+      handled: true,
+      transcript,
+      action: result?.action || 'executed',
+      shutdownSigma: Boolean(result?.shutdownSigma),
+      reply: formatted.textReply
+    };
   } catch (err) {
     const tamilErr = translateErrorToTamil(err);
     botState.lastError = tamilErr;

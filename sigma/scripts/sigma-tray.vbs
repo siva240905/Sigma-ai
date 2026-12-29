@@ -1,11 +1,11 @@
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 scriptsDir = fso.GetParentFolderName(WScript.ScriptFullName)
-psScript = fso.BuildPath(scriptsDir, "sigma-tray.ps1")
+exePath = fso.BuildPath(scriptsDir, "sigma-tray.exe")
 activateArg = ""
 If WScript.Arguments.Count > 0 Then
   If WScript.Arguments(0) = "--activate" Then
-    activateArg = " -ActivateOnStart"
+    activateArg = " --activate"
   End If
 End If
-shell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """" & activateArg, 0, False
+shell.Run """" & exePath & """" & activateArg, 0, False

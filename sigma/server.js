@@ -73,10 +73,16 @@ import {
   sendTelegramTestMessage,
   setTelegramActivityHandler,
   setTelegramDesktopControl,
+  setTelegramShutdownHandler,
   startTelegramBotLoop,
   stopTelegramBotLoop
 } from './lib/telegram-bot.js';
-import { listPlugins, loadPlugins, setPluginEnabled } from './lib/plugins.js';
+import {
+  getLoadedPluginCount,
+  listPlugins,
+  loadPlugins,
+  setPluginEnabled
+} from './lib/plugins.js';
 import {
   completeTask,
   createTask,
@@ -461,6 +467,10 @@ async function synthesizeSpeechToFile(text, voiceName = '') {
 }
 
 export function triggerSigmaShutdown() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(path.join(DATA_DIR, 'manual-stop.flag'), String(Date.now()), 'utf8');
+  } catch {}
   stopCloudBrainLoop();
   stopLocalWakeEngine();
   stopFreefallWorker();
@@ -476,10 +486,8 @@ export function triggerSigmaShutdown() {
   sseClients.clear();
 
   setTimeout(() => {
-    const psClose = [
-      "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }",
-      "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sigma-tray.ps1*' -or $_.CommandLine -like '*sigma-overlay.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-    ].join('; ');
+    const psClose =
+      "Get-Process chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'SIGMA' } | ForEach-Object { [void]$_.CloseMainWindow() }";
 
     execFile(
       'powershell.exe',
@@ -493,7 +501,7 @@ export function triggerSigmaShutdown() {
         setTimeout(() => process.exit(0), 500).unref();
       }
     );
-  }, 1200);
+  }, 800);
 }
 
 let httpsServer = null;
@@ -604,11 +612,15 @@ async function handleRequest(req, res) {
 
   try {
     if (pathname === '/api/health' && req.method === 'GET') {
+      const mem = process.memoryUsage();
       return sendJson(res, 200, {
         ok: true,
         assistant: 'Sigma',
         time: new Date().toISOString(),
         httpsPort: activeHttpsPort,
+        rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+        heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+        pluginsLoaded: getLoadedPluginCount(),
         capabilities: ['tts', 'screen_capture', 'plugins', 'sqlite_memory', 'overlay', 'freefall']
       });
     }
@@ -1944,9 +1956,14 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     }
   }
 
-  if (process.platform === 'win32') {
-    try { ensureWindowsTtsWorker(); } catch {}
-    setTimeout(() => getInstalledStartApps().catch(() => {}), 1500);
+  // Clear manual stop flag on clean start so crash watchdog monitors this live instance
+  try {
+    const flag = path.join(DATA_DIR, 'manual-stop.flag');
+    if (fs.existsSync(flag)) fs.unlinkSync(flag);
+  } catch {}
+
+  // Headless lightweight boot: no eager browser/HUD, no eager PS TTS worker, no eager Start-menu scan.
+  if (process.platform === 'win32' && process.env.SIGMA_SHOW_HUD === '1') {
     runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
     bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: listenPort }).catch(() => {});
   }
@@ -1977,7 +1994,10 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
   });
   startGmailMonitorLoop();
   setTelegramDesktopControl((mode) => activateDesktopOrbRemote(mode));
+  setTelegramShutdownHandler(() => triggerSigmaShutdown());
   setTelegramActivityHandler(({ phase, input, reply }) => {
+    // Only update Pill UI if an Orb UI is already active; never force-spawn HUD from background Telegram commands.
+    if (![...sseClients].some((c) => c._sigmaRole === 'orb')) return;
     if (lastOrbTelemetry.detail === 'LISTENING' && lastOrbTelemetry.state === 'listening') return;
     if (phase === 'thinking') {
       lastOrbTelemetry.state = 'thinking';
