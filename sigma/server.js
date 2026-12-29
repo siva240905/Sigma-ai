@@ -209,12 +209,16 @@ function ensureWindowsTtsWorker() {
     }
   });
   proc.on('exit', () => {
-    if (ttsWorkerProc === proc) ttsWorkerProc = null;
-    if (ttsWorkerPending) ttsWorkerPending.finish(false);
+    if (ttsWorkerProc === proc) {
+      ttsWorkerProc = null;
+      if (ttsWorkerPending) ttsWorkerPending.finish(false);
+    }
   });
   proc.on('error', () => {
-    if (ttsWorkerProc === proc) ttsWorkerProc = null;
-    if (ttsWorkerPending) ttsWorkerPending.finish(false);
+    if (ttsWorkerProc === proc) {
+      ttsWorkerProc = null;
+      if (ttsWorkerPending) ttsWorkerPending.finish(false);
+    }
   });
   return proc;
 }
@@ -1098,8 +1102,11 @@ async function handleRequest(req, res) {
         lastOrbTelemetry.state = 'speaking';
         lastOrbTelemetry.transcript = result.reply || '';
         lastOrbTelemetry.detail = 'SPEAKING';
+        lastOrbTelemetry.micLevel = 0;
+        lastOrbTelemetry.micBands = [];
         lastOrbTelemetry.updatedAt = new Date().toISOString();
-        runSiriOrb({ op: 'state', state: 'speaking', transcript: result.reply || '' }).catch(() => {});
+        broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
+        runSiriOrb({ op: 'state', state: 'speaking', transcript: result.reply || '', micLevel: 0, micBands: [] }).catch(() => {});
       }
       sendJson(res, 200, {
         ...result,
@@ -1288,6 +1295,9 @@ async function handleRequest(req, res) {
 
     if (pathname === '/api/orb/state' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
+      if (ttsWorkerPending && (body.state === 'listening' || typeof body.micLevel === 'number') && body.lastEvent !== 'mic_listening') {
+        return sendJson(res, 200, { ok: true, ignoredDuringSpeech: true });
+      }
       const siriPatch = {};
       if (body.state) {
         lastOrbTelemetry.state = String(body.state);
