@@ -199,9 +199,10 @@
       document.getElementById('tgToken').value = s.telegramBotToken || '';
       document.getElementById('tgUserId').value = s.telegramUserId || '';
       const tg = s.telegramBot || {};
+      window.__tgWasEnabled = Boolean(s.telegramBotEnabled);
       document.getElementById('tgStatus').textContent = tg.running
         ? ('Polling ON ' + (tg.botUsername || '') + (tg.lastError ? ' | ' + tg.lastError : ''))
-        : (tg.lastError || (tg.enabled ? 'Stopped' : 'OFF'));
+        : (tg.lastError || (tg.enabled ? 'Stopped' : 'OFF (tick Enable Telegram Bot & Save)'));
       updateMacroExample(s.notifyUrl, s.notifySecret);
 
       const sumRes = await fetch('/api/notifications/summary');
@@ -265,9 +266,13 @@
     }
 
     async function saveTelegram() {
-      const telegramBotEnabled = document.getElementById('tgEnabled').checked;
+      const enabledEl = document.getElementById('tgEnabled');
       const telegramBotToken = document.getElementById('tgToken').value.trim();
       const telegramUserId = document.getElementById('tgUserId').value.trim();
+      if (!enabledEl.checked && !window.__tgWasEnabled && telegramBotToken && telegramUserId) {
+        enabledEl.checked = true;
+      }
+      const telegramBotEnabled = enabledEl.checked;
       const payload = { telegramBotEnabled, telegramUserId };
       if (telegramBotToken && telegramBotToken !== '••••••••') {
         payload.telegramBotToken = telegramBotToken;
