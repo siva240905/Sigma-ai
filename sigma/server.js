@@ -156,7 +156,7 @@ async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
 let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
-let lastOrbTelemetry = { state: 'idle', detail: '', transcript: '', lastEvent: '', lastError: '', updatedAt: '' };
+let lastOrbTelemetry = { state: 'idle', detail: '', transcript: '', lastEvent: '', lastError: '', micLevel: 0, micBands: [], updatedAt: '' };
 let activeSpeakProc = null;
 let speakToken = 0;
 let ttsWorkerProc = null;
@@ -1254,15 +1254,36 @@ async function handleRequest(req, res) {
           lastOrbTelemetry.transcript = '';
           siriPatch.transcript = '';
         }
+        if (lastOrbTelemetry.state !== 'listening') {
+          lastOrbTelemetry.micLevel = 0;
+          lastOrbTelemetry.micBands = [];
+          siriPatch.micLevel = 0;
+          siriPatch.micBands = [];
+        }
       }
       if (typeof body.transcript === 'string') {
         lastOrbTelemetry.transcript = body.transcript;
         siriPatch.transcript = body.transcript;
       }
-      if (siriPatch.state || typeof siriPatch.transcript === 'string') {
+      if (typeof body.micLevel === 'number' && Number.isFinite(body.micLevel)) {
+        lastOrbTelemetry.micLevel = Math.max(0, Math.min(1, body.micLevel));
+        siriPatch.micLevel = lastOrbTelemetry.micLevel;
+      }
+      if (Array.isArray(body.micBands)) {
+        lastOrbTelemetry.micBands = body.micBands.slice(0, 13).map((v) => Math.max(0, Math.min(1, Number(v) || 0)));
+        siriPatch.micBands = lastOrbTelemetry.micBands;
+      }
+      if (siriPatch.state || typeof siriPatch.transcript === 'string' || typeof siriPatch.micLevel === 'number') {
         runSiriOrb({ op: 'state', ...siriPatch }).catch(() => {});
       }
-      if (typeof body.lastEvent === 'string') lastOrbTelemetry.lastEvent = body.lastEvent;
+      if (typeof body.lastEvent === 'string') {
+        lastOrbTelemetry.lastEvent = body.lastEvent;
+        if (
+          /^(?:mic_click|mic_zero|mic_record_stop|mic_error|mic_transcript|mic_command)/.test(body.lastEvent)
+        ) {
+          console.log(`[SIGMA MIC] ${body.lastEvent}${body.detail ? ` | ${body.detail}` : ''}${body.lastError ? ` | err=${body.lastError}` : ''}`);
+        }
+      }
       if (typeof body.lastError === 'string') lastOrbTelemetry.lastError = body.lastError;
       if (typeof body.detail === 'string') lastOrbTelemetry.detail = body.detail;
       lastOrbTelemetry.updatedAt = new Date().toISOString();
@@ -1434,12 +1455,33 @@ async function handleRequest(req, res) {
     }
 
     if (pathname === '/api/transcribe' && req.method === 'POST') {
+      const t0 = Date.now();
       const body = await readBody(req);
       if (!body.audioBase64) {
-        return sendJson(res, 400, { error: 'Audio payload required' });
+        return sendJson(res, 400, { error: 'Audio payload required', code: 'EMPTY_AUDIO' });
       }
-      const transcript = await transcribeAudioWithGemini(body.audioBase64, body.mimeType || 'audio/webm');
-      return sendJson(res, 200, { ok: true, transcript: String(transcript || '').trim() });
+      const s = getSettings();
+      if (!s.geminiApiKey) {
+        return sendJson(res, 400, { error: 'Gemini API key is missing', code: 'MISSING_GEMINI_KEY' });
+      }
+      try {
+        const transcript = await transcribeAudioWithGemini(body.audioBase64, body.mimeType || 'audio/webm');
+        const ms = Date.now() - t0;
+        const cleanTx = String(transcript || '').trim();
+        console.log(`[SIGMA MIC] transcribe ${ms}ms (${Math.round((body.audioBase64.length * 3) / 4)}B) -> "${cleanTx}"`);
+        return sendJson(res, 200, { ok: true, transcript: cleanTx, ms });
+      } catch (err) {
+        const msg = String(err?.message || 'Transcription failed');
+        const code =
+          err?.code ||
+          (/timeout|network|fetch|enotfound|econnrefused/i.test(msg)
+            ? 'NETWORK_ERROR'
+            : /503|429|busy/i.test(msg)
+              ? 'GEMINI_BUSY'
+              : 'TRANSCRIBE_ERROR');
+        console.log(`[SIGMA MIC] transcribe_error ${Date.now() - t0}ms code=${code} msg=${msg}`);
+        return sendJson(res, code === 'MISSING_GEMINI_KEY' ? 400 : 503, { error: msg, code });
+      }
     }
 
     if (pathname === '/api/voice/audio' && req.method === 'POST') {

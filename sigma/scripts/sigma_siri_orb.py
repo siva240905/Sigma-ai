@@ -375,6 +375,8 @@ class SiriOrbApp:
         self.transcript_font = load_pill_font(13 * SCALE)
         self.accent_rgb = (34, 211, 238)
         self.transcript = ''
+        self.mic_level = 0.0
+        self.mic_bands = [0.0] * 13
         self.last_battery = 100
         self.last_charging = False
         self.last_battery_check = 0.0
@@ -518,7 +520,7 @@ class SiriOrbApp:
             return
         self.last_idle_key = idle_key
 
-        show_drawer = (self.state == 'listening') or (self.state == 'speaking' and bool(self.transcript)) or (bool(self.transcript) and self.state != 'idle')
+        show_drawer = (self.state == 'listening') or bool(self.transcript)
         w, h = PILL_W * SCALE, PILL_H * SCALE
         cur_h = (PILL_H if show_drawer else PILL_H_BASE) * SCALE
         pad = 4 * SCALE
@@ -618,9 +620,11 @@ class SiriOrbApp:
 
         for idx, wt_base in enumerate(wave_weights):
             if self.state == 'listening':
-                mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.65 + idx * 0.58))
-                amp = min(1.0, max(0.22, wt_base * mod + 0.14))
-                bar_col = (ar, ag, ab, 255)
+                lv = max(0.0, min(1.0, float(self.mic_level)))
+                band = max(0.0, min(1.0, float(self.mic_bands[idx]))) if idx < len(self.mic_bands) else 0.0
+                real_energy = band if band > 0.01 else (lv * (0.45 + 0.55 * wt_base))
+                amp = min(1.0, max(0.14, 0.14 + real_energy * 0.86))
+                bar_col = (ar, ag, ab, 255 if real_energy > 0.04 else 135)
             elif self.state == 'speaking':
                 mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.45 + idx * 0.68))
                 amp = min(1.0, max(0.22, wt_base * mod + 0.12))
@@ -733,13 +737,23 @@ class SiriOrbApp:
                     st = str(data.get('state') or 'idle').lower()
                     tx = str(data.get('transcript') or '').strip()
                     ac = str(data.get('accentColor') or '').strip()
-                    sig = (st, tx, ac)
+                    ml = round(float(data.get('micLevel') or 0.0), 3)
+                    raw_bands = data.get('micBands')
+                    bands = tuple(round(float(x), 3) for x in raw_bands[:13]) if isinstance(raw_bands, list) else ()
+                    sig = (st, tx, ac, ml if st == 'listening' else 0.0, bands if st == 'listening' else ())
                     if sig != last_sig:
                         last_sig = sig
-                        self.cmd_queue.put({'op': 'state', 'state': st, 'transcript': tx, **({'accent': ac} if ac else {})})
+                        self.cmd_queue.put({
+                            'op': 'state',
+                            'state': st,
+                            'transcript': tx,
+                            'micLevel': ml,
+                            'micBands': list(bands),
+                            **({'accent': ac} if ac else {})
+                        })
             except Exception:
                 pass
-            time.sleep(0.14 if self.state == 'listening' else 0.22)
+            time.sleep(0.065 if self.state == 'listening' else 0.22)
 
     def _read_stdin(self):
         for raw_line in sys.stdin:
@@ -820,8 +834,27 @@ class SiriOrbApp:
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             if 'transcript' in cmd:
                 self.transcript = tamil_to_thanglish(str(cmd.get('transcript') or '').strip())
-            if self.state == 'idle':
+            elif self.state == 'idle':
                 self.transcript = ''
+            if self.state == 'listening':
+                if 'micLevel' in cmd:
+                    try:
+                        self.mic_level = max(0.0, min(1.0, float(cmd.get('micLevel') or 0.0)))
+                    except Exception:
+                        self.mic_level = 0.0
+                if isinstance(cmd.get('micBands'), list) and len(cmd.get('micBands')) > 0:
+                    vals = []
+                    for v in cmd.get('micBands')[:13]:
+                        try:
+                            vals.append(max(0.0, min(1.0, float(v))))
+                        except Exception:
+                            vals.append(0.0)
+                    while len(vals) < 13:
+                        vals.append(0.0)
+                    self.mic_bands = vals
+            else:
+                self.mic_level = 0.0
+                self.mic_bands = [0.0] * 13
             if self.visible:
                 self._render_frame(force=True)
             return {'ok': True, 'state': self.state, 'transcript': self.transcript}

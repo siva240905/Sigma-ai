@@ -1855,20 +1855,36 @@ configureWhatsAppCallDeps({
 export async function transcribeAudioWithGemini(base64Audio, mimeType) {
   const settings = getSettings();
   if (!settings.geminiApiKey) {
-    throw new Error('Add a Gemini API key in Settings for built-in audio transcription, or open Sigma in Chrome/Edge.');
+    const err = new Error('Gemini API key missing');
+    err.code = 'MISSING_GEMINI_KEY';
+    throw err;
   }
 
-  const res = await postGeminiWithFallback(settings, {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: 'Transcribe the user voice command accurately as plain text only, with no quotes or extra commentary.' },
-          { inlineData: { mimeType: mimeType || 'audio/webm', data: base64Audio } }
-        ]
+  const res = await postGeminiWithFallback(
+    settings,
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text:
+                'Transcribe this short voice command (Tamil, Tanglish, or English, or mixed). ' +
+                'Return ONLY the exact spoken words as plain text with zero quotes or extra commentary. ' +
+                'Write English app names or commands (like open YouTube, open Chrome, Antigravity, VS Code, close) in clean English/Tanglish, and Tamil words accurately. ' +
+                'If no speech is audible, return an empty string.'
+            },
+            { inlineData: { mimeType: mimeType || 'audio/webm', data: base64Audio } }
+          ]
+        }
+      ],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 100
       }
-    ]
-  });
+    },
+    { timeoutMs: 6500, maxAttempts: 2 }
+  );
 
   const data = await res.json();
   return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
@@ -2505,9 +2521,12 @@ async function executeAssistantCommand(rawInput, context = {}) {
     };
   }
 
-  if (/^(?:good\s+(?:morning|afternoon|evening|night)|hi|hello|hey)(?:\s+sigma)?$/i.test(lower)) {
+  if (/^(?:good\s+(?:morning|afternoon|evening|night)|hi|hello|hey|vanakkam|வணக்கம்)(?:\s+(?:sollu|சொல்லு|bro|sigma))?$/iu.test(lower)) {
+    const isTamilVanakkam = /vanakkam|வணக்கம்/iu.test(lower);
     return {
-      reply: `${getTimeGreeting(settings.userName)} How can I help you today?`,
+      reply: isTamilVanakkam
+        ? `Vanakkam ${settings.userName}! Sollunga bro, enna pannanum?`
+        : `${getTimeGreeting(settings.userName)} How can I help you today?`,
       action: 'greeting'
     };
   }
