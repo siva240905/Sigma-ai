@@ -2197,7 +2197,9 @@ export async function processAssistantInput(rawInput, context = {}) {
       (context?.source === 'orb' || context?.source === 'voice' || context?.source === 'gesture') &&
         curSettings.continuousVoice !== false &&
         !result?.shutdownSigma &&
-        result?.continueListening === true
+        !result?.stopSession &&
+        result?.action !== 'stop_listening' &&
+        result?.continueListening !== false
     );
 
     return {
@@ -2520,12 +2522,37 @@ async function executeAssistantCommand(rawInput, context = {}) {
     lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
   }
 
-  // Explicit stop-listening stops continuous voice loop without shutting down Sigma
-  if (/^(?:stop|stop\s+listening|pause\s+listening|stop\s+talking|sleep|go\s+to\s+sleep|close\s+mic|mic\s+off|that'?s\s+all|done\s+listening|mute\s+mic|no\s+more)$/i.test(lower)) {
+  // Explicit stop-listening stops continuous conversation session ("சரி bro" + mic OFF)
+  if (
+    /^(?:stop|stop\s+listening|pause\s+listening|stop\s+talking|sleep|go\s+to\s+sleep|close\s+mic|mic\s+off|that'?s\s+all|done\s+listening|mute\s+mic|no\s+more)$/i.test(lower) ||
+    /^(?:(?:hey|ok|okay|hi)\s+)?(?:(?:sigma|சிக்மா)\s+)?(?:pothum|podhum|போதும்|mudinjiduchu|mudinchiduchu|mudinjiruchu|முடிஞ்சிடுச்சு|முடிஞ்சிருச்சு|sari\s*pothum|off\s*(?:pannu|panu|பண்ணு)|listening\s+off(?:\s+pannu)?|mic\s+off\s*(?:pannu|பண்ணு)?)(?:\s+bro)?$/iu.test(
+      lower
+    ) ||
+    /^(?:sigma|சிக்மா)\s+(?:pothum|podhum|போதும்|off\s*(?:pannu|பண்ணு)?|stop)$/iu.test(lower)
+  ) {
     return {
-      reply: `Stopped listening, ${settings.userName}. Say "Hey Sigma" or click the Orb whenever you need me.`,
+      reply: 'சரி bro',
+      spokenReply: 'Sari bro',
       action: 'stop_listening',
+      stopSession: true,
       continueListening: false,
+      verified: true
+    };
+  }
+
+  const sleepTimeoutMatch = lower.match(
+    /^(?:set\s+)?(?:sleep|inactivity|idle|listening)\s+(?:timeout|time|timer)\s+(?:to\s+)?(\d{1,3})\s*(?:s|sec|secs|seconds?)?$/i
+  );
+  if (sleepTimeoutMatch) {
+    const secs = Math.max(10, Math.min(600, Number(sleepTimeoutMatch[1]) || 60));
+    updateSettings({ inactivityTimeoutSec: secs });
+    const reply = `Listening inactivity timeout set to ${secs} seconds, ${settings.userName}.`;
+    return {
+      reply,
+      spokenReply: reply,
+      action: 'set_inactivity_timeout',
+      settingsChanged: { inactivityTimeoutSec: secs },
+      continueListening: true,
       verified: true
     };
   }
@@ -2545,17 +2572,19 @@ async function executeAssistantCommand(rawInput, context = {}) {
       ? `Vanakkam ${settings.userName}! Sollunga bro, enna pannanum?`
       : `${getTimeGreeting(settings.userName)} How can I help you today?`;
     logIntentFlow(heardText, 'local:greeting', 'none', reply);
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
     return {
       reply,
       spokenReply: reply,
       action: 'greeting',
-      continueListening: false,
+      continueListening: keepOpen,
       verified: true
     };
   }
 
   // Instant local fast-path for "open chrome" / "open youtube" (zero Gemini wait)
   if (!isMobile) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
     if (/^(?:please\s+)?(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+browser)?$|^chrome\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
       const opened = await resolveAndOpenApp('chrome');
       const reply = 'Chrome open பண்ணிட்டேன் bro';
@@ -2566,7 +2595,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         reply,
         spokenReply,
         action: opened ? 'app:Google Chrome' : 'error',
-        continueListening: false,
+        continueListening: keepOpen,
         verified: Boolean(opened)
       };
     }
@@ -2580,7 +2609,7 @@ async function executeAssistantCommand(rawInput, context = {}) {
         reply,
         spokenReply,
         action: opened ? 'url:youtube' : 'error',
-        continueListening: false,
+        continueListening: keepOpen,
         verified: Boolean(opened)
       };
     }

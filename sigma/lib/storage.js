@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   clapWakeEnabled: false,
   clapCount: 1,
   clapSensitivity: 'medium',
+  inactivityTimeoutSec: 60,
   city: '',
   emailMode: 'gmail',
   smtpEmail: '',

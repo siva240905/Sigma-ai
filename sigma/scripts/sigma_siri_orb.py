@@ -532,20 +532,36 @@ class SiriOrbApp:
 
         active = self.state != 'idle'
         pulse = 0.55 + 0.45 * math.sin(self.phase) if active else 0.0
-        ar, ag, ab = self.accent_rgb
-        border_col = (
-            (ar, ag, ab, int(135 + pulse * 105))
-            if self.state == 'listening'
-            else ((245, 245, 245, int(125 + pulse * 95)) if active else (74, 82, 92, 120))
-        )
+        if self.state == 'listening':
+            state_rgb = (56, 189, 248)     # Blue = listening
+            pill_fill = (4, 14, 24, 252)
+            border_col = (*state_rgb, int(155 + pulse * 95))
+            border_w = max(2, int(1.9 * SCALE))
+        elif self.state == 'thinking':
+            state_rgb = (167, 139, 250)    # Violet = thinking
+            pill_fill = (12, 8, 22, 252)
+            border_col = (*state_rgb, int(155 + pulse * 95))
+            border_w = max(2, int(1.9 * SCALE))
+        elif self.state == 'speaking':
+            state_rgb = (52, 211, 153)     # Green = speaking
+            pill_fill = (4, 18, 12, 252)
+            border_col = (*state_rgb, int(155 + pulse * 95))
+            border_w = max(2, int(1.9 * SCALE))
+        else:
+            state_rgb = self.accent_rgb     # Black = off / sleep
+            pill_fill = (0, 0, 0, 252)
+            border_col = (74, 82, 92, 120)
+            border_w = max(2, int(1.3 * SCALE))
 
-        # Pure #000 pill capsule matching Sigma Pill Mode design
+        ar, ag, ab = state_rgb
+
+        # Pill capsule with distinct state colors (Blue=listen, Violet=think, Green=speak, Black=idle/sleep)
         d.rounded_rectangle(
             pill_rect,
             radius=radius,
-            fill=(0, 0, 0, 252),
+            fill=pill_fill,
             outline=border_col,
-            width=max(2, int(1.3 * SCALE)),
+            width=border_w,
         )
 
         cy = (PILL_H_BASE * SCALE) // 2
@@ -628,11 +644,11 @@ class SiriOrbApp:
             elif self.state == 'speaking':
                 mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.45 + idx * 0.68))
                 amp = min(1.0, max(0.22, wt_base * mod + 0.12))
-                bar_col = (255, 255, 255, 255)
+                bar_col = (ar, ag, ab, 255)
             elif self.state == 'thinking':
                 ripple = 0.35 + 0.65 * max(0.0, math.sin(self.phase * 1.5 - idx * 0.5))
                 amp = min(1.0, max(0.22, 0.24 + 0.76 * ripple * wt_base))
-                bar_col = (255, 255, 255, 195)
+                bar_col = (ar, ag, ab, 240)
             else:
                 amp = wt_base * 0.65
                 bar_col = (255, 255, 255, 240)
@@ -646,9 +662,14 @@ class SiriOrbApp:
                 fill=bar_col,
             )
 
-        # Expandable row 2 (.pill-live): English/Thanglish live transcript when listening, or Sigma reply when speaking
+        # Expandable row 2 (.pill-live): live state badge + transcript / reply
         if show_drawer:
-            live_text = str(self.transcript or '').strip() or ('Kekkuren... pesunga bro' if self.state == 'listening' else '')
+            default_map = {
+                'listening': 'கேக்குறேன் bro',
+                'thinking': 'யோசிக்கிறேன் bro...',
+                'speaking': 'பேசுறேன் bro...'
+            }
+            live_text = str(self.transcript or '').strip() or default_map.get(self.state, '')
             live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
             max_text_w = w - 2 * pad - 44 * SCALE
             txt = live_text

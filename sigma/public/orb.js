@@ -8,12 +8,14 @@ if (isBridgeMode) {
 }
 
 const SILENCE_STOP_MS = 1200;
-const ZERO_MIC_MS = 3200;
-const INITIAL_NO_SPEECH_MS = 6500;
-const MAX_RECORD_MS = 10000;
+const ZERO_MIC_MS = 3500;
+const RECORDER_ROLL_MS = 12000;
+const MAX_SPEECH_RECORD_MS = 12000;
 const METER_TICK_MS = 55;
 const LEVEL_PUSH_MS = 65;
 const API_TIMEOUT_MS = 5000;
+const AUTO_RELISTEN_DELAY_MS = 500;
+const DEFAULT_INACTIVITY_SEC = 60;
 
 let settings = {
   userName: 'Sir',
@@ -24,9 +26,12 @@ let settings = {
   hasGeminiKey: true,
   hasElevenLabsVoice: false,
   continuousVoice: true,
+  inactivityTimeoutSec: DEFAULT_INACTIVITY_SEC,
   clapWakeEnabled: false
 };
 
+let conversationSessionActive = false;
+let consecutiveMicErrors = 0;
 let currentOrbState = 'idle';
 let currentLiveLabel = '';
 let isSpeaking = false;
@@ -35,6 +40,7 @@ let lastReportedTranscript = '';
 let lastLevelSentAt = 0;
 let lastPostedSiriState = '';
 let pillReplyTimer = null;
+let relistenTimer = null;
 let waitingResetTimer = null;
 let lastActivateAt = 0;
 
@@ -51,8 +57,11 @@ let activeStopTimer = null;
 let activeSrCommitTimer = null;
 let activePreviewRec = null;
 let cancelCurrentCapture = false;
+let recyclingRecorderOnly = false;
 let captureSpeechDetected = false;
-let captureStartedAt = 0;
+let captureSpeechStartedAt = 0;
+let recorderRollStartedAt = 0;
+let sessionWaitStartedAt = 0;
 let captureMaxPeak = 0;
 let captureStopReason = '';
 
@@ -96,7 +105,12 @@ function idleLabel() {
 }
 
 function defaultLivePrompt() {
-  return 'Kekkuren… pesunga bro';
+  return 'கேக்குறேன் bro';
+}
+
+function getInactivityMs() {
+  const sec = Number(settings?.inactivityTimeoutSec || DEFAULT_INACTIVITY_SEC);
+  return Math.max(10000, Math.min(600000, (Number.isFinite(sec) ? sec : DEFAULT_INACTIVITY_SEC) * 1000));
 }
 
 function clearPillReplyTimer() {
@@ -104,6 +118,25 @@ function clearPillReplyTimer() {
     clearTimeout(pillReplyTimer);
     pillReplyTimer = null;
   }
+}
+
+function clearRelistenTimer() {
+  if (relistenTimer) {
+    clearTimeout(relistenTimer);
+    relistenTimer = null;
+  }
+}
+
+function scheduleAutoRelisten(delayMs = AUTO_RELISTEN_DELAY_MS, source = 'auto_loop') {
+  clearRelistenTimer();
+  if (!conversationSessionActive || isSpeaking) return;
+  console.log(`[SIGMA MIC] scheduling auto-relisten in ${delayMs}ms (${source})`);
+  relistenTimer = setTimeout(() => {
+    relistenTimer = null;
+    if (conversationSessionActive && !isSpeaking && !activeRecording) {
+      startGeminiMicSession(source);
+    }
+  }, delayMs);
 }
 
 function isInstantLocalCommand(text) {
@@ -115,7 +148,8 @@ function isInstantLocalCommand(text) {
   return (
     /^(?:please\s+)?(?:open|launch|start)\s+(?:(?:google\s+)?chrome(?:\s+browser)?|you\s*tube|yt)$/.test(clean) ||
     /^(?:(?:google\s+)?chrome|you\s*tube|yt)\s+(?:open(?:\s*pannu|\s*panu)?|thira)$/.test(clean) ||
-    /^(?:vanakkam|வணக்கம்)(?:\s+(?:sollu|சொல்லு|bro|sigma))?$/iu.test(clean)
+    /^(?:vanakkam|வணக்கம்)(?:\s+(?:sollu|சொல்லு|bro|sigma))?$/iu.test(clean) ||
+    /^(?:(?:sigma|சிக்மா)\s+)?(?:pothum|podhum|போதும்|mudinjiduchu|mudinchiduchu|முடிஞ்சிடுச்சு|off\s*(?:pannu|panu|பண்ணு)|stop\s+listening)(?:\s+bro)?$/iu.test(clean)
   );
 }
 
@@ -143,7 +177,7 @@ function setOrbState(state, detail = '', extra = {}) {
   }
 }
 
-function showPillBanner(text, { state = 'idle', holdMs = 4000, lastEvent = '', lastError = '', transliterate = false } = {}) {
+function showPillBanner(text, { state = 'idle', holdMs = 4000, lastEvent = '', lastError = '', transliterate = false, onDone = null } = {}) {
   const raw = String(text || '').replace(/\s+/g, ' ').trim();
   const clean = transliterate ? toThanglish(raw) : raw;
   if (!clean) return;
@@ -165,21 +199,40 @@ function showPillBanner(text, { state = 'idle', holdMs = 4000, lastEvent = '', l
   if (holdMs > 0) {
     pillReplyTimer = setTimeout(() => {
       pillReplyTimer = null;
-      if (!activeRecording && currentOrbState !== 'thinking' && currentOrbState !== 'speaking') {
+      if (!activeRecording && !isSpeaking) {
         lastReportedTranscript = '';
         setOrbState('idle', idleLabel());
       }
+      if (typeof onDone === 'function') onDone();
     }, holdMs);
   }
 }
 
+const FATAL_CODES = new Set(['MIC_PERMISSION', 'NO_MIC', 'UNSUPPORTED', 'MISSING_GEMINI_KEY']);
+
 function showTamilError(message, errorCode = 'MIC_ERROR') {
   console.warn(`[SIGMA MIC] error (${errorCode}):`, message);
+  const fatal = FATAL_CODES.has(errorCode);
+  if (fatal) {
+    conversationSessionActive = false;
+  } else {
+    consecutiveMicErrors += 1;
+    if (errorCode === 'ZERO_AUDIO' && consecutiveMicErrors >= 3) {
+      conversationSessionActive = false;
+    }
+  }
+  const willRecover = conversationSessionActive && !fatal;
+  const holdMs = willRecover ? 1800 : 4200;
   showPillBanner(message, {
     state: 'idle',
-    holdMs: 4500,
+    holdMs,
     lastEvent: `mic_error:${errorCode}`,
-    lastError: message
+    lastError: message,
+    onDone: () => {
+      if (willRecover && conversationSessionActive && !isSpeaking && !activeRecording) {
+        scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'error_recover');
+      }
+    }
   });
 }
 
@@ -192,13 +245,13 @@ function mapMicErrorToTamil(err, devName = activeMicDeviceName) {
     return { text: 'Gemini API key இல்ல bro! Settings-ல key add பண்ணுங்க', code };
   }
   if (name === 'TimeoutError' || name === 'AbortError' || /timed?\s*out|aborted/i.test(msg)) {
-    return { text: 'Server / Gemini 5s timeout bro — திரும்ப click பண்ணி பேசுங்க', code: 'API_TIMEOUT' };
+    return { text: 'Server / Gemini 5s timeout bro — திரும்ப கேக்குறேன்', code: 'API_TIMEOUT' };
   }
   if (!navigator.onLine || code === 'NETWORK_ERROR' || /failed to fetch|network|enotfound/i.test(msg)) {
     return { text: 'Internet இல்ல bro! Network check பண்ணுங்க', code: code || 'NO_INTERNET' };
   }
   if (code === 'GEMINI_BUSY' || /busy|503|429/i.test(msg)) {
-    return { text: 'Internet இல்ல அல்லது Gemini busy bro — திரும்ப try பண்ணுங்க', code: 'GEMINI_BUSY' };
+    return { text: 'Gemini busy bro — திரும்ப try பண்றேன்', code: 'GEMINI_BUSY' };
   }
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
     return { text: 'Mic permission இல்ல bro! Mic allow பண்ணுங்க', code: 'MIC_PERMISSION' };
@@ -268,7 +321,6 @@ function startOneShotPreviewRecognition() {
             detail: displayPreview
           });
         }
-        // If SpeechRecognition already finalized a clear command, stop MediaRecorder quickly without extra wait
         if (rawFinal) {
           if (activeSrCommitTimer) clearTimeout(activeSrCommitTimer);
           activeSrCommitTimer = setTimeout(() => {
@@ -283,7 +335,6 @@ function startOneShotPreviewRecognition() {
       const errName = String(ev?.error || '');
       console.log(`[SIGMA MIC] preview_sr_error: ${errName}, saved lastInterim="${sessionInterimText}"`);
       stopPreviewRecognition();
-      // Do NOT discard lastInterim on SpeechRecognition error — if user was quiet after speaking, commit it
       if (activeRecording && (sessionFinalText || sessionInterimText) && errName !== 'aborted') {
         stopRecorderCapture(false, `sr_err_${errName || 'end'}`);
       }
@@ -292,13 +343,19 @@ function startOneShotPreviewRecognition() {
       const hadSaved = Boolean(sessionFinalText || sessionInterimText);
       console.log(`[SIGMA MIC] preview_sr_onend: lastInterim="${sessionInterimText}" lastFinal="${sessionFinalText}"`);
       stopPreviewRecognition();
-      // If Recognition ended with saved interim/final text, stop capture so it executes instead of dropping
       if (activeRecording && hadSaved && !sessionCommitted) {
         setTimeout(() => {
           if (activeRecording && !sessionCommitted && (sessionFinalText || sessionInterimText)) {
             stopRecorderCapture(false, 'sr_onend_commit');
           }
-        }, 350);
+        }, 320);
+      } else if (activeRecording && !hadSaved && conversationSessionActive && navigator.onLine) {
+        // Re-arm preview silently once only if user hasn't spoken yet during 60s wait (not a tight loop)
+        setTimeout(() => {
+          if (activeRecording && !activePreviewRec && !sessionCommitted) {
+            startOneShotPreviewRecognition();
+          }
+        }, 700);
       }
     };
     activePreviewRec = rec;
@@ -335,6 +392,7 @@ function releaseMicResources() {
 
 function stopRecorderCapture(cancel = false, reason = 'manual') {
   cancelCurrentCapture = Boolean(cancel);
+  recyclingRecorderOnly = false;
   captureStopReason = reason;
   if (activeRecorder && activeRecorder.state === 'recording') {
     try {
@@ -352,6 +410,35 @@ function cancelActiveMic(reason = 'cancelled') {
     console.log(`[SIGMA MIC] mic off (${reason})`);
   }
   stopRecorderCapture(true, reason);
+}
+
+function deactivateConversationSession(reason = 'user_off') {
+  console.log(`[SIGMA MIC] session OFF (${reason})`);
+  conversationSessionActive = false;
+  clearRelistenTimer();
+  cancelSpeech();
+  cancelActiveMic(reason);
+  setOrbState('idle', idleLabel(), { lastEvent: `session_off:${reason}` });
+}
+
+async function handleInactivitySleep() {
+  console.log('[SIGMA MIC] 60s inactivity -> entering sleep ("sleep போறேன் bro")');
+  conversationSessionActive = false;
+  clearRelistenTimer();
+  cancelActiveMic('inactivity_sleep');
+  postOrbTelemetry({ lastEvent: 'session_sleep', detail: 'sleep போறேன் bro' });
+  showPillBanner('sleep போறேன் bro', {
+    state: 'speaking',
+    holdMs: 3200,
+    lastEvent: 'session_sleep'
+  });
+  try {
+    await fetch('/api/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'sleep poren bro', display: 'sleep போறேன் bro', endState: 'idle' })
+    });
+  } catch {}
 }
 
 function blobToBase64(blob) {
@@ -394,7 +481,7 @@ async function commitAndExecuteCommand(rawTranscript, stage = 'gemini') {
   const tx = String(rawTranscript || '').replace(/\s+/g, ' ').trim();
   if (!tx) return false;
   if (sessionCommitted) {
-    console.log(`[SIGMA MIC] dedupe skip (already committed in session): "${tx}"`);
+    console.log(`[SIGMA MIC] dedupe skip (already committed): "${tx}"`);
     return false;
   }
   const normKey = tx.toLowerCase();
@@ -404,13 +491,13 @@ async function commitAndExecuteCommand(rawTranscript, stage = 'gemini') {
     return false;
   }
   sessionCommitted = true;
+  consecutiveMicErrors = 0;
   lastCommittedKey = normKey;
   lastCommittedAt = now;
 
   console.log(`[SIGMA MIC] final/commit (${stage}): "${tx}"`);
   postOrbTelemetry({ lastEvent: `mic_final_commit:${stage}`, detail: tx });
 
-  // Show "புரிஞ்சிடுச்சு: <transcript>" immediately on Pill
   showPillBanner(`புரிஞ்சிடுச்சு: ${toThanglish(tx)}`, {
     state: 'thinking',
     holdMs: 0,
@@ -421,81 +508,32 @@ async function commitAndExecuteCommand(rawTranscript, stage = 'gemini') {
   return true;
 }
 
-async function startGeminiMicSession(triggerSource = 'click') {
-  if (isSpeaking) {
-    console.log('[SIGMA MIC] ignored click while Sigma is speaking');
-    return false;
-  }
-  if (activeRecording) {
-    const hasSavedText = Boolean(sessionFinalText || sessionInterimText);
-    console.log(`[SIGMA MIC] click while active -> ${hasSavedText || captureSpeechDetected ? 'stopping & executing' : 'cancelling'}`);
-    stopRecorderCapture(!(hasSavedText || captureSpeechDetected), 'user_tap_stop');
-    return true;
-  }
-
-  console.log(`[SIGMA MIC] click (${triggerSource}) -> initializing single mic stream`);
-  postOrbTelemetry({ lastEvent: 'mic_click', lastError: '', detail: `click:${triggerSource}` });
-
-  if (!navigator.onLine) {
-    showTamilError('Internet இல்ல bro! Network check பண்ணுங்க', 'NO_INTERNET');
-    return false;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-    showTamilError('Mic support இல்ல bro இந்த browser-ல', 'UNSUPPORTED');
-    return false;
-  }
-
-  releaseMicResources();
-
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      }
-    });
-  } catch (err) {
-    const mapped = mapMicErrorToTamil(err);
-    showTamilError(mapped.text, mapped.code);
-    return false;
-  }
-
-  const audioTrack = stream.getAudioTracks()[0];
-  activeMicDeviceName = String(audioTrack?.label || 'Default Microphone').trim() || 'Default Microphone';
-  activeMicStream = stream;
+function attachRecorderInstance(stream, mimeType) {
   activeChunks = [];
-  cancelCurrentCapture = false;
-  captureSpeechDetected = false;
-  captureStartedAt = Date.now();
-  captureMaxPeak = 0;
-  captureStopReason = '';
-  sessionInterimText = '';
-  sessionFinalText = '';
-  sessionCommitted = false;
-
-  const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
-    MediaRecorder.isTypeSupported?.(m)
-  ) || '';
-
+  recorderRollStartedAt = Date.now();
+  let rec;
   try {
-    activeRecorder = mimeType
+    rec = mimeType
       ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
       : new MediaRecorder(stream);
   } catch {
-    activeRecorder = new MediaRecorder(stream);
+    rec = new MediaRecorder(stream);
   }
-
-  activeRecorder.ondataavailable = (e) => {
+  rec.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) activeChunks.push(e.data);
   };
+  rec.onstop = async () => {
+    if (recyclingRecorderOnly && activeMicStream && activeRecording && conversationSessionActive) {
+      recyclingRecorderOnly = false;
+      activeRecorder = attachRecorderInstance(activeMicStream, mimeType);
+      activeRecorder.start(150);
+      return;
+    }
 
-  activeRecorder.onstop = async () => {
     const wasCancelled = cancelCurrentCapture;
     const hadSpeech = captureSpeechDetected;
-    const durationMs = Date.now() - captureStartedAt;
-    const recType = activeRecorder?.mimeType || 'audio/webm';
+    const durationMs = Date.now() - (captureSpeechStartedAt || recorderRollStartedAt);
+    const recType = rec?.mimeType || 'audio/webm';
     const maxPeak = captureMaxPeak;
     const stopReason = captureStopReason || 'stopped';
     const savedSpeechFallback = (sessionFinalText || sessionInterimText || '').trim();
@@ -518,12 +556,13 @@ async function startGeminiMicSession(triggerSource = 'click') {
       micBands: []
     });
 
-    // If explicitly aborted by system (Sigma started speaking or shutdown), stop quietly
-    if (wasCancelled && (stopReason === 'sigma_speaking' || stopReason === 'shutdown' || stopReason === 'sse_replaced' || stopReason === 'replaced_by_tab')) {
+    if (
+      wasCancelled &&
+      ['sigma_speaking', 'shutdown', 'sse_replaced', 'replaced_by_tab', 'user_pill_off', 'inactivity_sleep'].includes(stopReason)
+    ) {
       return;
     }
 
-    // Rule 1: NEVER discard saved lastInterim/lastFinal if present (even on silence, error, timeout, or tap)!
     if (savedSpeechFallback && isInstantLocalCommand(savedSpeechFallback)) {
       await commitAndExecuteCommand(savedSpeechFallback, 'local_fast_interim');
       return;
@@ -556,7 +595,7 @@ async function startGeminiMicSession(triggerSource = 'click') {
       return;
     }
 
-    showPillBanner(savedSpeechFallback ? `புரிஞ்சிடுச்சு: ${toThanglish(savedSpeechFallback)}` : 'கேட்டுக்கிட்டு இருக்கேன்...', {
+    showPillBanner(savedSpeechFallback ? `புரிஞ்சிடுச்சு: ${toThanglish(savedSpeechFallback)}` : 'யோசிக்கிறேன் bro...', {
       state: 'thinking',
       holdMs: 0
     });
@@ -596,6 +635,74 @@ async function startGeminiMicSession(triggerSource = 'click') {
       showTamilError(mapped.text, mapped.code);
     }
   };
+  return rec;
+}
+
+async function startGeminiMicSession(triggerSource = 'click') {
+  clearRelistenTimer();
+  if (isSpeaking) {
+    console.log('[SIGMA MIC] deferring mic start while Sigma is speaking');
+    return false;
+  }
+  if (activeRecording) {
+    if (triggerSource === 'pill_click' || triggerSource === 'click') {
+      deactivateConversationSession('user_pill_off');
+      return true;
+    }
+    const hasSavedText = Boolean(sessionFinalText || sessionInterimText || captureSpeechDetected);
+    stopRecorderCapture(!hasSavedText, 'retrigger_stop');
+    return true;
+  }
+
+  conversationSessionActive = true;
+  console.log(`[SIGMA MIC] session ON (${triggerSource}) -> initializing single mic stream`);
+  postOrbTelemetry({ lastEvent: 'mic_click', lastError: '', detail: `click:${triggerSource}` });
+
+  if (!navigator.onLine) {
+    showTamilError('Internet இல்ல bro! Network check பண்ணுங்க', 'NO_INTERNET');
+    return false;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    showTamilError('Mic support இல்ல bro இந்த browser-ல', 'UNSUPPORTED');
+    return false;
+  }
+
+  releaseMicResources();
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    });
+  } catch (err) {
+    const mapped = mapMicErrorToTamil(err);
+    showTamilError(mapped.text, mapped.code);
+    return false;
+  }
+
+  const audioTrack = stream.getAudioTracks()[0];
+  activeMicDeviceName = String(audioTrack?.label || 'Default Microphone').trim() || 'Default Microphone';
+  activeMicStream = stream;
+  cancelCurrentCapture = false;
+  recyclingRecorderOnly = false;
+  captureSpeechDetected = false;
+  captureSpeechStartedAt = 0;
+  sessionWaitStartedAt = Date.now();
+  captureMaxPeak = 0;
+  captureStopReason = '';
+  sessionInterimText = '';
+  sessionFinalText = '';
+  sessionCommitted = false;
+
+  const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
+    MediaRecorder.isTypeSupported?.(m)
+  ) || '';
+
+  activeRecorder = attachRecorderInstance(stream, mimeType);
 
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -632,11 +739,11 @@ async function startGeminiMicSession(triggerSource = 'click') {
         if (peak > captureMaxPeak) captureMaxPeak = peak;
 
         const now = Date.now();
-        const elapsed = now - captureStartedAt;
+        const waitElapsed = now - sessionWaitStartedAt;
         const normLevel = Math.min(1, Math.max(0, rms * 14));
         const bands = computeVocalsBands(freqBuf, activeAudioCtx?.sampleRate || 48000, activeAnalyser.fftSize);
 
-        if (now - lastLogAt >= 420) {
+        if (now - lastLogAt >= 480) {
           lastLogAt = now;
           console.log(
             `[SIGMA MIC] level rms=${rms.toFixed(4)} peak=${peak.toFixed(4)} speech=${captureSpeechDetected} lastInterim="${sessionInterimText}"`
@@ -653,8 +760,9 @@ async function startGeminiMicSession(triggerSource = 'click') {
           });
         }
 
-        if (elapsed >= ZERO_MIC_MS && captureMaxPeak < 0.004 && !sessionInterimText) {
-          console.warn(`[SIGMA MIC] level=0 on "${activeMicDeviceName}" -> aborting`);
+        // Zero-mic guard (dead/unplugged/muted mic)
+        if (!captureSpeechDetected && !sessionInterimText && waitElapsed >= ZERO_MIC_MS && captureMaxPeak < 0.004) {
+          console.warn(`[SIGMA MIC] level=0 on "${activeMicDeviceName}" -> alert`);
           stopRecorderCapture(true, 'zero_mic');
           showTamilError(`Mic சத்தம் வரல (${activeMicDeviceName}) — mic check பண்ணுங்க`, 'ZERO_AUDIO');
           return;
@@ -666,6 +774,13 @@ async function startGeminiMicSession(triggerSource = 'click') {
           silenceStartedAt = 0;
           if (!captureSpeechDetected && speechFrames >= 2) {
             captureSpeechDetected = true;
+            captureSpeechStartedAt = now;
+            if (activeStopTimer) clearTimeout(activeStopTimer);
+            activeStopTimer = setTimeout(() => {
+              if (activeRecording) {
+                stopRecorderCapture(false, 'max_speech_12s');
+              }
+            }, MAX_SPEECH_RECORD_MS);
           }
         } else {
           speechFrames = 0;
@@ -676,9 +791,17 @@ async function startGeminiMicSession(triggerSource = 'click') {
               stopRecorderCapture(false, 'silence_1.2s');
               return;
             }
-          } else if (elapsed >= INITIAL_NO_SPEECH_MS) {
-            stopRecorderCapture(true, 'initial_timeout');
-            showTamilError('சத்தம் சரியா கேக்கல bro — திரும்ப பேசுங்க', 'NO_SPEECH_TIMEOUT');
+          } else {
+            // Way 3: 60s (configurable) inactivity -> sleep!
+            if (waitElapsed >= getInactivityMs()) {
+              handleInactivitySleep();
+              return;
+            }
+            // Recycle MediaRecorder buffer every 12s of silence on the SAME stream (8GB RAM tiny footprint)
+            if (now - recorderRollStartedAt >= RECORDER_ROLL_MS && activeRecorder && activeRecorder.state === 'recording') {
+              recyclingRecorderOnly = true;
+              try { activeRecorder.stop(); } catch { recyclingRecorderOnly = false; }
+            }
           }
         }
       }, METER_TICK_MS);
@@ -690,15 +813,8 @@ async function startGeminiMicSession(triggerSource = 'click') {
   activeRecording = true;
   currentLiveLabel = defaultLivePrompt();
   setOrbState('listening', 'LISTENING', { lastEvent: 'mic_listening', lastError: '' });
-  activeRecorder.start(100);
+  activeRecorder.start(150);
   startOneShotPreviewRecognition();
-
-  activeStopTimer = setTimeout(() => {
-    if (activeRecording) {
-      const hasSaved = Boolean(sessionFinalText || sessionInterimText || captureSpeechDetected);
-      stopRecorderCapture(!hasSaved, 'max_cap_10s');
-    }
-  }, MAX_RECORD_MS);
 
   return true;
 }
@@ -713,7 +829,11 @@ function setWaitingForServer(active) {
       waitingResetTimer = null;
       if (isSpeaking && !activeRecording) {
         isSpeaking = false;
-        setOrbState('idle', idleLabel());
+        if (conversationSessionActive) {
+          scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'tts_watchdog_recover');
+        } else {
+          setOrbState('idle', idleLabel());
+        }
       }
     }, 20000);
   }
@@ -757,6 +877,12 @@ async function runCommand(text) {
       Object.assign(settings, res.settingsChanged);
     }
 
+    const isSessionEnd = Boolean(res.stopSession || res.action === 'stop_listening' || res.shutdownSigma);
+    if (isSessionEnd) {
+      conversationSessionActive = false;
+      clearRelistenTimer();
+    }
+
     const spoken = res.spokenReply || res.reply;
     if (!settings.ttsEnabled || !spoken) {
       setWaitingForServer(false);
@@ -767,20 +893,28 @@ async function runCommand(text) {
       }
       if (res.reply) {
         showPillBanner(res.reply, {
-          state: 'idle',
-          holdMs: 3800,
-          lastEvent: 'mic_command'
+          state: isSessionEnd ? 'idle' : 'speaking',
+          holdMs: isSessionEnd ? 2400 : 1800,
+          lastEvent: 'mic_command',
+          onDone: () => {
+            if (conversationSessionActive && !isSessionEnd) {
+              scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'post_reply_no_tts');
+            }
+          }
         });
       } else {
         setOrbState('idle', idleLabel(), { lastEvent: 'mic_command' });
+        if (conversationSessionActive && !isSessionEnd) {
+          scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'post_empty_reply');
+        }
       }
       return;
     }
 
     if (isBridgeMode) {
-      // Windows speaker playback is coordinated by server.js (speakOnWindows -> abort_wake/resume_wake)
+      // Windows speaker TTS finishes -> server.js waits 0.5s and emits listen_command (or session_off)
       if (res.reply) {
-        showPillBanner(res.reply, { state: 'speaking', holdMs: 4500, lastEvent: 'mic_command' });
+        showPillBanner(res.reply, { state: 'speaking', holdMs: isSessionEnd ? 3000 : 0, lastEvent: 'mic_command' });
       } else {
         setOrbState('speaking', 'SPEAKING');
       }
@@ -793,10 +927,16 @@ async function runCommand(text) {
         onEnd: () => {
           isSpeaking = false;
           setOrbState('idle', idleLabel());
+          if (conversationSessionActive && !isSessionEnd) {
+            scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'tts_onend');
+          }
         },
         onError: () => {
           isSpeaking = false;
           setOrbState('idle', idleLabel());
+          if (conversationSessionActive && !isSessionEnd) {
+            scheduleAutoRelisten(AUTO_RELISTEN_DELAY_MS, 'tts_onerror');
+          }
         }
       });
     }
@@ -815,6 +955,8 @@ async function runCommand(text) {
 }
 
 function closeOrbWindow() {
+  conversationSessionActive = false;
+  clearRelistenTimer();
   cancelSpeech();
   cancelActiveMic('shutdown');
   setOrbState('idle', 'OFFLINE');
@@ -832,7 +974,7 @@ function closeOrbWindow() {
       if (e.data?.type === 'claim' && e.data.id !== instanceId) {
         orbChannel.close();
         if (isBridgeMode) closeOrbWindow();
-        else cancelActiveMic('replaced_by_tab');
+        else deactivateConversationSession('replaced_by_tab');
       }
     };
     orbChannel.postMessage({ type: 'claim', id: instanceId });
@@ -845,7 +987,7 @@ function closeOrbWindow() {
   try {
     const events = new EventSource(`/api/events?role=${sseRole}`);
     events.addEventListener('ready', () => {
-      if (!activeRecording && !isSpeaking) setOrbState('idle', idleLabel());
+      if (!activeRecording && !isSpeaking && !conversationSessionActive) setOrbState('idle', idleLabel());
     });
     events.addEventListener('activate', (ev) => {
       let payload = {};
@@ -859,28 +1001,34 @@ function closeOrbWindow() {
     events.addEventListener('abort_wake', () => {
       isSpeaking = true;
       setWaitingForServer(true);
+      clearRelistenTimer();
       cancelActiveMic('sigma_speaking');
     });
-    events.addEventListener('listen_command', () => {
+    events.addEventListener('listen_command', (ev) => {
+      let payload = {};
+      try { payload = JSON.parse(ev?.data || '{}'); } catch {}
       setWaitingForServer(false);
       isSpeaking = false;
-      startGeminiMicSession('pill_click');
+      if (payload.autoRelisten && !conversationSessionActive) {
+        setOrbState('idle', idleLabel());
+        return;
+      }
+      startGeminiMicSession(payload.autoRelisten ? 'auto_loop' : 'pill_click');
     });
     events.addEventListener('stop_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
-      const hasSaved = Boolean(sessionFinalText || sessionInterimText || captureSpeechDetected);
-      if (activeRecording && hasSaved) {
-        stopRecorderCapture(false, 'pill_tap_stop');
-      } else {
-        cancelActiveMic('stop_command');
-        setOrbState('idle', idleLabel());
-      }
+      deactivateConversationSession('user_pill_off');
+    });
+    events.addEventListener('session_off', () => {
+      setWaitingForServer(false);
+      isSpeaking = false;
+      deactivateConversationSession('voice_stop_phrase');
     });
     events.addEventListener('resume_wake', () => {
       setWaitingForServer(false);
       isSpeaking = false;
-      if (!activeRecording) setOrbState('idle', idleLabel());
+      if (!activeRecording && !conversationSessionActive) setOrbState('idle', idleLabel());
     });
     events.addEventListener('settings', (ev) => {
       try {
@@ -892,7 +1040,7 @@ function closeOrbWindow() {
       events.close();
       orbChannel?.close();
       if (isBridgeMode) closeOrbWindow();
-      else cancelActiveMic('sse_replaced');
+      else deactivateConversationSession('sse_replaced');
     });
     events.addEventListener('shutdown', () => {
       events.close();

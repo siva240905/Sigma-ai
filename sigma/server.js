@@ -541,13 +541,15 @@ async function handleRequest(req, res) {
       } else {
         runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
       }
-      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
+      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking')) {
         stopWindowsSpeech();
         lastOrbTelemetry.state = 'idle';
         lastOrbTelemetry.transcript = '';
         lastOrbTelemetry.detail = 'SIGMA';
+        lastOrbTelemetry.micLevel = 0;
+        lastOrbTelemetry.micBands = [];
         runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-        broadcastSseRole('orb', 'stop_command', { timestamp: Date.now() });
+        broadcastSseRole('orb', 'stop_command', { timestamp: Date.now(), reason: 'pill_click_off' });
         return sendJson(res, 200, { ok: true, toggled: 'idle' });
       }
       if (source === 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
@@ -1006,9 +1008,12 @@ async function handleRequest(req, res) {
       }
       if (typeof body.wakeWordEnabled === 'boolean') patch.wakeWordEnabled = body.wakeWordEnabled;
       if (typeof body.clapWakeEnabled === 'boolean') patch.clapWakeEnabled = body.clapWakeEnabled;
-      if (body.clapCount === 1 || body.clapCount === 2) patch.clapCount = body.clapCount;
+      if (typeof body.clapCount === 'number' && (body.clapCount === 1 || body.clapCount === 2)) patch.clapCount = body.clapCount;
       if (['low', 'medium', 'high'].includes(body.clapSensitivity)) {
         patch.clapSensitivity = body.clapSensitivity;
+      }
+      if (body.inactivityTimeoutSec !== undefined && Number(body.inactivityTimeoutSec) >= 10) {
+        patch.inactivityTimeoutSec = Math.max(10, Math.min(600, Math.round(Number(body.inactivityTimeoutSec))));
       }
       if (typeof body.city === 'string') {
         patch.city = body.city.trim().slice(0, 60);
@@ -1050,6 +1055,7 @@ async function handleRequest(req, res) {
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
         whatsappCallScreeningEnabled: Boolean(updated.whatsappCallScreeningEnabled),
+        inactivityTimeoutSec: Number(updated.inactivityTimeoutSec || 60),
         speechLang: updated.speechLang || 'ta-IN',
         accentColor: updated.accentColor || '#22d3ee',
         voiceName: updated.voiceName || '',
@@ -1117,18 +1123,44 @@ async function handleRequest(req, res) {
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
         if (!notCancelled) return;
-        await new Promise((r) => setTimeout(r, 220));
-        if (result.continueListening) {
+        if (result.continueListening && !result.stopSession) {
+          await new Promise((r) => setTimeout(r, 500));
           lastOrbTelemetry.state = 'listening';
-          lastOrbTelemetry.transcript = '';
-          runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
-          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
+          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
+          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), autoRelisten: true });
         } else {
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-          broadcastSseRole('orb', 'resume_wake', { timestamp: Date.now() });
+          broadcastSseRole('orb', result.stopSession ? 'session_off' : 'resume_wake', { timestamp: Date.now() });
         }
+      }
+      return;
+    }
+
+    if (pathname === '/api/speak' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const cur = getSettings();
+      const text = String(body.text || '').trim();
+      if (!text) return sendJson(res, 400, { error: 'text required' });
+      const display = String(body.display || text).trim();
+      lastOrbTelemetry.state = 'speaking';
+      lastOrbTelemetry.transcript = display;
+      lastOrbTelemetry.detail = 'SPEAKING';
+      lastOrbTelemetry.updatedAt = new Date().toISOString();
+      runSiriOrb({ op: 'state', state: 'speaking', transcript: display }).catch(() => {});
+      sendJson(res, 200, { ok: true });
+      if (cur.ttsEnabled) {
+        await speakOnWindows(text, cur.voiceName);
+      } else {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (body.endState === 'idle') {
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.transcript = '';
+        lastOrbTelemetry.detail = 'SIGMA';
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
       }
       return;
     }
@@ -1519,18 +1551,44 @@ async function handleRequest(req, res) {
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
         if (!notCancelled) return;
-        await new Promise((r) => setTimeout(r, 220));
-        if (result.continueListening) {
+        if (result.continueListening && !result.stopSession) {
+          await new Promise((r) => setTimeout(r, 500));
           lastOrbTelemetry.state = 'listening';
-          lastOrbTelemetry.transcript = '';
-          runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
-          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
+          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
+          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), autoRelisten: true });
         } else {
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-          broadcastSseRole('orb', 'resume_wake', { timestamp: Date.now() });
+          broadcastSseRole('orb', result.stopSession ? 'session_off' : 'resume_wake', { timestamp: Date.now() });
         }
+      }
+      return;
+    }
+
+    if (pathname === '/api/speak' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const cur = getSettings();
+      const text = String(body.text || '').trim();
+      if (!text) return sendJson(res, 400, { error: 'text required' });
+      const display = String(body.display || text).trim();
+      lastOrbTelemetry.state = 'speaking';
+      lastOrbTelemetry.transcript = display;
+      lastOrbTelemetry.detail = 'SPEAKING';
+      lastOrbTelemetry.updatedAt = new Date().toISOString();
+      runSiriOrb({ op: 'state', state: 'speaking', transcript: display }).catch(() => {});
+      sendJson(res, 200, { ok: true });
+      if (cur.ttsEnabled) {
+        await speakOnWindows(text, cur.voiceName);
+      } else {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (body.endState === 'idle') {
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.transcript = '';
+        lastOrbTelemetry.detail = 'SIGMA';
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
       }
       return;
     }
