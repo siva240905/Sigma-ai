@@ -1,6 +1,8 @@
 package com.example.sigma
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,11 +19,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
 class NotifyMonitorActivity : ComponentActivity() {
 
     private lateinit var toggleBtn: Button
+    private lateinit var autoAttendBtn: Button
     private lateinit var accessBtn: Button
     private lateinit var urlInput: EditText
     private lateinit var secretInput: EditText
@@ -30,6 +35,11 @@ class NotifyMonitorActivity : ComponentActivity() {
     private lateinit var testBtn: Button
     private lateinit var statusView: TextView
     private var monitorEnabled = false
+    private var autoAttendEnabled = false
+
+    private val contactPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> refreshUi() }
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -53,6 +63,7 @@ class NotifyMonitorActivity : ComponentActivity() {
         }
 
         monitorEnabled = SigmaNotifyConfig.isEnabled(this)
+        autoAttendEnabled = SigmaNotifyConfig.isAutoAttendEnabled(this)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#07090D"))
@@ -188,6 +199,26 @@ class NotifyMonitorActivity : ComponentActivity() {
         checkRow.addView(igCheck)
         root.addView(checkRow)
 
+        autoAttendBtn = Button(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            stateListAnimator = null
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener {
+                autoAttendEnabled = !autoAttendEnabled
+                persistInputs()
+                if (autoAttendEnabled && ContextCompat.checkSelfPermission(this@NotifyMonitorActivity, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                    contactPermLauncher.launch(Manifest.permission.READ_CONTACTS)
+                }
+                refreshUi()
+            }
+        }
+        root.addView(autoAttendBtn)
+
         testBtn = Button(this).apply {
             text = "TEST NOTIFICATION"
             textSize = 13f
@@ -233,7 +264,8 @@ class NotifyMonitorActivity : ComponentActivity() {
             laptopUrl = urlInput.text?.toString().orEmpty(),
             secret = secretInput.text?.toString().orEmpty(),
             waEnabled = waCheck.isChecked,
-            igEnabled = igCheck.isChecked
+            igEnabled = igCheck.isChecked,
+            autoAttendEnabled = autoAttendEnabled
         )
     }
 
@@ -254,6 +286,15 @@ class NotifyMonitorActivity : ComponentActivity() {
             toggleBtn.text = "MONITOR: OFF"
             toggleBtn.background = styleBox("#18181B", "#3F3F46", 12)
             toggleBtn.setTextColor(Color.parseColor("#E4E4E7"))
+        }
+        if (autoAttendEnabled) {
+            autoAttendBtn.text = "AUTO ATTEND WA CALLS: ON (2 RINGS / CONTACTS ONLY)"
+            autoAttendBtn.background = styleBox("#052E16", "#22C55E", 12)
+            autoAttendBtn.setTextColor(Color.parseColor("#4ADE80"))
+        } else {
+            autoAttendBtn.text = "AUTO ATTEND WA CALLS: OFF"
+            autoAttendBtn.background = styleBox("#18181B", "#3F3F46", 12)
+            autoAttendBtn.setTextColor(Color.parseColor("#E4E4E7"))
         }
         if (statusView.text.isNullOrBlank()) {
             statusView.text = when {

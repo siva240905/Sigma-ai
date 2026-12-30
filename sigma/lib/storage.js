@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS = {
   elevenLabsModel: 'eleven_flash_v2_5',
   screenPermissionGranted: false,
   whatsappCallScreeningEnabled: false,
+  sigmaAutoAttend: false,
   disabledPlugins: [],
   wakeWordEnabled: false,
   localWakeEnabled: false,

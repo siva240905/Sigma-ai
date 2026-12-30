@@ -7,6 +7,15 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SigmaWaDpi {
+  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+try { [void][SigmaWaDpi]::SetProcessDpiAwareness(2) } catch { try { [void][SigmaWaDpi]::SetProcessDPIAware() } catch {} }
 
 $waRootPids = @(Get-Process | Where-Object { $_.ProcessName -match '^WhatsApp' } | ForEach-Object { [int]$_.Id })
 $wvPids = @(
@@ -42,22 +51,20 @@ foreach ($w in $wins) {
 
   $foundWins++
   $wrc = $w.Current.BoundingRectangle
-  $validWrc = $false
   $wLeft = 0; $wTop = 0; $wRight = 0; $wBottom = 0
   if ($wrc -and -not $wrc.IsEmpty -and -not [double]::IsInfinity($wrc.Left) -and -not [double]::IsNaN($wrc.Left)) {
     $wLeft = [int]$wrc.Left; $wTop = [int]$wrc.Top; $wRight = [int]$wrc.Right; $wBottom = [int]$wrc.Bottom
-    $validWrc = $true
-    if ($wn -match 'call' -or (($wRight - $wLeft) -lt 950 -and ($wBottom - $wTop) -gt 220 -and ($foundWins -gt 1 -or $wn -match 'WhatsApp'))) {
+    if ($wn -match 'call' -or (($wRight - $wLeft) -lt 980 -and ($wBottom - $wTop) -gt 200 -and ($foundWins -gt 1 -or $wn -match 'WhatsApp'))) {
       $callWinBounds = @($wLeft, $wTop, $wRight, $wBottom)
     }
   }
 
   $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $elemCond)
   if (-not $all) { continue }
-  $lim = [Math]::Min($all.Count, 400)
+  $lim = [Math]::Min($all.Count, 350)
   for ($i = 0; $i -lt $lim; $i++) {
     $el = $all.Item($i)
-    $nm = (([string]$el.Current.Name) -replace '[\x00-\x1f]', ' ').Trim()
+    $nm = (([string]$el.Current.Name) -replace '[\x00-\x1f\u200e\u200f]', ' ').Trim()
     if (-not $nm) { continue }
     $ct = $el.Current.ControlType.ProgrammaticName
     if ($ct -eq 'ControlType.Button') {

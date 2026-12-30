@@ -93,6 +93,7 @@ import {
 } from './lib/task-monitor.js';
 import {
   configureWhatsAppCallDeps,
+  getLastWhatsAppCallReport,
   getWhatsAppScreeningStatus,
   setWhatsAppScreeningEnabled,
   startWhatsAppCallScreening,
@@ -1057,6 +1058,8 @@ async function handleRequest(req, res) {
         gmailMonitor: getGmailMonitorStatus(),
         hasTelegramToken: Boolean(s.telegramBotToken),
         telegramBot: getTelegramBotStatus(),
+        sigmaAutoAttend: Boolean(s.sigmaAutoAttend ?? s.whatsappCallScreeningEnabled),
+        lastWhatsAppCallReport: getLastWhatsAppCallReport(),
         lanIps,
         notifyUrl: `http://${primaryIp}:${activeHttpPort}/api/notify`,
         geminiApiKey: s.geminiApiKey ? '••••••••' : '',
@@ -1084,6 +1087,9 @@ async function handleRequest(req, res) {
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
       if (typeof body.whatsappCallScreeningEnabled === 'boolean') {
         setWhatsAppScreeningEnabled(body.whatsappCallScreeningEnabled);
+      }
+      if (typeof body.sigmaAutoAttend === 'boolean') {
+        setWhatsAppScreeningEnabled(body.sigmaAutoAttend);
       }
       if (typeof body.speechLang === 'string' && body.speechLang.trim()) {
         patch.speechLang = body.speechLang.trim().slice(0, 20);
@@ -1217,6 +1223,7 @@ async function handleRequest(req, res) {
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
         whatsappCallScreeningEnabled: Boolean(updated.whatsappCallScreeningEnabled),
+        sigmaAutoAttend: Boolean(updated.sigmaAutoAttend ?? updated.whatsappCallScreeningEnabled),
         inactivityTimeoutSec: Number(updated.inactivityTimeoutSec || 60),
         speechLang: updated.speechLang || 'ta-IN',
         accentColor: updated.accentColor || '#22d3ee',
@@ -1881,6 +1888,10 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, getTelegramBotStatus());
     }
 
+    if (pathname === '/api/whatsapp/call-report' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, report: getLastWhatsAppCallReport() });
+    }
+
     if (pathname === '/api/telegram/test' && req.method === 'POST') {
       try {
         const resTg = await sendTelegramTestMessage();
@@ -2025,7 +2036,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     }
   });
   startTelegramBotLoop().catch(() => {});
-  if (settings.whatsappCallScreeningEnabled) {
+  if (settings.sigmaAutoAttend || settings.whatsappCallScreeningEnabled) {
     startWhatsAppCallScreening();
   }
 

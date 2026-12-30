@@ -1,15 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { ROOT_DIR, findContact, getSettings, updateSettings } from './storage.js';
+import { DATA_DIR, ROOT_DIR, findContact, getSettings, getState, updateSettings } from './storage.js';
 import { captureScreenContext } from './screen.js';
 import { runFreefallInput, runSigmaPointer } from './jiwa.js';
 import { completeTask, taskEvents, updateTask } from './task-monitor.js';
+import { resolvePythonExecutable } from './ultron-utils.js';
 
 const execFileAsync = promisify(execFile);
 const WA_CALL_SCRIPT = path.join(ROOT_DIR, 'scripts', 'whatsapp_call.py');
 const WA_UIA_SCRIPT = path.join(ROOT_DIR, 'scripts', 'whatsapp_uia.ps1');
+const LAST_REPORT_FILE = path.join(DATA_DIR, 'last_call_report.json');
 
 let deps = {
   focusWhatsAppWindow: null,
@@ -25,9 +27,26 @@ let screeningTimer = null;
 let screeningPollBusy = false;
 let lastScreenedCallKey = '';
 let lastScreenedAt = 0;
+let preCachedAutoAttendWav = null;
 
 export function configureWhatsAppCallDeps(nextDeps = {}) {
   deps = { ...deps, ...nextDeps };
+}
+
+export function getLastWhatsAppCallReport() {
+  try {
+    if (fs.existsSync(LAST_REPORT_FILE)) {
+      return JSON.parse(fs.readFileSync(LAST_REPORT_FILE, 'utf8'));
+    }
+  } catch {}
+  return null;
+}
+
+function saveLastCallReport(report) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(LAST_REPORT_FILE, JSON.stringify(report, null, 2), 'utf8');
+  } catch {}
 }
 
 export function parseWhatsAppCallCommand(rawInput) {
@@ -35,20 +54,20 @@ export function parseWhatsAppCallCommand(rawInput) {
   const lower = clean.toLowerCase().replace(/[.!?]+$/, '').trim();
 
   if (
-    /^(?:please\s+|can you\s+|could you\s+)?(?:turn\s+on|enable|activate|start)\s+(?:the\s+)?whatsapp\s+call\s+screen(?:ing)?$/i.test(
+    /^(?:please\s+|can you\s+|could you\s+)?(?:turn\s+on|enable|activate|start)\s+(?:the\s+)?(?:sigma\s+)?(?:auto\s*attend|whatsapp\s+call\s+screen(?:ing)?)$/i.test(
       lower
     )
   ) {
     return { kind: 'screening_toggle', enable: true };
   }
   if (
-    /^(?:please\s+|can you\s+|could you\s+)?(?:turn\s+off|disable|deactivate|stop)\s+(?:the\s+)?whatsapp\s+call\s+screen(?:ing)?$/i.test(
+    /^(?:please\s+|can you\s+|could you\s+)?(?:turn\s+off|disable|deactivate|stop)\s+(?:the\s+)?(?:sigma\s+)?(?:auto\s*attend|whatsapp\s+call\s+screen(?:ing)?)$/i.test(
       lower
     )
   ) {
     return { kind: 'screening_toggle', enable: false };
   }
-  if (/^(?:whatsapp\s+)?call\s+screen(?:ing)?\s+status$/i.test(lower)) {
+  if (/^(?:whatsapp\s+)?(?:call\s+screen(?:ing)?|auto\s*attend)\s+status$/i.test(lower)) {
     return { kind: 'screening_status' };
   }
 
@@ -62,11 +81,6 @@ export function parseWhatsAppCallCommand(rawInput) {
     return { kind: 'call_control', action: 'end' };
   }
 
-  // Matches:
-  // "call Mummy on WhatsApp and convey the message that I'll be skipping dinner tonight"
-  // "call Varun on WhatsApp and tell him I am late"
-  // "WhatsApp call Mummy and say good morning"
-  // "call Daddy on WhatsApp"
   let m = clean.match(
     /^(?:please\s+|can you\s+|could you\s+)?(?:make\s+a\s+)?(?:call|dial|ring)\s+(?:to\s+)?(.+?)\s+(?:on|via|through|in)\s+whatsapp(?:\s+(.+))?$/i
   );
@@ -82,7 +96,7 @@ export function parseWhatsAppCallCommand(rawInput) {
 
   if (!rest) {
     const splitRelay = toPart.match(
-      /^(.+?)\s+(?:and\s+(?:convey|tell|say|inform|let\s+(?:him|her|them)\s+know|pass\s+(?:along|on))|to\s+(?:convey|tell|say|inform)|saying|with\s+(?:the\s+)?message)\s+(.+)$/i
+      /^(.+?)\s+(?:and\s+(?:convey|tell|say|inform|let\s+(?:him|her|them)\s+know|pass\s+(?:along|on))|to\s+(?:convey|tell|say|inform)|saying|with\s+(?:the\s+)?message|-\s*(?:la|kitta)?)\s+(.+)$/i
     );
     if (splitRelay) {
       toPart = splitRelay[1].trim();
@@ -118,7 +132,7 @@ export async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
   try {
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', WA_UIA_SCRIPT, '-Mode', mode];
     if (safeHint) args.push('-TargetHint', safeHint);
-    const { stdout } = await execFileAsync('powershell.exe', args, { timeout: 6500, windowsHide: true });
+    const { stdout } = await execFileAsync('powershell.exe', args, { timeout: 5000, windowsHide: true });
     const parsed = JSON.parse(String(stdout || '{}').trim() || '{}');
     return {
       windowCount: Number(parsed.windowCount || 0),
@@ -126,8 +140,7 @@ export async function runWhatsAppUia(mode = 'read_state', targetHint = '') {
       texts: Array.isArray(parsed.texts) ? parsed.texts : [],
       buttons: Array.isArray(parsed.buttons) ? parsed.buttons : []
     };
-  } catch (err) {
-    console.warn('[WhatsApp UIA] query error:', err?.message || err);
+  } catch {
     return { windowCount: 0, callWinBounds: null, texts: [], buttons: [] };
   }
 }
@@ -136,7 +149,6 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
   const texts = (uia.texts || []).map((t) => String(t));
   const buttons = (uia.buttons || []).map((b) => ({ ...b, name: String(b.name || '') }));
   const btnNames = buttons.map((b) => b.name).join(' | ');
-  // Normalize Windows OCR glyph confusions on thin circular call timers (e.g. "oo:ol" -> "00:01", "oo:06" -> "00:06")
   const normOcr = String(extraOcrText || '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -144,7 +156,6 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
       `${a.replace(/[oO]/g, '0')}:${b.replace(/[oO]/g, '0').replace(/[lI]/g, '1')}`
     );
   const combinedText = [texts.join(' | '), normOcr].filter(Boolean).join(' | ');
-  // Call timer starts at 00:00 / 00:01.. (00..02 mins during connect window; ignores 09:46 / AM/PM chat times)
   const timerMatch = combinedText.match(/(?:^|[\s|])(0[0-2]:[0-5]\d)(?=$|[\s|])(?!\s*(?:am|pm))/i);
   const hasTimer = Boolean(timerMatch);
   const endBtn = buttons.find(
@@ -156,6 +167,7 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
   const acceptBtn = buttons.find((b) => /\b(?:accept|answer|join)\b/i.test(b.name));
   const declineBtn = buttons.find((b) => /\b(?:decline|reject|ignore)\b/i.test(b.name));
   const isRingingWord = /\b(?:calling|ringing|connecting|dialing|inviting)\b/i.test(combinedText);
+  const isVideoCall = /\bvideo\s*call\b/i.test(combinedText);
 
   if (/\bincoming\b/i.test(combinedText) || (acceptBtn && declineBtn)) {
     const caller =
@@ -164,7 +176,7 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
           t.length >= 2 &&
           !/whatsapp|incoming|voice call|video call|encrypted|accept|answer|decline|reject/i.test(t)
       ) || 'Unknown caller';
-    return { status: 'incoming', caller, acceptBtn, declineBtn, hasCallUiControls, texts, buttons };
+    return { status: 'incoming', caller, isVideoCall, acceptBtn, declineBtn, hasCallUiControls, texts, buttons };
   }
   if (/\b(?:no answer|declined|call ended|unavailable|busy|missed|couldn't connect|could not connect)\b/i.test(combinedText)) {
     return { status: 'ended', reason: combinedText.slice(0, 140), endBtn, hasCallUiControls, texts, buttons };
@@ -173,12 +185,219 @@ export function classifyWhatsAppCallState(uia, extraOcrText = '') {
     return { status: 'connected', timer: timerMatch[1], endBtn, hasCallUiControls, texts, buttons };
   }
   if (isRingingWord) {
-    return { status: 'ringing', endBtn, hasCallUiControls, texts, buttons };
+    return { status: 'ringing', isVideoCall, endBtn, hasCallUiControls, texts, buttons };
   }
   if (hasCallUiControls || uia.callWinBounds) {
-    return { status: 'active_call_ui', endBtn, hasCallUiControls, texts, buttons };
+    return { status: 'active_call_ui', isVideoCall, endBtn, hasCallUiControls, texts, buttons };
   }
   return { status: uia.windowCount > 0 ? 'idle' : 'closed', endBtn, hasCallUiControls, texts, buttons };
+}
+
+export function buildRelaySpeech({ displayName, userName, relayMessage }) {
+  const cleanMsg = String(relayMessage || '').trim().replace(/[.!?]+$/, '');
+  const who = String(userName || 'Sivakumar').trim() || 'Sivakumar';
+  if (!cleanMsg) {
+    return `Hello, naan Sigma, ${who}-oda assistant. Avaru ungalukku call panna sonnaaru.`;
+  }
+  const normalized = cleanMsg
+    .replace(/\bI'll\b/gi, 'avaru')
+    .replace(/\bI am\b/gi, 'avaru')
+    .replace(/\bI'm\b/gi, 'avaru')
+    .replace(/\bI will\b/gi, 'avaru')
+    .replace(/\bI\b/g, 'avaru')
+    .replace(/\bmy\b/gi, 'avaroda');
+  return `Hello, naan Sigma, ${who}-oda assistant. Avaru indha vishayatha solla sonnaaru: ${normalized}.`;
+}
+
+export function buildAutoAttendGreeting({ userName = 'Sivakumar' } = {}) {
+  const who = String(userName || 'Sivakumar').trim() || 'Sivakumar';
+  return `Hello, naan Sigma, ${who}-oda assistant. Avaru ippo busy-a irukkaaru. Neenga sollunga, naan avarkitta solliduren.`;
+}
+
+export function isClosingPhrase(text = '') {
+  const low = String(text || '').toLowerCase().replace(/[.!?]+$/, '').trim();
+  if (!low) return false;
+  return /\b(?:sari|seri|okay|ok|bye|bye\s*bye|thank\s*you|thanks|podhum|pothum|vaikiren|cut\s*pannu|see\s*you)\b|சரி|போதும்|வைக்கிறேன்|நன்றி/iu.test(
+    low
+  );
+}
+
+export function isQuestionPhrase(text = '') {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return (
+    /\?$/.test(s) ||
+    /\b(?:what|when|where|why|who|how|which|enna|eppo|eppadi|epdi|enga|yaaru|yedhukku|edhukku|sollu|theriyuma)\b|என்ன|எப்போ|எங்க|யாரு/iu.test(
+      s
+    )
+  );
+}
+
+export function isKnownContactName(caller = '', contactsList = null) {
+  const raw = String(caller || '').trim();
+  if (!raw || /^unknown/i.test(raw)) return false;
+  const digitsOnly = raw.replace(/[\s+()-]/g, '');
+  if (/^\d{6,}$/.test(digitsOnly)) return false;
+  const list = Array.isArray(contactsList) ? contactsList : getState().contacts || [];
+  if (list.length > 0 && findContact(raw)) return true;
+  // Saved WhatsApp contact display names (not raw numeric phone strings) when local contact list empty
+  return /[a-zA-Z\u0B80-\u0BFF]{2,}/.test(raw);
+}
+
+export function shouldAutoAttendIncomingCall({ settings = getSettings(), caller = '', isVideo = false, contacts = null } = {}) {
+  const enabled = Boolean(settings.sigmaAutoAttend ?? settings.whatsappCallScreeningEnabled);
+  if (!enabled) return { attend: false, reason: 'auto_attend_off' };
+  if (isVideo) return { attend: false, reason: 'video_call_ignored' };
+  if (!isKnownContactName(caller, contacts)) return { attend: false, reason: 'unknown_number_ignored' };
+  return { attend: true, reason: 'ok' };
+}
+
+async function synthesizeToCache(text, voiceName) {
+  if (!text || !deps.synthesizeSpeechToFile) return null;
+  try {
+    const file = await deps.synthesizeSpeechToFile(text, voiceName || '');
+    return file && fs.existsSync(file) ? file : null;
+  } catch {
+    return null;
+  }
+}
+
+async function answerCallerQuestionTruthfully({ callerQuestion, relayMessage, userName, signal }) {
+  const settings = getSettings();
+  if (!settings.geminiApiKey) {
+    return `Adhu enaku confirm-a theriyala, ${userName || 'Sivakumar'} kitta ketu solliduren.`;
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    settings.geminiModel || 'gemini-3.1-flash-lite'
+  )}:generateContent?key=${encodeURIComponent(settings.geminiApiKey)}`;
+  const prompt = [
+    `You are Sigma, ${userName || 'Sivakumar'}'s voice assistant on a WhatsApp call.`,
+    `Context message you were asked to relay: "${relayMessage || '(busy call screening)'}".`,
+    `Caller asked: "${callerQuestion}".`,
+    `RULES: Answer in 1 short, natural Tanglish sentence. ONLY state facts directly known from the context above. NEVER guess or lie. If not known for certain, reply EXACTLY: "Adhu enaku confirm-a theriyala, ${userName || 'Sivakumar'} kitta ketu solliduren."`
+  ].join('\n');
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: signal || AbortSignal.timeout(4500),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 80 }
+      })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const ans = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    return ans || `Adhu enaku confirm-a theriyala, ${userName || 'Sivakumar'} kitta ketu solliduren.`;
+  } catch {
+    return `Adhu enaku confirm-a theriyala, ${userName || 'Sivakumar'} kitta ketu solliduren.`;
+  }
+}
+
+class WhatsAppCallDaemon {
+  constructor() {
+    this.proc = null;
+    this.ready = false;
+    this.seq = 0;
+    this.waiters = new Map();
+    this.listeners = new Set();
+    this.buf = '';
+  }
+
+  async start() {
+    if (this.proc && !this.proc.killed) return true;
+    const pyExe = resolvePythonExecutable();
+    this.proc = spawn(pyExe, ['-u', WA_CALL_SCRIPT, '--mode', 'daemon'], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => resolve(this.ready), 5000);
+      this.proc.stdout.on('data', (chunk) => {
+        this.buf += chunk.toString('utf8');
+        const lines = this.buf.split(/\r?\n/);
+        this.buf = lines.pop() || '';
+        for (const raw of lines) {
+          if (!raw.trim()) continue;
+          let msg = null;
+          try { msg = JSON.parse(raw); } catch { continue; }
+          if (msg.event === 'ready') {
+            this.ready = true;
+            clearTimeout(timeout);
+            resolve(true);
+          }
+          for (const fn of this.listeners) {
+            try { fn(msg); } catch {}
+          }
+          if (msg.id && this.waiters.has(msg.id)) {
+            const w = this.waiters.get(msg.id);
+            if (msg.event === w.expectEvent || msg.event === 'stopped') {
+              this.waiters.delete(msg.id);
+              w.resolve(msg);
+            }
+          }
+        }
+      });
+      this.proc.on('exit', () => {
+        clearTimeout(timeout);
+        this.proc = null;
+        this.ready = false;
+        for (const [, w] of this.waiters) w.resolve({ ok: false, stopped: true });
+        this.waiters.clear();
+        resolve(false);
+      });
+    });
+  }
+
+  sendAndWait(opObj, expectEvent, { onEvent = null, timeoutMs = 45000 } = {}) {
+    if (!this.proc || !this.proc.stdin.writable) {
+      return Promise.resolve({ ok: false, stopped: true });
+    }
+    const id = `c-${++this.seq}`;
+    return new Promise((resolve) => {
+      const cleanup = () => {
+        if (onEvent) this.listeners.delete(evWrap);
+        clearTimeout(t);
+        this.waiters.delete(id);
+      };
+      const evWrap = (msg) => {
+        if (msg.id === id && onEvent) onEvent(msg);
+      };
+      if (onEvent) this.listeners.add(evWrap);
+      const t = setTimeout(() => {
+        cleanup();
+        resolve({ ok: false, timeout: true });
+      }, timeoutMs);
+      this.waiters.set(id, {
+        expectEvent,
+        resolve: (val) => {
+          cleanup();
+          resolve(val);
+        }
+      });
+      try {
+        this.proc.stdin.write(`${JSON.stringify({ id, ...opObj })}\n`);
+      } catch {
+        cleanup();
+        resolve({ ok: false });
+      }
+    });
+  }
+
+  stopAudio() {
+    if (!this.proc || !this.proc.stdin.writable) return;
+    try { this.proc.stdin.write(`${JSON.stringify({ id: `stop-${Date.now()}`, op: 'stop' })}\n`); } catch {}
+  }
+
+  close() {
+    if (!this.proc) return;
+    try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
+    setTimeout(() => {
+      try { if (this.proc && !this.proc.killed) this.proc.kill(); } catch {}
+      this.proc = null;
+    }, 300);
+  }
 }
 
 async function openContactChatInWhatsApp(toQuery, displayName) {
@@ -187,54 +406,33 @@ async function openContactChatInWhatsApp(toQuery, displayName) {
   if (!waWin?.ok) {
     throw new Error('Could not open WhatsApp Desktop window. Ensure WhatsApp is installed and signed in.');
   }
-  await new Promise((r) => setTimeout(r, 260));
-
+  await new Promise((r) => setTimeout(r, 240));
   await runFreefallInput({ action: 'press', chord: 'ctrl+f' });
-  await new Promise((r) => setTimeout(r, 140));
+  await new Promise((r) => setTimeout(r, 120));
   await runFreefallInput({ action: 'press', chord: 'ctrl+a' });
   await runFreefallInput({ action: 'press', chord: 'bs' });
-  await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => setTimeout(r, 70));
   await runFreefallInput({ action: 'paste', text: toQuery });
-  await new Promise((r) => setTimeout(r, 900));
+  await new Promise((r) => setTimeout(r, 850));
 
-  let openedByVision = false;
-  const settings = getSettings();
-  if (deps.isScreenAuthorized?.(settings) && settings.geminiApiKey && deps.askGeminiVisionJson) {
-    try {
-      const ctx = await captureScreenContext({ scope: 'active', includeOcr: true });
-      if (ctx?.imageBase64) {
-        const prompt = [
-          `This is WhatsApp Desktop after searching "${toQuery}".`,
-          `Locate the TOP matching chat result row in the left Chats list for "${toQuery}" (NOT the search box).`,
-          ctx.ocrText ? `Visible OCR:\n${ctx.ocrText.slice(0, 1000)}` : '',
-          `Return JSON only: {"found": boolean, "x": number, "y": number}. Normalized 0..1000 coordinates.`
-        ].filter(Boolean).join('\n');
-        const loc = await deps.askGeminiVisionJson(
-          { imageBase64: ctx.imageBase64, mimeType: 'image/jpeg', prompt, systemText: 'Locate WhatsApp search result chat row.' },
-          settings
-        );
-        if (loc?.found && Number.isFinite(Number(loc.x)) && Number.isFinite(Number(loc.y))) {
-          const bounds = ctx.captureBounds || { left: 0, top: 0, width: ctx.width || 1920, height: ctx.height || 1080 };
-          const px = Math.round(bounds.left + (Math.max(0, Math.min(1000, Number(loc.x))) / 1000) * bounds.width);
-          const py = Math.round(bounds.top + (Math.max(0, Math.min(1000, Number(loc.y))) / 1000) * bounds.height);
-          await runSigmaPointer({ op: 'move', x: px, y: py, label: `Chat: ${displayName}`.slice(0, 24), ripple: true, autoHideMs: 2000 }).catch(() => {});
-          await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: false });
-          openedByVision = true;
-        }
-      }
-    } catch {}
-  }
-  if (!openedByVision) {
+  const uia = await runWhatsAppUia('find_chat', toQuery);
+  const qLow = String(toQuery || '').trim().toLowerCase();
+  const chatItem =
+    (uia.texts || []).find((t) => t.toLowerCase() === qLow) || null;
+  if (!chatItem) {
     await runFreefallInput({ action: 'press', chord: 'down' });
-    await new Promise((r) => setTimeout(r, 90));
+    await new Promise((r) => setTimeout(r, 80));
+    await runFreefallInput({ action: 'press', chord: 'enter' });
+  } else {
+    await runFreefallInput({ action: 'press', chord: 'down' });
+    await new Promise((r) => setTimeout(r, 80));
     await runFreefallInput({ action: 'press', chord: 'enter' });
   }
-  await new Promise((r) => setTimeout(r, 600));
+  await new Promise((r) => setTimeout(r, 500));
   return waWin;
 }
 
 async function clickVoiceCallButton(waWin, displayName) {
-  const settings = getSettings();
   const uia = await runWhatsAppUia('find_voice_call');
   const voiceBtn = uia.buttons.find(
     (b) => /\b(?:voice|audio)\s*call\b/i.test(b.name) && !/\bvideo\b/i.test(b.name)
@@ -246,45 +444,16 @@ async function clickVoiceCallButton(waWin, displayName) {
       y: voiceBtn.y,
       label: `Calling ${displayName}`.slice(0, 24),
       ripple: true,
-      autoHideMs: 2200
+      autoHideMs: 2000
     }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 150));
     await runFreefallInput({ action: 'click', x: voiceBtn.x, y: voiceBtn.y, restore_cursor: true });
     return { clicked: true, method: 'uia', label: voiceBtn.name };
   }
-
-  if (deps.isScreenAuthorized?.(settings) && settings.geminiApiKey && deps.askGeminiVisionJson) {
-    try {
-      const ctx = await captureScreenContext({ scope: 'active', includeOcr: false });
-      if (ctx?.imageBase64) {
-        const loc = await deps.askGeminiVisionJson(
-          {
-            imageBase64: ctx.imageBase64,
-            mimeType: 'image/jpeg',
-            prompt:
-              'Locate ONLY the telephone/audio Voice Call icon button in the top-right header bar of the active WhatsApp chat (NOT the video camera icon and NOT the search icon). Return JSON only: {"found": boolean, "x": number, "y": number} normalized 0..1000.',
-            systemText: 'Find the WhatsApp audio call button coordinates.'
-          },
-          settings
-        );
-        if (loc?.found && Number.isFinite(Number(loc.x)) && Number.isFinite(Number(loc.y))) {
-          const bounds = ctx.captureBounds || { left: 0, top: 0, width: ctx.width || 1920, height: ctx.height || 1080 };
-          const px = Math.round(bounds.left + (Math.max(0, Math.min(1000, Number(loc.x))) / 1000) * bounds.width);
-          const py = Math.round(bounds.top + (Math.max(0, Math.min(1000, Number(loc.y))) / 1000) * bounds.height);
-          await runSigmaPointer({ op: 'move', x: px, y: py, label: `Calling ${displayName}`.slice(0, 24), ripple: true, autoHideMs: 2200 }).catch(() => {});
-          await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: true });
-          return { clicked: true, method: 'vision' };
-        }
-      }
-    } catch {}
-  }
-
   if (Array.isArray(waWin?.bounds) && waWin.bounds.length === 4) {
     const [wl, wt, wr, wb] = waWin.bounds;
     if (wr - wl > 360 && wb - wt > 200) {
       const px = Math.round(wr - 96);
       const py = Math.round(wt + 62);
-      await runSigmaPointer({ op: 'move', x: px, y: py, label: `Calling ${displayName}`.slice(0, 24), ripple: true, autoHideMs: 2200 }).catch(() => {});
       await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: true });
       return { clicked: true, method: 'geometry' };
     }
@@ -292,110 +461,36 @@ async function clickVoiceCallButton(waWin, displayName) {
   return { clicked: false };
 }
 
-export function buildRelaySpeech({ displayName, userName, relayMessage }) {
-  const cleanMsg = String(relayMessage || '').trim().replace(/[.!?]+$/, '');
-  const who = String(userName || 'the user').trim();
-  const target = String(displayName || 'there').trim();
-  if (!cleanMsg) {
-    return `Hello ${target}, this is Sigma, ${who}'s assistant calling on ${who}'s behalf.`;
-  }
-  const normalized = cleanMsg
-    .replace(/\bI'll\b/gi, 'he will')
-    .replace(/\bI am\b/gi, 'he is')
-    .replace(/\bI'm\b/gi, 'he is')
-    .replace(/\bI will\b/gi, 'he will')
-    .replace(/\bI\b/g, 'he')
-    .replace(/\bmy\b/gi, 'his');
-  return `Hello ${target}, this is Sigma, ${who}'s assistant. I'm just calling to let you know on ${who}'s behalf that ${normalized}.`;
-}
-
-async function runWhatsAppPython(args, timeoutMs = 45000) {
-  try {
-    return await execFileAsync('python', [WA_CALL_SCRIPT, ...args], { timeout: timeoutMs, windowsHide: true });
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      return execFileAsync('py', ['-3', WA_CALL_SCRIPT, ...args], { timeout: timeoutMs, windowsHide: true });
-    }
-    throw err;
-  }
-}
-
-async function speakTextIntoCall(text) {
-  const settings = getSettings();
-  console.log('[WhatsApp Call] Speaking into call:', text);
-  if (deps.synthesizeSpeechToFile) {
-    let audioPath = null;
-    try {
-      audioPath = await deps.synthesizeSpeechToFile(text, settings.voiceName || '');
-      console.log('[WhatsApp Call] Synthesized file:', audioPath || 'null');
-      if (audioPath && fs.existsSync(audioPath)) {
-        const { stdout } = await runWhatsAppPython(['--mode', 'speak_wav', '--wav', audioPath], 45000);
-        const res = JSON.parse(String(stdout || '{}').trim() || '{}');
-        console.log('[WhatsApp Call] Playback result:', res);
-        if (res.ok) return { ok: true, usedVirtualCable: Array.isArray(res.vcables) && res.vcables.length > 0 };
-      }
-    } catch (err) {
-      console.warn('[WhatsApp Call] Audio speak error:', err?.message || err);
-    } finally {
-      if (audioPath) {
-        try { fs.unlinkSync(audioPath); } catch {}
-      }
-    }
-  }
-  if (deps.speakFallback) {
-    const ok = await deps.speakFallback(text, settings.voiceName || '').catch(() => false);
-    console.log('[WhatsApp Call] Fallback speaker result:', ok);
-    return { ok: Boolean(ok), usedVirtualCable: false };
-  }
-  return { ok: false, usedVirtualCable: false };
-}
-
-async function listenForCallReply(timeoutSec = 7.5) {
-  try {
-    const { stdout } = await runWhatsAppPython(
-      ['--mode', 'listen_reply', '--timeout', String(timeoutSec)],
-      Math.round((timeoutSec + 10) * 1000)
-    );
-    const parsed = JSON.parse(String(stdout || '{}').trim() || '{}');
-    if (parsed.transcript) {
-      return { heard: true, transcript: parsed.transcript };
-    }
-    if (parsed.heard && parsed.audioBase64 && deps.transcribeAudioWithGemini) {
-      const tx = await deps.transcribeAudioWithGemini(parsed.audioBase64, 'audio/wav').catch(() => '');
-      return { heard: Boolean(tx), transcript: String(tx || '').trim() };
-    }
-    return { heard: Boolean(parsed.heard), transcript: '' };
-  } catch {
-    return { heard: false, transcript: '' };
-  }
-}
-
 export async function hangUpWhatsAppCall(targetHint = '') {
-  const uia = await runWhatsAppUia('find_end_call', targetHint);
-  const classified = classifyWhatsAppCallState(uia);
-  if (classified.endBtn) {
-    await runSigmaPointer({
-      op: 'move',
-      x: classified.endBtn.x,
-      y: classified.endBtn.y,
-      label: 'Ending call',
-      ripple: true,
-      autoHideMs: 1800
-    }).catch(() => {});
-    await runFreefallInput({ action: 'click', x: classified.endBtn.x, y: classified.endBtn.y, restore_cursor: true });
-    return { ok: true, ended: true };
-  }
-  if (Array.isArray(uia.callWinBounds) && uia.callWinBounds.length === 4) {
-    const [cl, ct, cr, cb] = uia.callWinBounds;
-    if (cr - cl > 180 && cb - ct > 180) {
-      const px = Math.round((cl + cr) / 2);
-      const py = Math.round(cb - 44);
-      await runSigmaPointer({ op: 'move', x: px, y: py, label: 'Ending call', ripple: true, autoHideMs: 1600 }).catch(() => {});
-      await runFreefallInput({ action: 'click', x: px, y: py, restore_cursor: true });
-      return { ok: true, ended: true };
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const uia = await runWhatsAppUia('find_end_call', targetHint);
+    const classified = classifyWhatsAppCallState(uia);
+    if (classified.status === 'idle' || classified.status === 'closed' || classified.status === 'ended') {
+      return { ok: true, ended: true, attempts: attempt - 1 };
+    }
+    if (classified.endBtn) {
+      await runSigmaPointer({
+        op: 'move',
+        x: classified.endBtn.x,
+        y: classified.endBtn.y,
+        label: 'Ending call',
+        ripple: true,
+        autoHideMs: 1400
+      }).catch(() => {});
+      await runFreefallInput({ action: 'click', x: classified.endBtn.x, y: classified.endBtn.y, restore_cursor: true });
+    } else if (Array.isArray(uia.callWinBounds) && uia.callWinBounds.length === 4) {
+      const [cl, ct, cr, cb] = uia.callWinBounds;
+      if (cr - cl > 180 && cb - ct > 180) {
+        await runFreefallInput({ action: 'click', x: Math.round((cl + cr) / 2), y: Math.round(cb - 44), restore_cursor: true });
+      }
+    }
+    await new Promise((r) => setTimeout(r, 650));
+    const checkAfter = classifyWhatsAppCallState(await runWhatsAppUia('verify_hangup', targetHint));
+    if (checkAfter.status === 'idle' || checkAfter.status === 'closed' || checkAfter.status === 'ended' || !checkAfter.endBtn) {
+      return { ok: true, ended: true, attempts: attempt };
     }
   }
-  return { ok: false, ended: false };
+  return { ok: false, ended: false, attempts: 2 };
 }
 
 export async function handleWhatsAppCallControl(action) {
@@ -409,11 +504,160 @@ export async function handleWhatsAppCallControl(action) {
     await runFreefallInput({ action: 'click', x: state.declineBtn.x, y: state.declineBtn.y, restore_cursor: true });
     return { ok: true, reply: 'Declined the incoming WhatsApp call.' };
   }
-  if (action === 'end' && state.endBtn) {
-    await runFreefallInput({ action: 'click', x: state.endBtn.x, y: state.endBtn.y, restore_cursor: true });
-    return { ok: true, reply: 'Ended the WhatsApp call.' };
+  if (action === 'end') {
+    const endRes = await hangUpWhatsAppCall();
+    return endRes.ended
+      ? { ok: true, reply: 'Ended the WhatsApp call.' }
+      : { ok: false, reply: 'Could not find End Call button on WhatsApp.' };
   }
   return { ok: false, reply: `No active WhatsApp ${action} button was found on screen.` };
+}
+
+async function runActiveConversationSession({
+  daemon,
+  displayName,
+  userName,
+  relayMessage,
+  greetingAudioFile,
+  askPromptFile,
+  closingByeFile,
+  timeline,
+  isIncoming = false
+}) {
+  const abortCtrl = new AbortController();
+  let callState = 'answered';
+  let callerHungUp = false;
+  let sigmaHungUp = false;
+  const callerReplies = [];
+  const tempFiles = [];
+
+  // Background hangup watcher: detects if caller cuts first, stopping audio + Gemini immediately!
+  const endWatcher = setInterval(async () => {
+    try {
+      const st = classifyWhatsAppCallState(await runWhatsAppUia('watch_end', displayName));
+      if (st.status === 'ended' || st.status === 'idle' || st.status === 'closed') {
+        callerHungUp = true;
+        callState = 'ended';
+        daemon.stopAudio();
+        abortCtrl.abort();
+      }
+    } catch {}
+  }, 650);
+  endWatcher.unref?.();
+
+  const playStep = async (wavPath, allowBargeIn = true) => {
+    if (callerHungUp || !wavPath) return { stopped: true };
+    callState = 'talking';
+    if (!timeline.firstVoiceAt) {
+      timeline.firstVoiceAt = Date.now();
+      timeline.pickupToVoiceMs = timeline.firstVoiceAt - timeline.answeredAt;
+    }
+    return daemon.sendAndWait({ op: 'play', wav: wavPath, allow_barge_in: allowBargeIn }, 'play_done');
+  };
+
+  const listenOneTurn = async () => {
+    if (callerHungUp) return { heard: false, text: '' };
+    callState = 'listening';
+    let lastPartialTx = '';
+    const listenRes = await daemon.sendAndWait(
+      { op: 'listen_stream', max_wait_s: 10.0, silence_ms: 700 },
+      'listen_done',
+      {
+        timeoutMs: 22000,
+        onEvent: async (ev) => {
+          if (ev.event === 'speech_start' && !timeline.replyStartAt) {
+            timeline.replyStartAt = Date.now();
+          }
+          if (ev.event === 'partial_audio' && ev.audioBase64 && deps.transcribeAudioWithGemini && !callerHungUp) {
+            const p = await deps.transcribeAudioWithGemini(ev.audioBase64, 'audio/wav').catch(() => '');
+            if (p) {
+              lastPartialTx = String(p).trim();
+              console.log('[WhatsApp Call] Streaming partial:', lastPartialTx);
+            }
+          }
+        }
+      }
+    );
+    if (callerHungUp || listenRes.stopped || !listenRes.heard) {
+      return { heard: false, text: '' };
+    }
+    timeline.replyEndAt = Date.now();
+    let finalText = lastPartialTx;
+    if (listenRes.audioBase64 && deps.transcribeAudioWithGemini) {
+      const tx = await deps.transcribeAudioWithGemini(listenRes.audioBase64, 'audio/wav').catch(() => '');
+      if (tx && String(tx).trim()) finalText = String(tx).trim();
+    }
+    return { heard: Boolean(finalText), text: finalText };
+  };
+
+  try {
+    // 1. Speak pre-cached greeting + message (<500ms after answer!)
+    const gPlay = await playStep(greetingAudioFile, true);
+    if (!callerHungUp && gPlay.barge_in) {
+      // Caller interrupted mid-message: pause immediately, listen to them, then continue cleanly!
+      const inter = await listenOneTurn();
+      if (inter.heard && !callerHungUp) {
+        callerReplies.push(inter.text);
+        if (isClosingPhrase(inter.text)) {
+          await playStep(closingByeFile, false);
+          sigmaHungUp = (await hangUpWhatsAppCall(displayName)).ended;
+          timeline.endedAt = Date.now();
+          return { callState: 'ended', callerHungUp, sigmaHungUp, callerReplies, aborted: false };
+        }
+        if (isQuestionPhrase(inter.text)) {
+          const ans = await answerCallerQuestionTruthfully({ callerQuestion: inter.text, relayMessage, userName, signal: abortCtrl.signal });
+          const ansWav = await synthesizeToCache(ans, getSettings().voiceName);
+          if (ansWav) { tempFiles.push(ansWav); await playStep(ansWav, false); }
+        }
+      }
+    }
+    timeline.messageDoneAt = Date.now();
+
+    // 2. Ask for reply if outbound (inbound greeting already says "Neenga sollunga...")
+    if (!isIncoming && !callerHungUp && askPromptFile) {
+      await playStep(askPromptFile, true);
+    }
+
+    // 3. Up to 2 conversational turns (question answering + closing bye detection + 10s silence cut)
+    for (let turn = 0; turn < 2 && !callerHungUp; turn++) {
+      const reply = await listenOneTurn();
+      if (callerHungUp) break;
+      if (!reply.heard) {
+        // 10s silence -> polite bye & hang up
+        await playStep(closingByeFile, false);
+        break;
+      }
+      callerReplies.push(reply.text);
+      if (isClosingPhrase(reply.text)) {
+        await playStep(closingByeFile, false);
+        break;
+      }
+      if (isQuestionPhrase(reply.text) && turn === 0) {
+        const ans = await answerCallerQuestionTruthfully({ callerQuestion: reply.text, relayMessage, userName, signal: abortCtrl.signal });
+        const ansWav = await synthesizeToCache(ans, getSettings().voiceName);
+        if (ansWav && !callerHungUp) {
+          tempFiles.push(ansWav);
+          await playStep(ansWav, true);
+        }
+        continue;
+      }
+      await playStep(closingByeFile, false);
+      break;
+    }
+
+    if (!callerHungUp) {
+      const hangRes = await hangUpWhatsAppCall(displayName);
+      sigmaHungUp = hangRes.ended;
+    }
+    timeline.endedAt = Date.now();
+    callState = 'ended';
+    return { callState, callerHungUp, sigmaHungUp, callerReplies };
+  } finally {
+    clearInterval(endWatcher);
+    for (const f of tempFiles) {
+      try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+    }
+  }
 }
 
 export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobile = false, taskId = null } = {}) {
@@ -437,133 +681,270 @@ export async function executeWhatsAppAiCall({ toQuery, relayMessage = '', isMobi
     };
   }
 
-  // Step 1: Open chat and click Voice Call button
-  if (taskId) updateTask(taskId, { status: 'Working', progress: 22, currentAction: `Opening WhatsApp & calling ${displayName}...` });
-  const waWin = await openContactChatInWhatsApp(searchQuery, displayName);
-  const callClick = await clickVoiceCallButton(waWin, displayName);
-  if (!callClick.clicked) {
-    return {
-      reply: `Opened ${displayName}'s WhatsApp chat, but could not locate the Voice Call button automatically, ${settings.userName}.`,
-      action: 'whatsapp_call_button_miss',
-      verified: false
-    };
-  }
+  const timeline = {
+    recipient: displayName,
+    message: relayMessage,
+    callStartAt: Date.now(),
+    ringingAt: 0,
+    answeredAt: 0,
+    firstVoiceAt: 0,
+    pickupToVoiceMs: null,
+    messageDoneAt: 0,
+    replyStartAt: 0,
+    replyEndAt: 0,
+    endedAt: 0
+  };
 
-  // Step 2: Wait for recipient to answer (UIA + active-window OCR dual monitoring)
-  if (taskId) updateTask(taskId, { status: 'Working', progress: 45, currentAction: `Ringing ${displayName} on WhatsApp...` });
-  let connected = false;
-  let endReason = '';
-  const ringStartedAt = Date.now();
-  let sawRingingUi = false;
-  let quietActiveUiStreak = 0;
+  // STEP 1: Pre-warm daemon & pre-generate ALL TTS audio files BEFORE placing the call!
+  if (taskId) updateTask(taskId, { status: 'Working', progress: 15, currentAction: `Preparing voice cache & calling ${displayName}...` });
+  const daemon = new WhatsAppCallDaemon();
+  const spokenMsg = buildRelaySpeech({ displayName, userName: settings.userName, relayMessage });
+  const askPrompt = `Neenga enna sollanum-nu sollunga, naan ${settings.userName || 'Sivakumar'} kitta solliduren.`;
+  const byeText = `Sari, ${settings.userName || 'Sivakumar'} kitta solliduren. Bye!`;
 
-  while (Date.now() - ringStartedAt < 42000) {
-    await new Promise((r) => setTimeout(r, 850));
-    const [uia, screenCtx] = await Promise.all([
-      runWhatsAppUia('poll_call', displayName),
-      captureScreenContext({ scope: 'full', includeOcr: true }).catch(() => null)
-    ]);
-    const ocrText = String(screenCtx?.ocrText || '');
-    const st = classifyWhatsAppCallState(uia, ocrText);
-    console.log('[WhatsApp Call] Poll:', {
-      status: st.status,
-      timer: st.timer || '',
-      hasControls: st.hasCallUiControls,
-      callWinBounds: uia.callWinBounds,
-      texts: st.texts.slice(0, 6),
-      ocr: ocrText.replace(/\s+/g, ' ').trim().slice(0, 90)
-    });
+  const [, greetingFile, askPromptFile, closingByeFile] = await Promise.all([
+    daemon.start(),
+    synthesizeToCache(spokenMsg, settings.voiceName),
+    synthesizeToCache(askPrompt, settings.voiceName),
+    synthesizeToCache(byeText, settings.voiceName)
+  ]);
 
-    if (st.status === 'connected' && (sawRingingUi || st.hasCallUiControls || Boolean(uia.callWinBounds))) {
-      connected = true;
-      break;
+  const cleanupAssets = () => {
+    daemon.close();
+    for (const f of [greetingFile, askPromptFile, closingByeFile]) {
+      try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {}
     }
-    if (st.status === 'ringing') {
-      sawRingingUi = true;
-      quietActiveUiStreak = 0;
-      continue;
+  };
+
+  try {
+    // STEP 2: Dial (dialing -> ringing -> answered)
+    const waWin = await openContactChatInWhatsApp(searchQuery, displayName);
+    const callClick = await clickVoiceCallButton(waWin, displayName);
+    if (!callClick.clicked) {
+      cleanupAssets();
+      return {
+        reply: `${displayName} chat open pannen, aana Voice Call button kidaikala machan.`,
+        action: 'whatsapp_call_button_miss',
+        verified: false
+      };
     }
-    if (st.status === 'ended') {
-      endReason = 'Call was declined or unanswered.';
-      break;
-    }
-    if (st.status === 'active_call_ui') {
-      if (sawRingingUi) {
+
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 40, currentAction: `Ringing ${displayName} on WhatsApp...` });
+    let connected = false;
+    let endReason = '';
+    let sawRingingUi = false;
+    let quietActiveUiStreak = 0;
+    const ringStart = Date.now();
+
+    while (Date.now() - ringStart < 42000) {
+      const [uia, ringAcoustic] = await Promise.all([
+        runWhatsAppUia('poll_call', displayName),
+        sawRingingUi ? daemon.sendAndWait({ op: 'ring_listen', timeout: 0.38 }, 'ring_listen_done', { timeoutMs: 900 }) : Promise.resolve({ heard_hello: false })
+      ]);
+      const st = classifyWhatsAppCallState(uia);
+      if (st.status === 'ringing' && !timeline.ringingAt) {
+        timeline.ringingAt = Date.now();
+      }
+      if (st.status === 'connected') {
+        connected = true;
+        timeline.answeredAt = Date.now();
+        break;
+      }
+      if (sawRingingUi && ringAcoustic?.heard_hello && st.hasCallUiControls) {
+        // Acoustic "hello" onset right on ringing -> check one instant UIA verify or mark connected!
+        connected = true;
+        timeline.answeredAt = Date.now();
+        break;
+      }
+      if (st.status === 'ended') {
+        endReason = 'Call declined or missed.';
+        break;
+      }
+      if (st.status === 'ringing') {
+        sawRingingUi = true;
+        quietActiveUiStreak = 0;
+      } else if (st.status === 'active_call_ui' && sawRingingUi) {
         quietActiveUiStreak += 1;
         if (quietActiveUiStreak >= 2) {
           connected = true;
+          timeline.answeredAt = Date.now();
           break;
         }
+      } else if (sawRingingUi && st.status === 'idle') {
+        endReason = 'Call window closed before answering.';
+        break;
       }
-      continue;
+      await new Promise((r) => setTimeout(r, 220));
     }
-    if (sawRingingUi && st.status === 'idle') {
-      endReason = 'Call window closed before answering.';
+
+    if (!connected) {
+      await hangUpWhatsAppCall(displayName).catch(() => {});
+      timeline.endedAt = Date.now();
+      const missReport = {
+        ...timeline,
+        attended: false,
+        messageDelivered: false,
+        callerReply: '',
+        autoHungUp: true,
+        reason: endReason || 'No answer'
+      };
+      saveLastCallReport(missReport);
+      return {
+        reply: `${displayName} call attend pannala machan (${endReason || 'no answer'}). Timing log saved.`,
+        action: 'whatsapp_call_no_answer',
+        report: missReport,
+        verified: false
+      };
+    }
+
+    // STEP 3: Active conversation immediately (<500ms) with pre-cached audio + streaming listen + auto hangup!
+    if (taskId) updateTask(taskId, { status: 'Working', progress: 72, currentAction: `Talking to ${displayName}...` });
+    const conv = await runActiveConversationSession({
+      daemon,
+      displayName,
+      userName: settings.userName,
+      relayMessage,
+      greetingAudioFile: greetingFile,
+      askPromptFile,
+      closingByeFile,
+      timeline,
+      isIncoming: false
+    });
+
+    const fullReply = conv.callerReplies.join(' | ');
+    const delaySec = timeline.pickupToVoiceMs !== null ? (timeline.pickupToVoiceMs / 1000).toFixed(2) : 'N/A';
+    const report = {
+      ...timeline,
+      attended: true,
+      messageDelivered: Boolean(timeline.firstVoiceAt),
+      callerReply: fullReply,
+      pickupDelaySec: delaySec,
+      autoHungUp: conv.sigmaHungUp,
+      callerHungUpFirst: conv.callerHungUp
+    };
+    saveLastCallReport(report);
+
+    const summary = [
+      `Call Report (${displayName}):`,
+      `• Attend: Yes | Pickup->Voice delay: ${delaySec}s | Auto-cut: ${conv.sigmaHungUp ? 'Yes' : conv.callerHungUp ? 'Caller cut first' : 'No'}`,
+      `• Message: "${relayMessage || spokenMsg}"`,
+      `• ${displayName} Reply: ${fullReply ? `"${fullReply}"` : '(no reply spoken)'}`
+    ].join('\n');
+
+    if (taskId) completeTask(taskId, { reply: summary, verified: true, currentAction: 'Call completed' });
+    return {
+      reply: summary,
+      action: 'whatsapp_call_relayed',
+      report,
+      verified: true
+    };
+  } finally {
+    cleanupAssets();
+  }
+}
+
+async function handleIncomingAutoAttend(st) {
+  const settings = getSettings();
+  const caller = st.caller || 'Unknown caller';
+  const gate = shouldAutoAttendIncomingCall({ settings, caller, isVideo: st.isVideoCall });
+
+  if (!gate.attend) {
+    if (gate.reason === 'video_call_ignored') {
+      const vMsg = `WhatsApp Video call from ${caller} (auto-attend skipped).`;
+      if (settings.ttsEnabled && deps.speakFallback) deps.speakFallback(vMsg, settings.voiceName).catch(() => {});
+    }
+    return;
+  }
+
+  // Wait 2 rings / 4 seconds so Sivakumar can answer or cut first!
+  await new Promise((r) => setTimeout(r, 4000));
+  let uia = await runWhatsAppUia('auto_attend_check');
+  let cur = classifyWhatsAppCallState(uia);
+  if (cur.status !== 'incoming') return; // User already answered or declined!
+
+  // Answer via UIA button (never hardcoded pixel coordinates) + verify timer + 1 retry
+  let answered = false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (cur.acceptBtn) {
+      await runFreefallInput({ action: 'click', x: cur.acceptBtn.x, y: cur.acceptBtn.y, restore_cursor: true });
+    }
+    await new Promise((r) => setTimeout(r, 900));
+    cur = classifyWhatsAppCallState(await runWhatsAppUia('verify_answer'));
+    if (cur.status === 'connected' || (cur.hasCallUiControls && cur.status !== 'incoming')) {
+      answered = true;
       break;
     }
   }
-
-  if (!connected) {
-    await hangUpWhatsAppCall(displayName).catch(() => {});
-    return {
-      reply: `WhatsApp call to ${displayName} did not connect (${endReason || 'no answer within 42s'}), ${settings.userName}.`,
-      action: 'whatsapp_call_no_answer',
-      verified: false
-    };
-  }
-
-  // Small settle delay so recipient audio channel opens cleanly
-  await new Promise((r) => setTimeout(r, 650));
-
-  // Step 3: Speak AI relay message directly into the call
-  const spokenMsg = buildRelaySpeech({
-    displayName,
-    userName: settings.userName,
-    relayMessage
-  });
-  if (taskId) updateTask(taskId, { status: 'Working', progress: 70, currentAction: `Speaking message to ${displayName}...` });
-  const speakRes = await speakTextIntoCall(spokenMsg);
-
-  // Step 4: Listen for recipient's reply
-  let replyText = '';
-  if (relayMessage) {
-    if (taskId) updateTask(taskId, { status: 'Working', progress: 85, currentAction: `Listening for ${displayName}'s reply...` });
-    const heard = await listenForCallReply(7.5);
-    replyText = heard.transcript || '';
-    if (heard.heard) {
-      await speakTextIntoCall('Very well, thank you.');
-      await new Promise((r) => setTimeout(r, 350));
+  if (!answered) {
+    if (settings.ttsEnabled && deps.speakFallback) {
+      deps.speakFallback('Enakku call attend panna mudiyala machan.', settings.voiceName).catch(() => {});
     }
+    return;
   }
 
-  // Step 5: End the call cleanly & report
-  if (taskId) updateTask(taskId, { status: 'Working', progress: 96, currentAction: 'Ending WhatsApp call...' });
-  await hangUpWhatsAppCall(displayName).catch(() => {});
-
-  const micHint =
-    !speakRes?.usedVirtualCable
-      ? ' Note: Install VB-Audio Virtual Cable (CABLE Input) or turn on Stereo Mix + set it as WhatsApp Microphone if the caller cannot hear speaker audio due to Windows echo cancellation.'
-      : '';
-  const summary = relayMessage
-    ? `Message relayed to ${displayName}, ${settings.userName}.${replyText ? ` ${displayName} replied: "${replyText}".` : ''}${micHint}`
-    : `Completed WhatsApp call with ${displayName}, ${settings.userName}.${micHint}`;
-
-  if (taskId) {
-    completeTask(taskId, { reply: summary, verified: true, currentAction: 'Message relayed' });
-  }
-  return {
-    reply: summary,
-    action: 'whatsapp_call_relayed',
-    verified: true
+  const timeline = {
+    recipient: caller,
+    direction: 'incoming',
+    callStartAt: Date.now(),
+    answeredAt: Date.now(),
+    firstVoiceAt: 0,
+    pickupToVoiceMs: null,
+    endedAt: 0
   };
+  const daemon = new WhatsAppCallDaemon();
+  const greetingText = buildAutoAttendGreeting({ userName: settings.userName });
+  const byeText = `Sari, ${settings.userName || 'Sivakumar'} kitta solliduren. Bye!`;
+  if (!preCachedAutoAttendWav || !fs.existsSync(preCachedAutoAttendWav)) {
+    preCachedAutoAttendWav = await synthesizeToCache(greetingText, settings.voiceName);
+  }
+  const byeFile = await synthesizeToCache(byeText, settings.voiceName);
+  await daemon.start();
+
+  try {
+    const conv = await runActiveConversationSession({
+      daemon,
+      displayName: caller,
+      userName: settings.userName,
+      relayMessage: '',
+      greetingAudioFile: preCachedAutoAttendWav,
+      askPromptFile: null,
+      closingByeFile: byeFile,
+      timeline,
+      isIncoming: true
+    });
+    const fullReply = conv.callerReplies.join(' | ');
+    const report = {
+      ...timeline,
+      attended: true,
+      callerReply: fullReply,
+      autoHungUp: conv.sigmaHungUp,
+      pickupDelaySec: timeline.pickupToVoiceMs !== null ? (timeline.pickupToVoiceMs / 1000).toFixed(2) : 'N/A'
+    };
+    saveLastCallReport(report);
+    const alertMsg = `${caller} call panninaanga: ${fullReply || 'edhum sollala'}`;
+    deps.broadcastEvent?.('whatsapp_screen', { caller, message: alertMsg, report, timestamp: Date.now() });
+    if (settings.ttsEnabled && deps.speakFallback) {
+      deps.speakFallback(alertMsg, settings.voiceName).catch(() => {});
+    }
+  } finally {
+    daemon.close();
+    try { if (byeFile && fs.existsSync(byeFile)) fs.unlinkSync(byeFile); } catch {}
+  }
 }
 
 export function startWhatsAppCallScreening() {
   if (screeningTimer) return true;
+  // Pre-warm Auto-Attend greeting WAV when enabled
+  const s = getSettings();
+  if ((s.sigmaAutoAttend || s.whatsappCallScreeningEnabled) && !preCachedAutoAttendWav) {
+    synthesizeToCache(buildAutoAttendGreeting({ userName: s.userName }), s.voiceName)
+      .then((f) => { preCachedAutoAttendWav = f; })
+      .catch(() => {});
+  }
   screeningTimer = setInterval(async () => {
     if (screeningPollBusy) return;
     const settings = getSettings();
-    if (!settings.whatsappCallScreeningEnabled) {
+    if (!settings.sigmaAutoAttend && !settings.whatsappCallScreeningEnabled) {
       stopWhatsAppCallScreening();
       return;
     }
@@ -573,30 +954,16 @@ export function startWhatsAppCallScreening() {
       const st = classifyWhatsAppCallState(uia);
       if (st.status === 'incoming') {
         const key = `${st.caller}`.toLowerCase();
-        if (key !== lastScreenedCallKey || Date.now() - lastScreenedAt > 18000) {
+        if (key !== lastScreenedCallKey || Date.now() - lastScreenedAt > 20000) {
           lastScreenedCallKey = key;
           lastScreenedAt = Date.now();
-          const msg = `Incoming WhatsApp call from ${st.caller}. Say "answer call" or "decline call".`;
-          deps.broadcastEvent?.('whatsapp_screen', {
-            caller: st.caller,
-            message: msg,
-            timestamp: Date.now()
-          });
-          taskEvents.emit('status', {
-            status: 'Working',
-            currentAction: msg,
-            activeCount: 1,
-            timestamp: Date.now()
-          });
-          if (settings.ttsEnabled && deps.speakFallback) {
-            deps.speakFallback(msg, settings.voiceName || '').catch(() => {});
-          }
+          await handleIncomingAutoAttend(st);
         }
       }
     } catch {} finally {
       screeningPollBusy = false;
     }
-  }, 1800);
+  }, 1500);
   screeningTimer.unref?.();
   return true;
 }
@@ -610,14 +977,15 @@ export function stopWhatsAppCallScreening() {
 }
 
 export function getWhatsAppScreeningStatus() {
+  const s = getSettings();
   return {
-    enabled: Boolean(getSettings().whatsappCallScreeningEnabled),
+    enabled: Boolean(s.sigmaAutoAttend ?? s.whatsappCallScreeningEnabled),
     running: Boolean(screeningTimer)
   };
 }
 
 export function setWhatsAppScreeningEnabled(enabled) {
-  updateSettings({ whatsappCallScreeningEnabled: Boolean(enabled) });
+  updateSettings({ sigmaAutoAttend: Boolean(enabled), whatsappCallScreeningEnabled: Boolean(enabled) });
   if (enabled) startWhatsAppCallScreening();
   else stopWhatsAppCallScreening();
   return getWhatsAppScreeningStatus();

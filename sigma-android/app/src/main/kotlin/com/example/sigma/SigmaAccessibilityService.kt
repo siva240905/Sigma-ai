@@ -194,6 +194,24 @@ class SigmaAccessibilityService : AccessibilityService() {
         return false
     }
 
+    fun swipeNodeUp(query: String): Boolean {
+        val rect = findNodeBoundsByText(query) ?: return false
+        val (w, h) = screenSize()
+        val xNorm = rect.centerX().toFloat() / w
+        val y1 = rect.centerY().toFloat() / h
+        val y2 = (y1 - 0.28f).coerceAtLeast(0.15f)
+        dispatchSwipe(xNorm, y1, xNorm, y2, 260L)
+        return true
+    }
+
+    fun isWhatsAppCallConnectedOnScreen(): Boolean {
+        val txt = readScreenText()
+        if (txt.isEmpty()) return false
+        val hasTimer = Regex("\\b0[0-2]:[0-5]\\d\\b").containsMatchIn(txt)
+        val hasIncoming = txt.contains("Incoming", ignoreCase = true) || txt.contains("Answer", ignoreCase = true)
+        return hasTimer && !hasIncoming
+    }
+
     fun readScreenText(): String {
         val root = rootInActiveWindow ?: return ""
         val lines = mutableListOf<String>()

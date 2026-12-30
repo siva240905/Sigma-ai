@@ -164,8 +164,19 @@
     </div>
 
     <div class="card">
+      <h2>5. Sigma Auto Attend (WhatsApp Calls)</h2>
+      <div class="sub">When ON: waits 2 rings (4s) for incoming WhatsApp voice calls from saved contacts only (never attends unknown numbers or video calls), clicks Answer, greets immediately, listens, cuts cleanly, and saves report.</div>
+      <div class="row">
+        <label style="margin:0;color:var(--text)"><input id="autoAttend" type="checkbox" /> Enable Sigma Auto Attend</label>
+        <button class="primary" onclick="saveAutoAttend()">Save Auto Attend</button>
+        <span id="autoAttendStatus" class="status"></span>
+      </div>
+      <pre id="lastCallReport" style="max-height:160px;overflow-y:auto">No WhatsApp call report yet.</pre>
+    </div>
+
+    <div class="card">
       <div class="row" style="justify-content:space-between">
-        <h2>5. Recent Notifications</h2>
+        <h2>6. Recent Notifications</h2>
         <button onclick="loadAll()">Refresh</button>
       </div>
       <div id="recentList" class="list"></div>
@@ -204,6 +215,10 @@
       document.getElementById('tgUserId').value = s.telegramUserId || '';
       const tg = s.telegramBot || {};
       window.__tgWasEnabled = Boolean(s.telegramBotEnabled);
+      document.getElementById('autoAttend').checked = Boolean(s.sigmaAutoAttend);
+      document.getElementById('lastCallReport').textContent = s.lastWhatsAppCallReport
+        ? JSON.stringify(s.lastWhatsAppCallReport, null, 2)
+        : 'No WhatsApp call report yet.';
       document.getElementById('tgStatus').textContent = tg.running
         ? ('Polling ON ' + (tg.botUsername || '') + (tg.lastError ? ' | ' + tg.lastError : ''))
         : (tg.lastError || (tg.enabled ? 'Stopped' : 'OFF (tick Enable Telegram Bot & Save)'));
@@ -296,6 +311,19 @@
       const res = await fetch('/api/telegram/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const out = await res.json();
       document.getElementById('tgStatus').textContent = out.message || out.error || 'Done';
+    }
+
+    async function saveAutoAttend() {
+      const enabled = document.getElementById('autoAttend').checked;
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sigmaAutoAttend: enabled })
+      });
+      document.getElementById('autoAttendStatus').textContent = res.ok
+        ? (enabled ? 'Sigma Auto Attend ON!' : 'Sigma Auto Attend OFF')
+        : 'Failed to save';
+      await loadAll();
     }
 
     loadAll();
