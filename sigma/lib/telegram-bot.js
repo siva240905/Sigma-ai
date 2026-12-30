@@ -152,13 +152,8 @@ export function formatTelegramReply({ reply = '', transcript = '', isError = fal
     const textReply = transcript ? `🎙 "${transcript}"\n❌ ${errBody}` : `❌ ${errBody}`;
     return { textReply, voiceReply: cleanTtsText(errBody) };
   }
-  const hasDone = /^(?:முடிஞ்சிடுச்சு|mudinjiduchu|done)\b/i.test(cleanReply);
-  const doneLine = cleanReply
-    ? hasDone
-      ? cleanReply
-      : `முடிஞ்சிடுச்சு bro! ${cleanReply}`
-    : 'முடிஞ்சிடுச்சு bro!';
-  const textReply = transcript ? `🎙 "${transcript}"\n✅ ${doneLine}` : `✅ ${doneLine}`;
+  const doneLine = cleanReply || 'Done.';
+  const textReply = transcript ? `🎙 "${transcript}"\n${doneLine}` : doneLine;
   return {
     textReply,
     voiceReply: cleanTtsText(doneLine)
@@ -191,7 +186,7 @@ export async function sendTelegramResponse({
   if (!token || !chatId) return { ok: false, error: 'Missing token or chatId' };
   const msgPayload = {
     chat_id: chatId,
-    text: String(text || 'முடிஞ்சிடுச்சு bro!').slice(0, 4000)
+    text: String(text || 'Done.').slice(0, 4000)
   };
   if (replyToMessageId) msgPayload.reply_to_message_id = replyToMessageId;
 

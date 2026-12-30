@@ -390,7 +390,7 @@ export async function runComputerUseLoop({
         recordLog(`verified chat="${chatTarget}" open in header!`);
         return {
           ok: true,
-          reply: `முடிஞ்சிடுச்சு bro! WhatsApp முன்னாடி கொண்டு வந்து "${chatTarget}" chat exact-ஆ open பண்ணிட்டேன்.`,
+          reply: `WhatsApp முன்னாடி கொண்டு வந்து "${chatTarget}" chat exact-ஆ open பண்ணிட்டேன்.`,
           action: 'agent_whatsapp_chat_open',
           target: chatTarget,
           steps: logs,
@@ -447,7 +447,7 @@ export async function runComputerUseLoop({
           recordLog(`Chrome navigated to result page: "${uia.windowTitle}"`);
           return {
             ok: true,
-            reply: `முடிஞ்சிடுச்சு bro! Chrome-ல "${searchQuery}" search பண்ணி first result ("${uia.windowTitle}") open பண்ணிட்டேன்.`,
+            reply: `Chrome-ல "${searchQuery}" search பண்ணி first result ("${uia.windowTitle}") open பண்ணிட்டேன்.`,
             action: 'agent_chrome_first_result',
             steps: logs,
             visionCalls,
@@ -503,8 +503,8 @@ export async function runComputerUseLoop({
           return {
             ok: true,
             reply: stepJson.reason
-              ? `முடிஞ்சிடுச்சு bro! ${stepJson.reason}`
-              : 'முடிஞ்சிடுச்சு bro! கேட்ட வேலையை complete பண்ணிட்டேன்.',
+              ? String(stepJson.reason)
+              : 'கேட்ட வேலையை complete பண்ணிட்டேன்.',
             action: 'agent_vision_done',
             steps: logs,
             visionCalls,
