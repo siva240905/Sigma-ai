@@ -91,7 +91,7 @@
     <div class="card">
       <h2>1. Phone &rarr; Laptop Bridge</h2>
       <div>
-        <label>Laptop Notify Endpoint (put this in Sigma Phone App or MacroDroid)</label>
+        <label>Laptop Notify Endpoint (put this in Sigma Phone App)</label>
         <div class="row">
           <input id="notifyUrl" type="text" readonly />
           <button onclick="copyField('notifyUrl')">Copy URL</button>
@@ -116,13 +116,7 @@
     </div>
 
     <div class="card">
-      <h2>2. MacroDroid HTTP Request Example</h2>
-      <div class="sub">Method: <b>POST</b> | Content-Type: <b>application/json</b></div>
-      <pre id="macroExample"></pre>
-    </div>
-
-    <div class="card">
-      <h2>3. Gmail IMAP Monitor (Every 2 mins &bull; Read-Only)</h2>
+      <h2>2. Gmail IMAP Monitor (Every 2 mins &bull; Read-Only)</h2>
       <div class="sub">Use a 16-letter Google <b>App Password</b> only (never your normal Gmail password). Promo mails stay silent; important mails show on Pill &amp; speak (OTP digits hidden). Never replies/sends/deletes.</div>
       <div class="row">
         <label style="margin:0;color:var(--text)"><input id="gmailEnabled" type="checkbox" /> Enable Gmail Monitor (2 min)</label>
@@ -143,7 +137,7 @@
     </div>
 
     <div class="card">
-      <h2>4. Telegram Bot Mode (Free &bull; Long-Polling)</h2>
+      <h2>3. Telegram Bot Mode (Free &bull; Long-Polling)</h2>
       <div class="sub">No webhook, no tunnel, no VPN. Only your allowed Telegram User ID is processed; messages older than 2 minutes while laptop was off are skipped. Replies with Text + Tamil Voice Note. Send <b>"Hi Sigma Activate"</b> anytime to wake your laptop Pill remotely.</div>
       <div class="row">
         <label style="margin:0;color:var(--text)"><input id="tgEnabled" type="checkbox" /> Enable Telegram Bot</label>
@@ -164,7 +158,7 @@
     </div>
 
     <div class="card">
-      <h2>5. Sigma Auto Attend (WhatsApp Calls)</h2>
+      <h2>4. Sigma Auto Attend (WhatsApp Calls)</h2>
       <div class="sub">When ON: waits 2 rings (4s) for incoming WhatsApp voice calls from saved contacts only (never attends unknown numbers or video calls), clicks Answer, greets immediately, listens, cuts cleanly, and saves report.</div>
       <div class="row">
         <label style="margin:0;color:var(--text)"><input id="autoAttend" type="checkbox" /> Enable Sigma Auto Attend</label>
@@ -176,7 +170,7 @@
 
     <div class="card">
       <div class="row" style="justify-content:space-between">
-        <h2>6. Recent Notifications</h2>
+        <h2>5. Recent Notifications</h2>
         <button onclick="loadAll()">Refresh</button>
       </div>
       <div id="recentList" class="list"></div>
@@ -189,15 +183,6 @@
       if (!el) return;
       navigator.clipboard?.writeText(el.value || '');
       document.getElementById('testStatus').textContent = 'Copied!';
-    }
-
-    function updateMacroExample(url, secret) {
-      document.getElementById('macroExample').textContent = JSON.stringify({
-        app: '{not_app_name}',
-        title: '{not_title}',
-        text: '{notification}',
-        secret: secret || '<your-secret>'
-      }, null, 2) + '\n\nPOST URL: ' + (url || 'http://<LAPTOP_IP>:4242/api/notify');
     }
 
     async function loadAll() {
@@ -222,7 +207,6 @@
       document.getElementById('tgStatus').textContent = tg.running
         ? ('Polling ON ' + (tg.botUsername || '') + (tg.lastError ? ' | ' + tg.lastError : ''))
         : (tg.lastError || (tg.enabled ? 'Stopped' : 'OFF (tick Enable Telegram Bot & Save)'));
-      updateMacroExample(s.notifyUrl, s.notifySecret);
 
       const sumRes = await fetch('/api/notifications/summary');
       const sum = await sumRes.json();
