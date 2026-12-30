@@ -77,6 +77,7 @@ import {
   switchConversationSession
 } from './context-engine.js';
 import { getNotificationSummary } from './notifications.js';
+import { runComputerUseLoop } from './computer-agent.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -2737,6 +2738,87 @@ async function executeAssistantCommand(rawInput, context = {}) {
         continueListening: keepOpen,
         foreground: Boolean(opened?.foreground),
         verified: Boolean(opened)
+      };
+    }
+
+    // Fast path + Computer-Use Agent for Chrome Search / First Result
+    const chromeFirstResultRx = /\b(?:first\s+(?:result|link)|1st\s+result|mudhal\s+result)\b/i;
+    const chromeSearchMatch =
+      cleanTrimSearch(input) ||
+      null;
+    function cleanTrimSearch(raw) {
+      const s = String(raw || '').trim();
+      let m = s.match(/(?:open\s+)?chrome(?:\s+(?:open\s+panni|and|la|-la))?\s+(.+?)\s+search(?:\s+pannu)?(?:\s*,?\s*(?:open\s+)?(?:first|1st)\s+(?:result|link)(?:\s+open\s+pannu)?)?$/i);
+      if (m) return m[1].trim();
+      m = s.match(/(?:in\s+chrome\s+)?search(?:\s+for)?\s+(.+?)(?:\s+in\s+chrome|\s+on\s+chrome)(?:\s*,?\s*(?:and\s+)?(?:open\s+)?(?:first|1st)\s+(?:result|link))?$/i);
+      if (m) return m[1].trim();
+      m = s.match(/chrome(?:-la|\s+la|\s+open\s+panni)\s+search\s+(.+?)(?:\s*,?\s*(?:first|1st)\s+(?:result|link)(?:\s+open\s+pannu)?)?$/i);
+      if (m) return m[1].trim();
+      return '';
+    }
+    if (chromeSearchMatch && !/\byoutube\b/i.test(chromeSearchMatch)) {
+      const cleanQuery = chromeSearchMatch
+        .replace(/^(?:for|about)\s+/i, '')
+        .replace(/\s*,?\s*(?:open\s+)?(?:first|1st|mudhal)\s+(?:result|link).*$/i, '')
+        .trim();
+      if (cleanQuery) {
+        const wantsFirst = chromeFirstResultRx.test(input);
+        const agentRes = await runComputerUseLoop({
+          goal: input,
+          appHint: 'chrome',
+          searchQuery: cleanQuery,
+          openFirstResult: wantsFirst,
+          confirmed: Boolean(context?.confirmed),
+          taskId,
+          launchAppFn: resolveAndOpenApp,
+          openUrlFn: openSafeUrl
+        });
+        appendHistory({ input, action: agentRes.action, ok: Boolean(agentRes.ok) });
+        return {
+          ...agentRes,
+          continueListening: keepOpen && !agentRes.pendingConfirmation
+        };
+      }
+    }
+
+    // Computer-Use Agent: WhatsApp open + exact chat open ("WhatsApp open panni Varun chat open pannu")
+    const waChatMatch =
+      input.match(/whatsapp(?:-la|\s+la|\s+open\s+panni|\s+open\s+and|\s+and|\s*,)?\s+(?:open\s+)?([a-z0-9 ._'-]{2,40}?)\s+chat(?:\s+(?:open(?:\s+pannu)?|thira))?$/i) ||
+      input.match(/(?:open|show)\s+([a-z0-9 ._'-]{2,40}?)\s+chat\s+(?:in|on)\s+whatsapp/i);
+    if (waChatMatch && waChatMatch[1]) {
+      const chatName = waChatMatch[1].replace(/^(?:the|my)\s+/i, '').trim();
+      if (chatName) {
+        const agentRes = await runComputerUseLoop({
+          goal: input,
+          appHint: 'whatsapp',
+          chatTarget: chatName,
+          confirmed: Boolean(context?.confirmed),
+          taskId,
+          launchAppFn: resolveAndOpenApp,
+          openUrlFn: openSafeUrl
+        });
+        appendHistory({ input, action: agentRes.action, ok: Boolean(agentRes.ok) });
+        return {
+          ...agentRes,
+          continueListening: keepOpen && !agentRes.pendingConfirmation
+        };
+      }
+    }
+
+    // Explicit Computer-Use Agent prefix ("agent <goal>" / "screen agent <goal>")
+    const explicitAgentMatch = input.match(/^(?:screen\s+)?agent[:\s]+(.+)$/i);
+    if (explicitAgentMatch && explicitAgentMatch[1]) {
+      const agentRes = await runComputerUseLoop({
+        goal: explicitAgentMatch[1].trim(),
+        confirmed: Boolean(context?.confirmed),
+        taskId,
+        launchAppFn: resolveAndOpenApp,
+        openUrlFn: openSafeUrl
+      });
+      appendHistory({ input, action: agentRes.action, ok: Boolean(agentRes.ok) });
+      return {
+        ...agentRes,
+        continueListening: keepOpen && !agentRes.pendingConfirmation
       };
     }
   }

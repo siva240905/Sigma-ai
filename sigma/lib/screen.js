@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from './storage.js';
+import { resolvePythonExecutable } from './ultron-utils.js';
 
 const execFileAsync = promisify(execFile);
 const PY_CAPTURE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'screen_capture.py');
@@ -27,8 +28,9 @@ export async function captureScreenContext({ scope = 'full', includeOcr = true, 
   const tmpOcrPath = includeOcr ? path.join(os.tmpdir(), `sigma-ocr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`) : '';
 
   try {
+    const pythonExe = resolvePythonExecutable();
     const { stdout } = await execFileAsync(
-      'python',
+      pythonExe,
       [PY_CAPTURE_SCRIPT, safeScope, String(maxWidth), tmpOcrPath],
       { timeout: 12000, windowsHide: true, maxBuffer: 12 * 1024 * 1024 }
     );
