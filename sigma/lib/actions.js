@@ -351,9 +351,9 @@ export async function shellExecute(target, argumentList = []) {
   const psScript = [
     '$t = $env:SIGMA_EXEC_TARGET',
     "$rawArgs = $env:SIGMA_EXEC_ARGS",
-    "$argArr = @()",
-    "if ($rawArgs) { try { $argArr = @(ConvertFrom-Json $rawArgs) } catch { $argArr = @() } }",
-    'if ($argArr.Count -gt 0) { Start-Process -FilePath $t -ArgumentList $argArr -WindowStyle Normal } else { Start-Process -FilePath $t -WindowStyle Normal }'
+    "[string[]]$argArr = @()",
+    "if ($rawArgs) { try { $parsed = ConvertFrom-Json $rawArgs; $argArr = @($parsed | ForEach-Object { [string]$_ }) } catch { [string[]]$argArr = @() } }",
+    'if ($argArr.Length -gt 0) { Start-Process -FilePath $t -ArgumentList $argArr -WindowStyle Normal } else { Start-Process -FilePath $t -WindowStyle Normal }'
   ].join('; ');
 
   await execFileAsync(
