@@ -640,15 +640,18 @@ async function handleRequest(req, res) {
         runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
       }
       if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking')) {
+        const wasSpeaking = lastOrbTelemetry.state === 'speaking';
         stopWindowsSpeech();
-        lastOrbTelemetry.state = 'idle';
-        lastOrbTelemetry.transcript = '';
-        lastOrbTelemetry.detail = 'SIGMA';
-        lastOrbTelemetry.micLevel = 0;
-        lastOrbTelemetry.micBands = [];
-        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+        if (wasSpeaking || lastOrbTelemetry.state === 'thinking') {
+          lastOrbTelemetry.state = 'idle';
+          lastOrbTelemetry.transcript = '';
+          lastOrbTelemetry.detail = 'SIGMA';
+          lastOrbTelemetry.micLevel = 0;
+          lastOrbTelemetry.micBands = [];
+          runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+        }
         broadcastSseRole('orb', 'stop_command', { timestamp: Date.now(), reason: 'pill_click_off' });
-        return sendJson(res, 200, { ok: true, toggled: 'idle' });
+        return sendJson(res, 200, { ok: true, toggled: 'stop_or_submit' });
       }
       if (source === 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
         return sendJson(res, 200, { ok: true, alreadyActive: true });

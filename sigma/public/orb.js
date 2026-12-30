@@ -646,6 +646,12 @@ async function startGeminiMicSession(triggerSource = 'click') {
   }
   if (activeRecording) {
     if (triggerSource === 'pill_click' || triggerSource === 'click') {
+      const hasCapturedSpeech = Boolean(captureSpeechDetected || sessionInterimText || sessionFinalText || captureMaxPeak >= 0.015);
+      if (hasCapturedSpeech) {
+        conversationSessionActive = false;
+        stopRecorderCapture(false, 'user_pill_submit');
+        return true;
+      }
       deactivateConversationSession('user_pill_off');
       return true;
     }
@@ -778,24 +784,26 @@ async function startGeminiMicSession(triggerSource = 'click') {
           return;
         }
 
-        const speechThreshold = Math.max(0.012, noiseFloor * 2.1);
+        const speechThreshold = Math.max(0.015, noiseFloor * 2.35);
         if (rms >= speechThreshold) {
           speechFrames += 1;
-          silenceStartedAt = 0;
-          if (!captureSpeechDetected && speechFrames >= 2) {
-            captureSpeechDetected = true;
-            captureSpeechStartedAt = now;
-            if (activeStopTimer) clearTimeout(activeStopTimer);
-            activeStopTimer = setTimeout(() => {
-              if (activeRecording) {
-                stopRecorderCapture(false, 'max_speech_12s');
-              }
-            }, MAX_SPEECH_RECORD_MS);
+          if (speechFrames >= 2) {
+            silenceStartedAt = 0;
+            if (!captureSpeechDetected) {
+              captureSpeechDetected = true;
+              captureSpeechStartedAt = now;
+              if (activeStopTimer) clearTimeout(activeStopTimer);
+              activeStopTimer = setTimeout(() => {
+                if (activeRecording) {
+                  stopRecorderCapture(false, 'max_speech_12s');
+                }
+              }, MAX_SPEECH_RECORD_MS);
+            }
           }
         } else {
           speechFrames = 0;
           noiseFloor = noiseFloor * 0.92 + rms * 0.08;
-          if (captureSpeechDetected || sessionInterimText) {
+          if (captureSpeechDetected || sessionInterimText || captureMaxPeak >= 0.018) {
             if (!silenceStartedAt) silenceStartedAt = now;
             if (now - silenceStartedAt >= SILENCE_STOP_MS) {
               stopRecorderCapture(false, 'silence_1.2s');
@@ -1028,7 +1036,15 @@ function closeOrbWindow() {
     events.addEventListener('stop_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
-      deactivateConversationSession('user_pill_off');
+      const hasCapturedSpeech = Boolean(
+        activeRecording && (captureSpeechDetected || sessionInterimText || sessionFinalText || captureMaxPeak >= 0.015)
+      );
+      if (hasCapturedSpeech) {
+        conversationSessionActive = false;
+        stopRecorderCapture(false, 'user_pill_submit');
+      } else {
+        deactivateConversationSession('user_pill_off');
+      }
     });
     events.addEventListener('session_off', () => {
       setWaitingForServer(false);

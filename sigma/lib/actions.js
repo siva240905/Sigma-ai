@@ -383,20 +383,22 @@ export async function bringAppToForegroundAndVerify(appQuery, { waitMs = 500 } =
   const q = String(appQuery || '').trim();
   if (!q) return { ok: false, foreground: false };
 
+  const delays = [waitMs > 0 ? waitMs : 400, 600, 750];
   let focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
-  if (waitMs > 0) {
-    await new Promise((r) => setTimeout(r, waitMs));
+  let check = null;
+  for (let i = 0; i < delays.length; i += 1) {
+    await new Promise((r) => setTimeout(r, delays[i]));
+    check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
+    if (check?.foreground) {
+      return {
+        ok: true,
+        foreground: true,
+        retried: i > 0,
+        target: check.target || focusRes?.target || q
+      };
+    }
+    focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
   }
-  let check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
-  if (check?.foreground) {
-    return { ok: true, foreground: true, retried: false, target: check.target || focusRes?.target || q };
-  }
-
-  // Wait briefly if newly launched app window was still initializing, then retry focus once
-  if (!check?.found) {
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  focusRes = await runFreefallInput({ action: 'window_op', op: 'focus', app: q }).catch(() => null);
   await new Promise((r) => setTimeout(r, 200));
   check = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: q }).catch(() => null);
   return {
