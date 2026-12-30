@@ -1,20 +1,17 @@
 import os from 'node:os';
-import path from 'node:path';
 import {
   openSafeUrl,
   processAssistantInput,
   transcribeAudioWithGemini
 } from '../lib/actions.js';
 import { runSigmaPointer } from '../lib/jiwa.js';
-import { DATA_DIR, getSettings, ROOT_DIR, updateSettings } from '../lib/storage.js';
+import { getSettings, updateSettings } from '../lib/storage.js';
 import {
   readDataJson,
-  runPythonScript,
   userNameOf,
   writeDataJson
 } from '../lib/ultron-utils.js';
 
-const VOICE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'ultron_voice_id.py');
 const TELEGRAM_FILE = 'telegram_config.json';
 const REMINDERS_FILE = 'reminders.json';
 const PAIRED_PHONES_FILE = 'paired_phones.json';
@@ -115,18 +112,14 @@ async function askOllamaLocal(model, prompt) {
 }
 
 /**
- * OpenUltron PC Suite: Voiceprint Owner Lock, Telegram Remote Bot, QR Phone Link,
+ * OpenUltron PC Suite: Telegram Remote Bot, QR Phone Link,
  * Local Ollama / Multi-Model Keys, Orb Color Themes, and Natural Reminders.
  */
 export default {
   name: 'openultron-suite',
   version: '1.0.0',
-  description: 'OpenUltron PC features: Voiceprint Owner Lock, Telegram voice/text bot, LAN/Cloud Phone pairing, Ollama local LLM, Orb color themes, and wall-clock reminders.',
+  description: 'OpenUltron PC features: Telegram voice/text bot, LAN/Cloud Phone pairing, Ollama local LLM, Orb color themes, and wall-clock reminders.',
   commands: [
-    'enroll voice',
-    'verify voice',
-    'voice id status',
-    'owner lock on / off',
     'setup telegram <bot_token> [chat_id]',
     'start telegram bot',
     'pair my phone',
@@ -170,56 +163,7 @@ export default {
       }
     }
 
-    // 1. Voiceprint Owner Lock (ultron_voice_id.py)
-    if (/^(?:enroll|register|save)\s+(?:my\s+)?voice(?:\s+id|\s+print)?$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VOICE_SCRIPT, ['enroll', DATA_DIR], { parseJson: true, timeout: 15000 });
-      return {
-        reply: parsed?.ok
-          ? `Voiceprint enrolled (${parsed.samples} sample${parsed.samples > 1 ? 's' : ''} saved), ${userName}.`
-          : `Voice enrollment failed: ${parsed?.error || 'microphone unavailable'}.`,
-        action: 'voice_id_enroll',
-        verified: Boolean(parsed?.ok)
-      };
-    }
-
-    if (/^(?:verify|check|test)\s+(?:my\s+)?voice(?:\s+id|\s+print)?$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VOICE_SCRIPT, ['verify', DATA_DIR], { parseJson: true, timeout: 15000 });
-      if (!parsed?.ok) return { reply: `Voice verification failed: ${parsed?.error || 'error'}.`, action: 'error' };
-      if (parsed.speech_detected === false) {
-        return { reply: `No clear speech detected, ${userName}. Speak clearly for 2–3 seconds and retry.`, action: 'voice_id_verify', verified: false };
-      }
-      const pct = Math.round(Number(parsed.similarity || 0) * 100);
-      return {
-        reply: parsed.matched
-          ? `Owner voice verified (${pct}% match), ${userName}.`
-          : `Voice mismatch (${pct}% similarity, below ${Math.round(Number(parsed.threshold || 0.86) * 100)}%), access denied.`,
-        action: 'voice_id_verify',
-        verified: Boolean(parsed.matched)
-      };
-    }
-
-    if (/^(?:voice\s+(?:id\s+)?status|owner\s+lock\s+status)$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VOICE_SCRIPT, ['status', DATA_DIR], { parseJson: true, timeout: 8000 });
-      return {
-        reply: `Voice ID: ${parsed?.enrolled ? `ENROLLED (${parsed.samples} samples)` : 'NOT ENROLLED'}. Owner lock mode: ${settings.ownerVoiceLock ? 'ON' : 'OFF'}.`,
-        action: 'voice_id_status',
-        verified: true
-      };
-    }
-
-    if (/^(?:clear|reset|delete)\s+(?:my\s+)?voice(?:\s+profile|\s+id|\s+print)?$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VOICE_SCRIPT, ['clear', DATA_DIR], { parseJson: true, timeout: 8000 });
-      return { reply: parsed?.ok ? `Cleared voiceprint profile, ${userName}.` : 'Could not clear voiceprint.', action: 'voice_id_clear', verified: Boolean(parsed?.ok) };
-    }
-
-    const ownerLockMatch = lower.match(/^owner\s+(?:voice\s+)?lock\s+(on|off)$/);
-    if (ownerLockMatch) {
-      const enabled = ownerLockMatch[1] === 'on';
-      updateSettings({ ownerVoiceLock: enabled });
-      return { reply: `Owner Voice Lock turned ${enabled ? 'ON' : 'OFF'}, ${userName}.`, action: 'owner_lock_toggle', verified: true };
-    }
-
-    // 2. Telegram Remote Voice/Text Bot
+    // 1. Telegram Remote Voice/Text Bot
     const tgSetup = clean.match(/^setup\s+telegram\s+(\S+)(?:\s+(\S+))?$/i);
     if (tgSetup) {
       const cfg = { token: tgSetup[1].trim(), allowedChatId: (tgSetup[2] || '').trim(), running: true };

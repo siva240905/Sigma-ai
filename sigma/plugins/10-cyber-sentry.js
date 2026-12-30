@@ -1,15 +1,12 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import path from 'node:path';
 import tls from 'node:tls';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { runShellCommand } from '../lib/actions.js';
-import { DATA_DIR, ROOT_DIR } from '../lib/storage.js';
-import { readDataJson, runPythonScript, userNameOf, writeDataJson } from '../lib/ultron-utils.js';
+import { readDataJson, userNameOf, writeDataJson } from '../lib/ultron-utils.js';
 
 const execFileAsync = promisify(execFile);
-const VISION_SCRIPT = path.join(ROOT_DIR, 'scripts', 'ultron_vision.py');
 const SENTRY_FILE = 'sentry_state.json';
 
 function probeTcpPort(host, port, timeoutMs = 1500) {
@@ -50,21 +47,18 @@ function inspectTlsCertificate(host, port = 443) {
 }
 
 /**
- * Ultron Cyber Sentry: Network/Port Audit, DNS/SSL Check, Defender/Firewall Audit & Webcam Face ID.
+ * Ultron Cyber Sentry: Network/Port Audit, DNS/SSL Check, Defender/Firewall Audit.
  */
 export default {
   name: 'cyber-sentry',
   version: '1.0.0',
-  description: 'Ultron Cyber Sentry: open-port audit, DNS/SSL inspection, Windows security check, and OpenCV Webcam Biometric Face ID.',
+  description: 'Ultron Cyber Sentry: open-port audit, DNS/SSL inspection, and Windows security check.',
   commands: [
     'network audit',
     'check port 4242',
     'dns lookup github.com',
     'check ssl github.com',
     'security audit',
-    'enroll face',
-    'verify face',
-    'webcam snap',
     'sentry mode on'
   ],
 
@@ -196,87 +190,7 @@ export default {
       };
     }
 
-    // 5. Webcam Biometric Face ID & Snapshots (via ultron_vision.py)
-    if (
-      /^(?:(?:face\s+|id\s+)?(?:enroll|register|save)\s+(?:my\s+|the\s+)?(?:face|space|face\s+id|id)|(?:face(?:\s+id)?)\s+(?:enroll|register|save))$/i.test(
-        lower
-      )
-    ) {
-      try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['enroll', DATA_DIR], { parseJson: true, timeout: 25000 });
-        return {
-          reply: parsed?.ok
-            ? `Biometric Face ID enrolled (${parsed.samples} samples saved), ${userName}.`
-            : `Face enrollment failed: ${parsed?.error || 'no webcam/face detected'}.`,
-          action: 'face_enroll',
-          verified: Boolean(parsed?.ok)
-        };
-      } catch (err) {
-        return { reply: `Biometric module error: ${err.message}`, action: 'error' };
-      }
-    }
-
-    if (/^(?:verify|check|scan|authenticate)\s+(?:my\s+)?(?:face|space)(?:\s+id)?$|^face\s+(?:id|unlock|verify)$/i.test(lower)) {
-      try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['verify', DATA_DIR], { parseJson: true, timeout: 25000 });
-        if (!parsed?.ok) return { reply: `Face verification failed: ${parsed?.error || 'unknown error'}.`, action: 'error' };
-        if (parsed.face_detected === false) {
-          return {
-            reply: `No face was visible in front of the webcam, ${userName}. Look at the camera and try again.`,
-            action: 'face_verify',
-            verified: false
-          };
-        }
-        const simPct = Math.round(Number(parsed.similarity ?? parsed.score ?? 0) * 100);
-        const thrPct = Math.round(Number(parsed.threshold ?? 0.78) * 100);
-        return {
-          reply: parsed.matched
-            ? `Identity verified (${simPct}% match), welcome back ${userName}.`
-            : `Face mismatch (${simPct}% similarity, threshold ${thrPct}%). Intruder alert logged.`,
-          action: 'face_verify',
-          verified: Boolean(parsed.matched)
-        };
-      } catch (err) {
-        return { reply: `Face verification error: ${err.message}`, action: 'error' };
-      }
-    }
-
-    if (/^(?:take\s+(?:a\s+)?)?(?:webcam\s+snap|webcam\s+photo|camera\s+snap|camera\s+photo|sentry\s+snapshot|snap\s+webcam)$/i.test(lower)) {
-      try {
-        const { parsed } = await runPythonScript(VISION_SCRIPT, ['snap', DATA_DIR], { parseJson: true, timeout: 20000 });
-        return {
-          reply: parsed?.ok
-            ? `Webcam snapshot captured cleanly to ${parsed.path}, ${userName}.`
-            : `Webcam snapshot failed: ${parsed?.error || 'camera unavailable'}.`,
-          action: 'webcam_snap',
-          verified: Boolean(parsed?.ok)
-        };
-      } catch (err) {
-        return { reply: `Webcam capture failed: ${err.message}`, action: 'error' };
-      }
-    }
-
-    if (/^(?:face\s+status|biometric\s+status|check\s+face\s+status)$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VISION_SCRIPT, ['status', DATA_DIR], { parseJson: true, timeout: 10000 });
-      return {
-        reply: parsed?.enrolled
-          ? `Face ID is enrolled (${parsed.samples} biometric samples stored).`
-          : `No Face ID enrolled yet, ${userName}. Say "enroll face" to capture your profile.`,
-        action: 'face_status',
-        verified: true
-      };
-    }
-
-    if (/^(?:clear|reset|delete|remove)\s+(?:my\s+)?face(?:\s+profile|\s+id)?$/i.test(lower)) {
-      const { parsed } = await runPythonScript(VISION_SCRIPT, ['clear', DATA_DIR], { parseJson: true, timeout: 10000 });
-      return {
-        reply: parsed?.ok ? `Cleared saved Face ID profile, ${userName}.` : 'Could not clear Face ID profile.',
-        action: 'face_clear',
-        verified: Boolean(parsed?.ok)
-      };
-    }
-
-    // 6. Auto-Sentry State Toggle
+    // 5. Auto-Sentry State Toggle
     const sentryMatch = clean.match(/^(?:sentry\s+mode|auto\s+sentry)\s+(on|off|status)$/i);
     if (sentryMatch) {
       const mode = sentryMatch[1].toLowerCase();
@@ -291,7 +205,7 @@ export default {
       const enabled = mode === 'on';
       writeDataJson(SENTRY_FILE, { enabled, updatedAt: new Date().toISOString() });
       return {
-        reply: `Auto-Sentry ${enabled ? 'activated — perimeter biometric & port checks ready' : 'deactivated'}, ${userName}.`,
+        reply: `Auto-Sentry ${enabled ? 'activated — network & port security checks ready' : 'deactivated'}, ${userName}.`,
         action: 'sentry_toggle',
         verified: true
       };
