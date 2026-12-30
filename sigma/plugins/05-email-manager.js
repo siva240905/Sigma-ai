@@ -71,8 +71,8 @@ function parseHeaders(rawBlock) {
 
 async function fetchImapEmails({ settings, unreadOnly = false, limit = 5 }) {
   const host = settings.imapHost || (settings.smtpHost?.includes('gmail') ? 'imap.gmail.com' : 'imap.gmail.com');
-  const user = settings.smtpEmail;
-  const pass = settings.imapPassword || settings.smtpPassword;
+  const user = settings.gmailImapEmail || settings.smtpEmail;
+  const pass = settings.gmailImapAppPassword || settings.imapPassword || settings.smtpPassword;
   const client = await createImapClient({ host, port: 993, user, pass });
   try {
     const searchRaw = await client.sendCmd(unreadOnly ? 'SEARCH UNSEEN' : 'SEARCH ALL');
@@ -119,7 +119,7 @@ export default {
 
     if (!isUnread && !isSummarize && !isRead) return null;
 
-    const hasImap = Boolean(settings?.smtpEmail && (settings?.imapPassword || settings?.smtpPassword));
+    const hasImap = Boolean((settings?.gmailImapEmail || settings?.smtpEmail) && (settings?.gmailImapAppPassword || settings?.imapPassword || settings?.smtpPassword));
     if (!hasImap) {
       const targetUrl = isUnread
         ? 'https://mail.google.com/mail/u/0/#search/is%3Aunread'
