@@ -347,9 +347,28 @@ export async function shellExecute(target, argumentList = []) {
   const cleanTarget = String(target || '').trim();
   if (!cleanTarget) return;
 
-  // Use Windows Shell `start` so GUI apps always receive SW_SHOWNORMAL instead of inheriting SW_HIDE from hidden tray hosts.
-  const args = ['/c', 'start', '', cleanTarget, ...argumentList.map(String)];
-  await execFileAsync('cmd.exe', args, { timeout: 6000, windowsHide: true });
+  const cleanArgs = argumentList.map((a) => String(a ?? '')).filter(Boolean);
+  const psScript = [
+    '$t = $env:SIGMA_EXEC_TARGET',
+    "$rawArgs = $env:SIGMA_EXEC_ARGS",
+    "$argArr = @()",
+    "if ($rawArgs) { try { $argArr = @(ConvertFrom-Json $rawArgs) } catch { $argArr = @() } }",
+    'if ($argArr.Count -gt 0) { Start-Process -FilePath $t -ArgumentList $argArr -WindowStyle Normal } else { Start-Process -FilePath $t -WindowStyle Normal }'
+  ].join('; ');
+
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+    {
+      timeout: 8000,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        SIGMA_EXEC_TARGET: cleanTarget,
+        SIGMA_EXEC_ARGS: cleanArgs.length ? JSON.stringify(cleanArgs) : ''
+      }
+    }
+  );
 }
 
 export async function launchTarget(target, appId = null, extraArgs = []) {
