@@ -1962,10 +1962,12 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     if (fs.existsSync(flag)) fs.unlinkSync(flag);
   } catch {}
 
-  // Headless lightweight boot: no eager browser/HUD, no eager PS TTS worker, no eager Start-menu scan.
-  if (process.platform === 'win32' && process.env.SIGMA_SHOW_HUD === '1') {
+  // Show compact native Sigma Pill at startup without opening Chrome/Edge browser HUD or eager PS workers.
+  if (process.platform === 'win32' && process.env.SIGMA_HIDE_PILL !== '1') {
     runSiriOrb({ op: 'show', port: listenPort, topmost: true, accent: getSettings().accentColor || '#22d3ee' }).catch(() => {});
-    bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: listenPort }).catch(() => {});
+    if (process.env.SIGMA_SHOW_HUD === '1') {
+      bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: listenPort }).catch(() => {});
+    }
   }
 
   configureWhatsAppCallDeps({
