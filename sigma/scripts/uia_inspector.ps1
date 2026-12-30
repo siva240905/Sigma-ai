@@ -11,43 +11,107 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class SigmaScreenMetrics {
+  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 }
 '@
 
+try { [void][SigmaScreenMetrics]::SetProcessDpiAwareness(2) } catch { try { [void][SigmaScreenMetrics]::SetProcessDPIAware() } catch {} }
+
 $screenW = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(0))
 $screenH = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(1))
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $targetWin = $null
+$bestDescCount = -1
 $hint = ($AppHint -replace '[^\w .-]', '').Trim()
 
-if ($hint) {
-  $hintLower = $hint.ToLowerInvariant()
-  $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+$keepTypes = @{
+  'ControlType.Button'     = $true
+  'ControlType.ListItem'   = $true
+  'ControlType.Hyperlink'  = $true
+  'ControlType.MenuItem'   = $true
+  'ControlType.Edit'       = $true
+  'ControlType.TabItem'    = $true
+  'ControlType.Text'       = $true
+  'ControlType.Group'      = $true
+  'ControlType.TreeItem'   = $true
+  'ControlType.CheckBox'   = $true
+  'ControlType.ComboBox'   = $true
+  'ControlType.Custom'     = $true
+  'ControlType.DataItem'   = $true
+}
+
+$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
+
+function Select-RichestWindow {
+  param([string]$HintStr)
   $fgHwnd = [SigmaScreenMetrics]::GetForegroundWindow()
+  $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  $hintLower = $HintStr.ToLowerInvariant()
+  $bestWin = $null
+  $bestAll = $null
+  $bestScore = -1
+
+  # Track WhatsApp parent PIDs so child msedgewebview2 windows also match when HintStr is whatsapp
+  $waPids = @()
+  if ($hintLower -eq 'whatsapp') {
+    $waPids = @(Get-Process | Where-Object { $_.ProcessName -match '^WhatsApp' } | ForEach-Object { [int]$_.Id })
+  }
+
   foreach ($w in $wins) {
     if ($w.Current.IsOffscreen) { continue }
     $wn = ([string]$w.Current.Name).Trim()
     $wp = [int]$w.Current.ProcessId
     $pname = ''
     try { $pname = (Get-Process -Id $wp -ErrorAction SilentlyContinue).ProcessName.ToLowerInvariant() } catch {}
-    if (($pname -and $pname -like "*$hintLower*") -or ($wn -and $wn.ToLowerInvariant() -like "*$hintLower*")) {
-      $rc = $w.Current.BoundingRectangle
-      if ($rc -and -not $rc.IsEmpty -and $rc.Width -ge 160 -and $rc.Height -ge 120) {
-        $targetWin = $w
-        if ([IntPtr]$w.Current.NativeWindowHandle -eq $fgHwnd) { break }
+
+    $matchesHint = $false
+    if (-not $hintLower) {
+      if ([IntPtr]$w.Current.NativeWindowHandle -eq $fgHwnd) { $matchesHint = $true }
+    } else {
+      if (($pname -and $pname -like "*$hintLower*") -or ($wn -and $wn.ToLowerInvariant() -like "*$hintLower*")) {
+        $matchesHint = $true
+      } elseif ($hintLower -eq 'whatsapp' -and $pname -eq 'msedgewebview2') {
+        $ppid = 0
+        try {
+          $ppid = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $wp" -ErrorAction SilentlyContinue).ParentProcessId
+        } catch {}
+        if ($waPids -contains $ppid -or $wn -match 'WhatsApp') { $matchesHint = $true }
       }
     }
+
+    if (-not $matchesHint) { continue }
+    $rc = $w.Current.BoundingRectangle
+    if (-not $rc -or $rc.IsEmpty -or $rc.Width -lt 160 -or $rc.Height -lt 120) { continue }
+
+    $desc = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $cnt = if ($desc) { [int]$desc.Count } else { 0 }
+    # Prefer the matching window that actually exposes UI elements (e.g., WebView2 host over empty ApplicationFrameWindow wrapper)
+    $score = $cnt + $(if ([IntPtr]$w.Current.NativeWindowHandle -eq $fgHwnd -and $cnt -gt 12) { 5000 } else { 0 })
+    if ($score -gt $bestScore) {
+      $bestScore = $score
+      $bestWin = $w
+      $bestAll = $desc
+    }
   }
+  return @{ win = $bestWin; all = $bestAll }
 }
+
+$picked = Select-RichestWindow -HintStr $hint
+$targetWin = $picked.win
+$all = $picked.all
 
 if (-not $targetWin) {
   $fgHwnd = [SigmaScreenMetrics]::GetForegroundWindow()
   if ($fgHwnd -ne [IntPtr]::Zero) {
-    try { $targetWin = [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd) } catch {}
+    try {
+      $targetWin = [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd)
+      $all = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    } catch {}
   }
 }
 
@@ -72,23 +136,6 @@ $winBounds = if ($wrc -and -not $wrc.IsEmpty) {
   }
 } else {
   @{ left = 0; top = 0; right = $screenW; bottom = $screenH; width = $screenW; height = $screenH }
-}
-
-$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
-$all = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-
-$keepTypes = @{
-  'ControlType.Button'     = $true
-  'ControlType.ListItem'   = $true
-  'ControlType.Hyperlink'  = $true
-  'ControlType.MenuItem'   = $true
-  'ControlType.Edit'       = $true
-  'ControlType.TabItem'    = $true
-  'ControlType.Text'       = $true
-  'ControlType.Group'      = $true
-  'ControlType.TreeItem'   = $true
-  'ControlType.CheckBox'   = $true
-  'ControlType.ComboBox'   = $true
 }
 
 $elems = New-Object 'System.Collections.Generic.List[object]'

@@ -219,20 +219,26 @@ export function detectSafetyRisk({ goalText = '', step = null, uia = null } = {}
   return { blocked: false };
 }
 
-async function askVisionStepJson({ goal, history = [], screenshot, settings }) {
+async function askVisionStepJson({ goal, history = [], uia = null, screenshot, settings }) {
   const apiKey = settings?.geminiApiKey;
   if (!apiKey) {
     throw new Error('Gemini API key missing for vision fallback');
   }
   const histTxt = history.slice(-4).map((h, i) => `Step ${i + 1}: ${h.action} (${h.target || ''}) -> ${h.note}`).join('\n');
+  const uiaHints = (uia?.elements || [])
+    .filter((e) => e.name)
+    .slice(0, 28)
+    .map((e) => `${e.type}:"${e.name}"@${e.xPct}%,${e.yPct}%`)
+    .join(' | ');
   const systemText =
     'You are a precise Windows UI automation agent. Reply ONLY in valid JSON with keys: ' +
     '{"action":"click|type|press|scroll|back|wait|done|confirm","target":string,"x":number,"y":number,"text":string,"done":boolean,"reason":string}. ' +
-    'x and y MUST be screen percentage numbers from 0 to 100. ' +
-    'If the goal is already visibly completed on screen, set action="done", done=true. ' +
-    'If clicking Send message, Delete, Payment, Password, or OTP screen is required, set action="confirm", done=false.';
+    'Coordinate guide: x=0 is LEFT edge, x=50 is CENTER, x=100 is RIGHT edge; y=0 is TOP edge, y=50 is CENTER, y=100 is BOTTOM edge. ' +
+    'Never guess placeholder (100,100) for elements inside the app window. ' +
+    'If an element still needs to be clicked, set action="click" and done=false. Set action="done" ONLY when the target is ALREADY open on screen. ' +
+    'If sending a message, deleting, payment, password, or OTP screen is required, set action="confirm", done=false.';
 
-  const prompt = `Goal: ${goal}\nRecent steps:\n${histTxt || '(none)'}\nWhat single next action should be taken? Return strict JSON only.`;
+  const prompt = `Goal: ${goal}\nWindow: ${uia?.windowTitle || 'unknown'} (${uia?.procName || ''})\nUIA hints: ${uiaHints || 'none'}\nRecent steps:\n${histTxt || '(none)'}\nWhat single next action should be taken? Return strict JSON only.`;
   const models = [settings.geminiModel || 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'].filter(Boolean);
   let lastErr = null;
   for (const model of models) {
@@ -367,7 +373,7 @@ export async function runComputerUseLoop({
   } else if (appHint && launchAppFn) {
     recordLog(`fast_path -> launching ${appHint}`);
     await launchAppFn(appHint);
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, /whatsapp/i.test(appHint) ? 1400 : 700));
   }
 
   for (let stepNum = 1; stepNum <= MAX_STEPS; stepNum++) {
@@ -482,10 +488,18 @@ export async function runComputerUseLoop({
       recordLog(`vision_fallback step=${stepNum} (UIA did not match target directly)`);
       try {
         const shot = await captureScreenContext({ scope: 'full', includeOcr: false, maxWidth: VISION_MAX_WIDTH });
-        const stepJson = await askVisionStepJson({ goal, history: stepHistory, screenshot: shot, settings });
+        const stepJson = await askVisionStepJson({ goal, history: stepHistory, uia, screenshot: shot, settings });
         recordLog(`vision_json -> ${JSON.stringify(stepJson)}`);
 
-        if (stepJson.done || stepJson.action === 'done') {
+        if (stepJson.action === 'done') {
+          if (chatTarget && /whatsapp/i.test(appHint || uia.procName || '')) {
+            const verifyWa = isWhatsAppChatOpen(uia, chatTarget);
+            if (!verifyWa.open) {
+              recordLog(`vision claimed done but "${chatTarget}" not verified open yet -> re-evaluating`);
+              await new Promise((r) => setTimeout(r, SETTLE_WAIT_MS));
+              continue;
+            }
+          }
           return {
             ok: true,
             reply: stepJson.reason
@@ -496,6 +510,22 @@ export async function runComputerUseLoop({
             visionCalls,
             verified: true
           };
+        }
+        if (stepJson.action === 'click' && stepJson.x >= 98 && stepJson.y >= 98 && !/corner|tray/i.test(stepJson.target)) {
+          recordLog('ignoring invalid (100%,100%) click guess -> retrying UIA after settle');
+          sameErrorCount = lastErrorSig === 'invalid_corner_100' ? sameErrorCount + 1 : 1;
+          lastErrorSig = 'invalid_corner_100';
+          if (sameErrorCount >= 2) {
+            return {
+              ok: false,
+              reply: 'Element exact position screen-la kandupudikka mudiyala bro — screen-la target theriyuthaa nu check pannunga.',
+              action: 'agent_stopped_error',
+              steps: logs,
+              verified: false
+            };
+          }
+          await new Promise((r) => setTimeout(r, SETTLE_WAIT_MS));
+          continue;
         }
         nextStep = {
           ...stepJson,
