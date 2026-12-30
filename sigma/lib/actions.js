@@ -347,19 +347,7 @@ export async function shellExecute(target, argumentList = []) {
   const cleanTarget = String(target || '').trim();
   if (!cleanTarget) return;
 
-  // Direct detached spawn for executables avoids 1s+ PowerShell startup overhead
-  const isExeTarget = /\.exe"?$/i.test(cleanTarget) || fs.existsSync(cleanTarget);
-  if (isExeTarget && !/^https?:/i.test(cleanTarget) && !/^shell:/i.test(cleanTarget)) {
-    const child = spawn(cleanTarget, argumentList.map(String), {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false
-    });
-    child.unref();
-    return;
-  }
-
-  // Fast cmd start for URLs and shell:AppsFolder targets
+  // Use Windows Shell `start` so GUI apps always receive SW_SHOWNORMAL instead of inheriting SW_HIDE from hidden tray hosts.
   const args = ['/c', 'start', '', cleanTarget, ...argumentList.map(String)];
   await execFileAsync('cmd.exe', args, { timeout: 6000, windowsHide: true });
 }
@@ -644,6 +632,9 @@ export async function resolveAndOpenApp(rawName) {
         }
       }
       const launchArgs = [...(mappedBrowser.args || [])];
+      if (!launchArgs.includes('--new-window')) {
+        launchArgs.push('--new-window');
+      }
       if (matchedProfile) {
         launchArgs.push(`--profile-directory=${matchedProfile.dir}`);
       }

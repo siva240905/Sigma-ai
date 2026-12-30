@@ -170,8 +170,7 @@ namespace SigmaTray {
                     Arguments = "--optimize-for-size --max-old-space-size=96 server.js",
                     WorkingDirectory = RootDir,
                     UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
+                    CreateNoWindow = true
                 });
                 for (int i = 0; i < 25; i++) {
                     Thread.Sleep(150);
