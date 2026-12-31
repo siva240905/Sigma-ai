@@ -99,6 +99,11 @@ import {
   stopActiveMultiStepTask,
   submitUniversalMultiStepTask
 } from './task-engine.js';
+import {
+  executeTelegramFileSendRequest,
+  handlePendingTelegramFileInteraction,
+  parseTelegramFileRequest
+} from './telegram-files.js';
 
 let cachedFreefallHelpers = null;
 async function getFreefallHelpers() {
@@ -1324,6 +1329,7 @@ function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile 
     preContext?.workingMemoryText ? `=== CONTINUOUS CONVERSATION & LONG-TERM MEMORY ===\n${preContext.workingMemoryText}` : '',
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
+    `HONESTY & CAPABILITIES RULE: You DO have real Telegram Bot API delivery, local PC file search, WhatsApp, Chrome, and desktop automation on this PC. NEVER lie, guess, or say "Telegram API access illa", "system limitations", or falsely claim you sent an email or file unless an executed tool actually returned success.`,
     `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
@@ -3062,6 +3068,22 @@ async function executeAssistantCommand(rawInput, context = {}) {
           continueListening: keepOpen && !execRes.pendingConfirmation
         };
       }
+    }
+  }
+
+  // 3b. Pending / Direct Telegram File Discovery & Delivery (Resume, Photo, PDF, Video, ZIP, etc.)
+  if (!isMobile) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    const pendingFileRes = await handlePendingTelegramFileInteraction(input, { ...context, taskId });
+    if (pendingFileRes) {
+      appendHistory({ input: heardText, action: pendingFileRes.action, ok: Boolean(pendingFileRes.verified) });
+      return { ...pendingFileRes, continueListening: keepOpen && !pendingFileRes.pendingConfirmation };
+    }
+    const tgFileReq = parseTelegramFileRequest(input, { source: context?.source || 'orb' });
+    if (tgFileReq) {
+      const fileRes = await executeTelegramFileSendRequest(tgFileReq, { ...context, taskId });
+      appendHistory({ input: heardText, action: fileRes.action, ok: Boolean(fileRes.verified) });
+      return { ...fileRes, continueListening: keepOpen && !fileRes.pendingConfirmation };
     }
   }
 

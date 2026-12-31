@@ -80,6 +80,7 @@ import {
 } from './lib/gmail-imap.js';
 import {
   getTelegramBotStatus,
+  isAuthorizedTelegramUser,
   sendTelegramDocument,
   sendTelegramTaskReport,
   sendTelegramTestMessage,
@@ -89,6 +90,7 @@ import {
   startTelegramBotLoop,
   stopTelegramBotLoop
 } from './lib/telegram-bot.js';
+import { configureTelegramFileDeps } from './lib/telegram-files.js';
 import {
   getLoadedPluginCount,
   listPlugins,
@@ -2057,6 +2059,10 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
         runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
       }
     }
+  });
+  configureTelegramFileDeps({
+    sendDocument: sendTelegramDocument,
+    isAuthorizedUser: isAuthorizedTelegramUser
   });
   resumeInterruptedTasksOnStartup().catch(() => {});
   setNotificationDispatcher(async (item) => {

@@ -339,6 +339,7 @@ export async function handleTelegramUpdate(update, deps = {}) {
 
     const result = await execFn(commandText, {
       source: 'telegram',
+      fromId: String(fromId || ''),
       chatId: String(chatId || ''),
       replyToMessageId: msg.message_id
     });
