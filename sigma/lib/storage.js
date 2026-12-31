@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS = {
   clapSensitivity: 'medium',
   inactivityTimeoutSec: 60,
   city: '',
+  githubUrl: '',
   emailMode: 'gmail',
   smtpEmail: '',
   smtpPassword: '',

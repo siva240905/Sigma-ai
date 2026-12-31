@@ -386,7 +386,7 @@ async function typeSendAndVerifyReply({
     return {
       ok: false,
       action: 'chat_reply_no_input',
-      reply: `Machan, ${appLabel}-la message box kandupudikka mudiyala — screen-la chat open-la irukka nu check pannunga.`
+      reply: `Machan, ${appLabel}-la message box screen-la theriyala — chat open-la irukka nu check pannunga.`
     };
   }
 
@@ -441,7 +441,7 @@ async function typeSendAndVerifyReply({
     return {
       ok: true,
       action: 'chat_reply_sent',
-      reply: `Machan, ${appLabel}-la ${partnerName}-ku reply pannitten: "${draftReply}"`,
+      reply: `Machan, mudinjiduchu. ${appLabel}-la ${partnerName}-ku reply pannitten: "${draftReply}"`,
       verified: true
     };
   }

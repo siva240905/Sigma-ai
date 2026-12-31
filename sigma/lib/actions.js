@@ -494,6 +494,136 @@ export async function bringAppToForegroundAndVerify(appQuery, { waitMs = 500 } =
   };
 }
 
+function logAppLaunch({ app, method, appearedInSec, windowTitle = '', ok = true, reason = '' }) {
+  if (ok) {
+    console.log(
+      `[SIGMA LAUNCH] app="${app}" | method="${method}" | appearedIn=${appearedInSec}s | windowTitle="${windowTitle || app}" | status=ok`
+    );
+  } else {
+    console.log(
+      `[SIGMA LAUNCH] app="${app}" | method="${method}" | elapsed=${appearedInSec}s | status=failed | reason="${reason || 'Window not detected'}"`
+    );
+  }
+}
+
+export async function waitForAppWindowReady(procHint, { timeoutMs = 20000, pollMs = 500, label = '' } = {}) {
+  const startTs = Date.now();
+  const target = String(procHint || label || '').trim();
+  while (Date.now() - startTs < timeoutMs) {
+    const found = await runFreefallInput({ action: 'window_op', op: 'find', app: target }).catch(() => null);
+    if (found?.found) {
+      const fg = await bringAppToForegroundAndVerify(target, { waitMs: 250 });
+      const fgCheck = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: target }).catch(() => null);
+      const appearedInSec = ((Date.now() - startTs) / 1000).toFixed(2);
+      return {
+        found: true,
+        foreground: Boolean(fg?.foreground || fgCheck?.foreground),
+        windowTitle: fgCheck?.fgTitle || fgCheck?.target || found.target || label || target,
+        appearedInSec
+      };
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  const elapsedSec = ((Date.now() - startTs) / 1000).toFixed(2);
+  return {
+    found: false,
+    foreground: false,
+    windowTitle: '',
+    appearedInSec: elapsedSec,
+    reason: `Window for "${label || target}" did not appear within ${Math.round(timeoutMs / 1000)}s`
+  };
+}
+
+async function launchAndVerifyAppWindow({ label, procHint, targetExe = '', appId = '', args = [], protocolUrl = '' }) {
+  const startTs = Date.now();
+  const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: procHint }).catch(() => null);
+  if (existing?.found) {
+    const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 250 });
+    const fgCheck = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: procHint }).catch(() => null);
+    const windowTitle = fgCheck?.fgTitle || fgCheck?.target || existing.target || label;
+    const appearedInSec = ((Date.now() - startTs) / 1000).toFixed(2);
+    logAppLaunch({ app: label, method: 'already_open_focus', appearedInSec, windowTitle, ok: true });
+    return {
+      label,
+      kind: 'app',
+      procHint,
+      alreadyOpen: true,
+      method: 'already_open_focus',
+      appearedInSec,
+      windowTitle,
+      foreground: Boolean(fg?.foreground || fgCheck?.foreground),
+      ok: true,
+      verified: true
+    };
+  }
+
+  let method = 'process';
+  let ready = null;
+  try {
+    if (protocolUrl) {
+      method = 'protocol';
+      await shellExecute(protocolUrl).catch(() => {});
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: appId ? 4500 : 20000, pollMs: 500, label });
+      if (!ready.found && appId) {
+        method = 'protocol+apps_folder';
+        await launchTarget('', appId, args);
+        ready = await waitForAppWindowReady(procHint, { timeoutMs: 15500, pollMs: 500, label });
+      }
+    } else if (targetExe && fs.existsSync(targetExe)) {
+      method = 'process';
+      await launchTarget(targetExe, null, args);
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+    } else if (appId) {
+      method = 'apps_folder';
+      await launchTarget('', appId, args);
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+    } else if (targetExe) {
+      method = 'process';
+      await launchTarget(targetExe, null, args);
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+    } else {
+      throw new Error(`No process executable or AppID configured for ${label}`);
+    }
+  } catch (err) {
+    const elapsedSec = ((Date.now() - startTs) / 1000).toFixed(2);
+    logAppLaunch({ app: label, method, appearedInSec: elapsedSec, ok: false, reason: err.message });
+    return {
+      label,
+      kind: 'app',
+      procHint,
+      method,
+      appearedInSec: elapsedSec,
+      windowTitle: '',
+      foreground: false,
+      ok: false,
+      verified: false,
+      errorReason: err.message
+    };
+  }
+
+  const totalSec = ((Date.now() - startTs) / 1000).toFixed(2);
+  logAppLaunch({
+    app: label,
+    method,
+    appearedInSec: totalSec,
+    windowTitle: ready?.windowTitle || label,
+    ok: Boolean(ready?.found),
+    reason: ready?.reason || ''
+  });
+  return {
+    label,
+    kind: 'app',
+    procHint,
+    method,
+    appearedInSec: totalSec,
+    windowTitle: ready?.windowTitle || '',
+    foreground: Boolean(ready?.foreground),
+    ok: Boolean(ready?.found),
+    verified: Boolean(ready?.found),
+    errorReason: ready?.reason || ''
+  };
+}
+
 export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -503,6 +633,7 @@ export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
   const exe = chosenBrowser ? findBrowserExecutable(chosenBrowser) : findDesktopBrowser();
   let browserProcHint = chosenBrowser || (exe ? path.basename(exe, '.exe').toLowerCase() : 'chrome');
   if (exe) {
+    const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: browserProcHint }).catch(() => null);
     const args = [];
     if (chosenBrowser && profile) {
       const matchedProfile = findBrowserProfile(chosenBrowser, profile);
@@ -510,12 +641,40 @@ export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
     }
     args.push(parsed.toString());
     await shellExecute(exe, args);
-    const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 500 });
-    return { browser: browserProcHint, ...fg };
+    if (existing?.found) {
+      const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 350 });
+      const fgCheck = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: browserProcHint }).catch(() => null);
+      logAppLaunch({
+        app: browserProcHint,
+        method: 'already_open_url',
+        appearedInSec: '0.35',
+        windowTitle: fgCheck?.fgTitle || parsed.hostname,
+        ok: true
+      });
+      return { browser: browserProcHint, ...fg, windowTitle: fgCheck?.fgTitle || '' };
+    }
+    const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 20000, pollMs: 500, label: browserProcHint });
+    logAppLaunch({
+      app: browserProcHint,
+      method: 'process_url',
+      appearedInSec: ready.appearedInSec,
+      windowTitle: ready.windowTitle,
+      ok: ready.found,
+      reason: ready.reason || ''
+    });
+    return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle };
   }
   await shellExecute(parsed.toString());
-  const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 500 });
-  return { browser: browserProcHint, ...fg };
+  const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 20000, pollMs: 500, label: browserProcHint });
+  logAppLaunch({
+    app: browserProcHint,
+    method: 'protocol_url',
+    appearedInSec: ready.appearedInSec,
+    windowTitle: ready.windowTitle,
+    ok: ready.found,
+    reason: ready.reason || ''
+  });
+  return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle };
 }
 
 const ORB_PROFILE_DIR = path.join(DATA_DIR, 'orb-profile');
@@ -796,30 +955,20 @@ export async function resolveAndOpenApp(rawName) {
   }
   if (mapped) {
     const procHint = mapped.proc || mapped.target?.replace(/\.exe$/i, '') || cleaned;
-    const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: procHint }).catch(() => null);
-    if (existing?.found) {
-      const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
-      return {
-        label: mapped.label,
-        kind: 'app',
-        procHint,
-        alreadyOpen: true,
-        foreground: fg.foreground
-      };
-    }
-    const hasFileTarget = Boolean(mapped.target && fs.existsSync(mapped.target));
-    await launchTarget(
-      hasFileTarget || !mapped.appId ? mapped.target || '' : '',
-      hasFileTarget ? null : mapped.appId || null,
-      mapped.args || []
-    );
-    const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
-    return {
+    const targetExe =
+      mapped.target && fs.existsSync(mapped.target)
+        ? mapped.target
+        : procHint === 'chrome' || procHint === 'brave' || procHint === 'msedge'
+          ? findBrowserExecutable(procHint) || mapped.target || ''
+          : mapped.target || '';
+    return launchAndVerifyAppWindow({
       label: mapped.label,
-      kind: 'app',
       procHint,
-      foreground: fg.foreground
-    };
+      targetExe,
+      appId: mapped.appId || '',
+      args: mapped.args || [],
+      protocolUrl: cleaned === 'whatsapp' ? 'whatsapp://' : ''
+    });
   }
 
   const startApps = await getInstalledStartApps();
@@ -834,15 +983,11 @@ export async function resolveAndOpenApp(rawName) {
     const fuzzy = fuzzyMatchApp(rawName, { installedApps: startApps, mode: 'open' });
     if (fuzzy.confident && fuzzy.best) {
       if (fuzzy.best.appId) {
-        const procHint = fuzzy.best.proc || fuzzy.best.label.replace(/\s+/g, '');
-        const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: fuzzy.best.label }).catch(() => null);
-        if (existing?.found) {
-          const fg = await bringAppToForegroundAndVerify(fuzzy.best.label, { waitMs: 500 });
-          return { label: fuzzy.best.label, kind: 'app', procHint, alreadyOpen: true, foreground: fg.foreground };
-        }
-        await launchTarget('', fuzzy.best.appId);
-        const fg = await bringAppToForegroundAndVerify(fuzzy.best.label, { waitMs: 500 });
-        return { label: fuzzy.best.label, kind: 'app', procHint, foreground: fg.foreground };
+        return launchAndVerifyAppWindow({
+          label: fuzzy.best.label,
+          procHint: fuzzy.best.proc || fuzzy.best.label.replace(/\s+/g, ''),
+          appId: fuzzy.best.appId
+        });
       }
       if (fuzzy.best.kind === 'site' && SITE_MAP[fuzzy.best.appKey]) {
         await openSafeUrl(SITE_MAP[fuzzy.best.appKey]);
@@ -851,32 +996,30 @@ export async function resolveAndOpenApp(rawName) {
       const fuzzyMapped = APP_MAP[fuzzy.best.appKey] || APP_MAP[fuzzy.best.canonical];
       if (fuzzyMapped) {
         const procHint = fuzzyMapped.proc || fuzzy.best.proc;
-        const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: procHint }).catch(() => null);
-        if (existing?.found) {
-          const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
-          return { label: fuzzyMapped.label, kind: 'app', procHint, alreadyOpen: true, foreground: fg.foreground };
-        }
-        const hasFile = Boolean(fuzzyMapped.target && fs.existsSync(fuzzyMapped.target));
-        await launchTarget(
-          hasFile || !fuzzyMapped.appId ? fuzzyMapped.target || '' : '',
-          hasFile ? null : fuzzyMapped.appId || null,
-          fuzzyMapped.args || []
-        );
-        const fg = await bringAppToForegroundAndVerify(procHint, { waitMs: 500 });
-        return { label: fuzzyMapped.label, kind: 'app', procHint, foreground: fg.foreground };
+        const targetExe =
+          fuzzyMapped.target && fs.existsSync(fuzzyMapped.target)
+            ? fuzzyMapped.target
+            : procHint === 'chrome' || procHint === 'brave' || procHint === 'msedge'
+              ? findBrowserExecutable(procHint) || fuzzyMapped.target || ''
+              : fuzzyMapped.target || '';
+        return launchAndVerifyAppWindow({
+          label: fuzzyMapped.label,
+          procHint,
+          targetExe,
+          appId: fuzzyMapped.appId || '',
+          args: fuzzyMapped.args || [],
+          protocolUrl: (fuzzy.best.canonical === 'whatsapp' || fuzzy.best.appKey === 'whatsapp') ? 'whatsapp://' : ''
+        });
       }
     }
   }
 
   if (match) {
-    const existing = await runFreefallInput({ action: 'window_op', op: 'find', app: match.Name }).catch(() => null);
-    if (existing?.found) {
-      const fg = await bringAppToForegroundAndVerify(match.Name, { waitMs: 500 });
-      return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, ''), alreadyOpen: true, foreground: fg.foreground };
-    }
-    await launchTarget('', match.AppID);
-    const fg = await bringAppToForegroundAndVerify(match.Name, { waitMs: 500 });
-    return { label: match.Name, kind: 'app', procHint: cleaned.replace(/\s+/g, ''), foreground: fg.foreground };
+    return launchAndVerifyAppWindow({
+      label: match.Name,
+      procHint: cleaned.replace(/\s+/g, '') || match.Name,
+      appId: match.AppID
+    });
   }
 
   return null;
@@ -1345,8 +1488,8 @@ function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile 
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
     `HONESTY & CAPABILITIES RULE: You DO have real Telegram Bot API send_telegram_file delivery, local PC file search, WhatsApp, Chrome, and desktop automation on this PC. NEVER lie, guess, or say banned excuses like "permission illa", "API access illa", "system limitations", "folder-la irundhu eduthukonga", or falsely claim you sent an email or file unless an executed tool returned success.`,
-    `STRICT CHANNEL & CONTACT RULE: When user asks to send any file (resume / ரிஸியூம / CV / photo / PDF / video / zip / document) on Telegram or "enakku anuppu", DO NOT write a text excuse — ALWAYS emit action {"type":"send_telegram_file","value":"<query>|<resume|photo|pdf|video|zip|any>"} with reply "" so the real tool runs and reports the actual Telegram API result. ONLY use "send_email" if the user explicitly wrote "email"/"mail"/"gmail". ONLY use "send_whatsapp" if the user explicitly wrote "whatsapp". NEVER guess unmentioned contact names (like "Umesh").`,
-    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_telegram_file"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    `STRICT CHANNEL & CONTACT RULE: When user asks to send any file (resume / ரிஸியூம / CV / photo / PDF / video / zip / document) on Telegram or "enakku anuppu", DO NOT write a text excuse — ALWAYS emit action {"type":"send_telegram_file","value":"<query>|<resume|photo|pdf|video|zip|any>"} with reply "" so the real tool runs and reports the actual Telegram API result. For complex multi-step UI tasks (e.g. open app + click/type/reply/solve), emit action {"type":"run_multi_step_task","value":"<full user goal>"} with reply "". ONLY use "send_email" if the user explicitly wrote "email"/"mail"/"gmail". ONLY use "send_whatsapp" if the user explicitly wrote "whatsapp". NEVER guess unmentioned contact names (like "Umesh"). NEVER save passwords, OTP, or bank details in memory.`,
+    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"run_multi_step_task"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_telegram_file"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
       : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For whatsapp_call, set value as "<contactNameOrPhone>|<relayMessage>". For whatsapp_screening, set value as "on"|"off"|"status". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
@@ -2073,7 +2216,31 @@ async function executeStructuredAction(action, { isMobile = false, input = '', c
       if (target) return { tag: `phone_open:${target.label}`, phoneAction: target };
     }
     const opened = await resolveAndOpenApp(String(action.value || ''));
-    if (opened) return { tag: `launched:${opened.label}` };
+    if (opened && opened.ok !== false) {
+      return {
+        tag: `launched:${opened.label}`,
+        overrideReply: `Machan, mudinjiduchu. ${opened.label} open panni front-ku kondu vandhutten.`
+      };
+    }
+    return {
+      tag: 'open_app_failed',
+      ok: false,
+      overrideReply: `Machan, mudiyala. Step 1-la ninnuduchu.\nReason: ${opened?.errorReason || `${action.value} open panna mudiyala`}`
+    };
+  } else if (action.type === 'run_multi_step_task' && action.value) {
+    const taskRes = await submitUniversalMultiStepTask({
+      goal: String(action.value).trim(),
+      source: context?.source || 'orb',
+      chatId: context?.chatId || '',
+      replyToMessageId: context?.replyToMessageId || '',
+      dryRun: Boolean(context?.dryRun),
+      waitForCompletion: Boolean(context?.waitForCompletion)
+    });
+    return {
+      tag: taskRes.action || 'multi_step_task',
+      ok: taskRes.verified !== false,
+      overrideReply: taskRes.reply
+    };
   } else if (action.type === 'close_app') {
     if (isMobile) {
       return {
@@ -2846,6 +3013,78 @@ async function executeLearnedMatch(learnedMatch, rawInput, context, { taskId, se
   return null;
 }
 
+const pendingGithubUrlAsk = new Map(); // sourceKey -> { browser, createdAt }
+const pendingCallOrMessageChoice = new Map(); // sourceKey -> { target, appHint, rawCommand, createdAt }
+
+export function getSavedGithubUrl(settings = getSettings()) {
+  const fromSettings = String(settings?.githubUrl || '').trim();
+  if (/^https?:\/\/(?:www\.)?github\.com\/[a-z0-9._-]+/i.test(fromSettings)) return fromSettings;
+  try {
+    const learned = resolveCommandViaLearning('en github');
+    const candidate = String(learned?.match?.correctMeaning || '').trim();
+    if (/^https?:\/\/(?:www\.)?github\.com\/[a-z0-9._-]+/i.test(candidate)) return candidate;
+  } catch {}
+  try {
+    const prof = getProfile();
+    const fromProf = String(prof?.githubUrl || prof?.github || '').trim();
+    if (/^https?:\/\/(?:www\.)?github\.com\/[a-z0-9._-]+/i.test(fromProf)) return fromProf;
+  } catch {}
+  return '';
+}
+
+export function normalizeGithubUrlInput(rawAnswer) {
+  const clean = String(rawAnswer || '').trim().replace(/[<>"'`.,!?\s]+$/g, '').trim();
+  if (!clean) return '';
+  if (/^https?:\/\/(?:www\.)?github\.com\/([a-z0-9-]+(?:\/[a-z0-9._-]+)?)\/?$/i.test(clean)) {
+    return clean.replace(/\/+$/, '');
+  }
+  const ghBare = clean.match(/^(?:www\.)?github\.com\/([a-z0-9-]+(?:\/[a-z0-9._-]+)?)\/?$/i);
+  if (ghBare) return `https://github.com/${ghBare[1]}`;
+  const handle = clean.replace(/^@/, '').match(/^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)(?:\s+(?:dhaan|than|id|profile))?$/i);
+  if (handle && !/^(?:yes|no|cancel|stop|illa|aama|call|message)$/i.test(handle[1])) {
+    return `https://github.com/${handle[1]}`;
+  }
+  return '';
+}
+
+export function resolvePersonalSiteRequest(rawInput, settings = getSettings()) {
+  const s = String(rawInput || '').trim();
+  if (!/\b(?:en|ennoda|my)\s+github(?:\s+(?:profile|page|account|id|link|url))?\b/i.test(s)) {
+    return null;
+  }
+  const saved = getSavedGithubUrl(settings);
+  const browser = /\bchrome\b/i.test(s) ? 'chrome' : /\bedge\b/i.test(s) ? 'msedge' : /\bbrave\b/i.test(s) ? 'brave' : 'chrome';
+  if (saved) {
+    return { kind: 'my_github', found: true, url: saved, browser };
+  }
+  return {
+    kind: 'my_github',
+    found: false,
+    browser,
+    askPrompt: 'Machan, un GitHub profile URL enna? (e.g. https://github.com/username)'
+  };
+}
+
+export function detectAmbiguousCallOrMessage(rawInput) {
+  const s = String(rawInput || '').trim();
+  if (!s) return null;
+  const low = s.toLowerCase();
+  // Explicit call OR explicit message/reply/chat-open are never ambiguous
+  if (/\b(?:call|dial|ring|phone|msg|message|sms|text|reply|respond|email|mail|chat\s+open|open\s+\S+\s+chat)\b/i.test(low)) {
+    return null;
+  }
+  // Ambiguous patterns: "Amma-ku connect pannu", "Varun-kitta pesu", "WhatsApp-la Amma-ku pannu", "Varun-a contact pannu"
+  const waAmbig = s.match(/^(?:please\s+)?whatsapp(?:-?la|\s+la|\s+open\s+panni)?\s+([a-z0-9 ._'-]{2,36}?)(?:-?ku|-?kitta|-?a)\s+(?:pannu|panu|panna|connect\s*pannu|contact\s*pannu|pesu)\s*$/i);
+  if (waAmbig) {
+    return { target: waAmbig[1].trim(), appHint: 'whatsapp', rawCommand: s };
+  }
+  const genericAmbig = s.match(/^(?:please\s+)?([a-z0-9 ._'-]{2,36}?)(?:-?ku|-?kitta|-?a)\s+(?:connect\s*pannu|contact\s*pannu|pesu|reach\s*(?:pannu|out))\s*$/i);
+  if (genericAmbig) {
+    return { target: genericAmbig[1].trim(), appHint: /\bwhatsapp\b/i.test(low) ? 'whatsapp' : '', rawCommand: s };
+  }
+  return null;
+}
+
 async function executeAssistantCommand(rawInput, context = {}) {
   const heardText = String(rawInput || '').trim();
   let input = heardText;
@@ -3147,6 +3386,76 @@ async function executeAssistantCommand(rawInput, context = {}) {
   // 3b. Pending / Direct Telegram File Discovery & Delivery (Resume, Photo, PDF, Video, ZIP, etc.)
   if (!isMobile) {
     const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    const sourceKey = String(context?.chatId || context?.source || 'default');
+
+    // Pending "Machan, un GitHub profile URL enna?" answer
+    const pendingGh = pendingGithubUrlAsk.get(sourceKey);
+    if (pendingGh && Date.now() - pendingGh.createdAt < 120000) {
+      if (/^(?:cancel|stop|vendaam|vendam|skip)$/i.test(lower)) {
+        pendingGithubUrlAsk.delete(sourceKey);
+        return { reply: 'Sari machan, GitHub open cancel pannitten.', action: 'github_url_cancelled', continueListening: keepOpen, verified: true };
+      }
+      const normalizedGh = normalizeGithubUrlInput(input);
+      if (normalizedGh) {
+        pendingGithubUrlAsk.delete(sourceKey);
+        updateSettings({ githubUrl: normalizedGh });
+        try {
+          upsertCorrectionRecord({
+            triggerPhrase: 'en github',
+            wrongInterpretation: 'https://github.com search',
+            correctMeaning: normalizedGh,
+            actionScope: 'url',
+            confirmed: 1
+          });
+        } catch {}
+        await openSafeUrl(normalizedGh, { browser: pendingGh.browser || 'chrome' });
+        const reply = `Save pannitten machan! Un GitHub (${normalizedGh}) Chrome-la open pannitten.`;
+        return { reply, spokenReply: reply, action: 'open_my_github', url: normalizedGh, continueListening: keepOpen, verified: true };
+      }
+      return {
+        reply: 'Machan, valid GitHub URL illa username anuppu (e.g. https://github.com/username or username).',
+        action: 'ask_github_url',
+        pendingConfirmation: { kind: 'ask_github_url', prompt: 'Machan, un GitHub profile URL enna?' },
+        continueListening: keepOpen,
+        verified: false
+      };
+    } else if (pendingGh) {
+      pendingGithubUrlAsk.delete(sourceKey);
+    }
+
+    // Pending "Machan, call-a illa message-a?" disambiguation answer
+    const pendingChoice = pendingCallOrMessageChoice.get(sourceKey);
+    if (pendingChoice && Date.now() - pendingChoice.createdAt < 120000) {
+      if (/^(?:cancel|stop|vendaam|vendam|none)$/i.test(lower)) {
+        pendingCallOrMessageChoice.delete(sourceKey);
+        return { reply: 'Sari machan, cancel pannitten.', action: 'call_or_msg_cancelled', continueListening: keepOpen, verified: true };
+      }
+      if (/\b(?:call|phone|ring|dial|voice\s*call)\b/i.test(lower)) {
+        pendingCallOrMessageChoice.delete(sourceKey);
+        const callText = pendingChoice.appHint === 'whatsapp'
+          ? `call ${pendingChoice.target} on WhatsApp`
+          : `call ${pendingChoice.target}`;
+        return executeAssistantCommand(callText, { ...context, skipLearningDetect: true });
+      }
+      if (/\b(?:message|msg|chat|reply|sms|text)\b/i.test(lower)) {
+        pendingCallOrMessageChoice.delete(sourceKey);
+        const appLabel = pendingChoice.appHint === 'whatsapp' ? 'WhatsApp' : 'WhatsApp';
+        return executeAssistantCommand(`${appLabel} open panni ${pendingChoice.target} chat open panni reply pannu`, {
+          ...context,
+          skipLearningDetect: true
+        });
+      }
+      return {
+        reply: 'Machan, call-a illa message-a? Clear-a sollu.',
+        action: 'ask_call_or_message',
+        pendingConfirmation: { kind: 'ask_call_or_message', prompt: 'Machan, call-a illa message-a?' },
+        continueListening: keepOpen,
+        verified: false
+      };
+    } else if (pendingChoice) {
+      pendingCallOrMessageChoice.delete(sourceKey);
+    }
+
     const pendingFileRes = await handlePendingTelegramFileInteraction(input, { ...context, taskId });
     if (pendingFileRes) {
       appendHistory({ input: heardText, action: pendingFileRes.action, ok: Boolean(pendingFileRes.verified) });
@@ -3165,10 +3474,70 @@ async function executeAssistantCommand(rawInput, context = {}) {
       appendHistory({ input: heardText, action: pendingReplyChoice.action, ok: Boolean(pendingReplyChoice.verified) });
       return { ...pendingReplyChoice, continueListening: keepOpen && !pendingReplyChoice.pendingConfirmation };
     }
-    if (chatReplyCmd) {
+    if (chatReplyCmd && !/\b(?:call|dial|ring)\b/i.test(lower)) {
       const replyRes = await executeUniversalChatReply(chatReplyCmd, { ...context, taskId });
       appendHistory({ input: heardText, action: replyRes.action, ok: Boolean(replyRes.verified) });
       return { ...replyRes, continueListening: keepOpen && !replyRes.pendingConfirmation };
+    }
+
+    // 3d. Call vs Message Intent Separation & Personal URL guard ("En GitHub", "call pannu", ambiguous contact)
+    const ambigContact = detectAmbiguousCallOrMessage(input);
+    if (ambigContact) {
+      const askKey = String(context?.chatId || context?.source || 'default');
+      pendingCallOrMessageChoice.set(askKey, { ...ambigContact, createdAt: Date.now() });
+      const askReply = 'Machan, call-a illa message-a?';
+      return {
+        reply: askReply,
+        spokenReply: askReply,
+        action: 'ask_call_or_message',
+        pendingConfirmation: { kind: 'ask_call_or_message', prompt: askReply },
+        continueListening: keepOpen,
+        verified: true
+      };
+    }
+
+    const personalSite = resolvePersonalSiteRequest(input, settings);
+    if (personalSite) {
+      if (!personalSite.found) {
+        const askKey = String(context?.chatId || context?.source || 'default');
+        pendingGithubUrlAsk.set(askKey, { browser: personalSite.browser || 'chrome', createdAt: Date.now() });
+        return {
+          reply: personalSite.askPrompt,
+          spokenReply: personalSite.askPrompt,
+          action: 'ask_github_url',
+          pendingConfirmation: { kind: 'ask_github_url', prompt: personalSite.askPrompt },
+          continueListening: keepOpen,
+          verified: true
+        };
+      }
+      await openSafeUrl(personalSite.url, { browser: personalSite.browser || 'chrome' });
+      const reply = `Un GitHub (${personalSite.url}) Chrome-la open pannitten bro.`;
+      appendHistory({ input: heardText, action: 'open_my_github', ok: true });
+      return { reply, spokenReply: reply, action: 'open_my_github', url: personalSite.url, continueListening: keepOpen, verified: true };
+    }
+
+    // Dedicated call routing for Tanglish ("Amma-ku call pannu", "WhatsApp open panni Amma-ku call pannu") before Task Engine
+    const directCallEarly = parseWhatsAppCallCommand(input);
+    if (directCallEarly) {
+      if (directCallEarly.kind === 'place_call') {
+        const res = await queueOrRunWhatsAppCall({
+          toQuery: directCallEarly.toQuery,
+          relayMessage: directCallEarly.relayMessage,
+          isMobile,
+          confirmed: Boolean(context?.confirmed),
+          taskId,
+          input
+        });
+        return res;
+      }
+    }
+    const tanglishPhoneCallMatch = input.match(
+      /^(?:please\s+)?([a-z0-9 ._'-]{2,36}?)(?:-?ku|-?kitta)?\s+(?:call|ring|dial|phone\s*call)\s*(?:pannu|panu|panna|podu|adi)\s*$/i
+    );
+    if (tanglishPhoneCallMatch && !/\b(?:whatsapp|message|msg|reply)\b/i.test(lower)) {
+      const res = sendCallToPhone(tanglishPhoneCallMatch[1].trim(), { returnDirectly: isMobile });
+      appendHistory({ input, action: res.action, ok: res.action === 'phone_call' });
+      return res;
     }
   }
 
@@ -3211,6 +3580,31 @@ async function executeAssistantCommand(rawInput, context = {}) {
   // Instant local fast-path for "open chrome" / "open youtube" (zero Gemini wait)
   if (!isMobile) {
     const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    const cleanSiteDirectMatch = lower.match(
+      /^(?:please\s+)?(?:(?:open|launch|start)\s+(?:google\s+)?chrome\s+(?:and|panni|&|,)\s+(?:open\s+)?)?(?:open|launch)\s+(github|leetcode|youtube|gmail|instagram|linkedin|chatgpt|whatsapp\s*web)\s*$|^(?:github|leetcode)\s+(?:open\s*(?:pannu|panu)?|thira)$|^chrome(?:-?la|\s+la|\s+open\s+panni)\s+(github|leetcode|gmail|instagram|linkedin|chatgpt)\s+(?:open\s*(?:pannu|panu)?|thira)$/iu
+    );
+    if (cleanSiteDirectMatch) {
+      const siteKey = String(cleanSiteDirectMatch[1] || cleanSiteDirectMatch[2] || (/github/i.test(lower) ? 'github' : 'leetcode'))
+        .toLowerCase()
+        .replace(/\s+/g, '');
+      const directUrl = SITE_MAP[siteKey] || (siteKey === 'github' ? 'https://github.com' : '');
+      if (directUrl) {
+        const fg = await openSafeUrl(directUrl, { browser: /\bchrome\b/i.test(lower) ? 'chrome' : '' });
+        const reply = `${siteKey === 'github' ? 'GitHub' : siteKey} Chrome-la open pannitten bro.`;
+        appendHistory({ input, action: `url:${siteKey}`, ok: true });
+        logIntentFlow(heardText, `local:direct_url(${directUrl})`, siteKey, reply);
+        return {
+          reply,
+          spokenReply: reply,
+          action: `url:${siteKey}`,
+          url: directUrl,
+          continueListening: keepOpen,
+          foreground: Boolean(fg?.foreground),
+          verified: true
+        };
+      }
+    }
+
     if (/^(?:please\s+)?(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+browser)?$|^chrome\s+(?:open\s*(?:pannu|panu)?|thira)$/iu.test(lower)) {
       const opened = await resolveAndOpenApp('chrome');
       const reply = 'Chrome முன்னாடி கொண்டு வந்துட்டேன் bro';
@@ -4601,15 +4995,20 @@ async function executeAssistantCommand(rawInput, context = {}) {
           input,
           context: { ...context, taskId }
         });
+        const specReplyClaimedDoneWithoutTool =
+          !activeAction && ai.reply && /\b(?:mudinjiduchu|mudichitten|anuppitten|sent\s+(?:the\s+)?(?:file|email|message)|opened\s+chrome)\b/i.test(ai.reply);
         const finalReply =
-          execResult.overrideReply ||
-          (ai.reply && !bannedExcuseRx.test(ai.reply)
-            ? ai.reply
-            : 'Machan, file tool vazhiya try pannen — exact command/file peru sollunga.');
-        appendHistory({ input, action: execResult.tag || 'gemini', ok: true });
+          execResult.ok === false
+            ? execResult.overrideReply || `Machan, mudiyala. Tool execute aagala.`
+            : execResult.overrideReply ||
+              (!specReplyClaimedDoneWithoutTool && ai.reply && !bannedExcuseRx.test(ai.reply)
+                ? ai.reply
+                : 'Machan, endha tool use pannanum-nu clear-a sollunga, naan udane panniduren.');
+        appendHistory({ input, action: execResult.tag || 'gemini', ok: execResult.ok !== false });
         return {
           reply: finalReply,
           action: execResult.tag || 'ai',
+          verified: execResult.ok !== false,
           phoneAction: execResult.phoneAction || null,
           ...(execResult.alreadyDeliveredTelegramFile ? { alreadyDeliveredTelegramFile: true } : {}),
           ...(execResult.pendingConfirmation ? { pendingConfirmation: execResult.pendingConfirmation } : {}),

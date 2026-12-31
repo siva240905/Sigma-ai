@@ -89,6 +89,16 @@ export function parseWhatsAppCallCommand(rawInput) {
       /^(?:please\s+|can you\s+|could you\s+)?whatsapp\s+(?:voice\s+|audio\s+)?call\s+(?:to\s+)?(.+)$/i
     );
   }
+  if (!m) {
+    m = clean.match(
+      /^(?:please\s+)?(?:whatsapp(?:-?la|\s+la|\s+open\s+panni|\s+and)?\s+)?(.+?)(?:-?ku|-?kitta|-?a)?\s+whatsapp(?:-?la|\s+la)?\s+(?:call|ring|dial)\s*(?:pannu|panu|panna|podu|adi)?(?:\s+(.+))?$/i
+    );
+  }
+  if (!m) {
+    m = clean.match(
+      /^(?:please\s+)?whatsapp(?:-?la|\s+la|\s+open\s+panni|\s+open\s+and)\s+(.+?)(?:-?ku|-?kitta)\s+(?:call|ring|dial)\s*(?:pannu|panu|panna|podu|adi)(?:\s+(.+))?$/i
+    );
+  }
   if (!m) return null;
 
   let toPart = String(m[1] || '').trim();

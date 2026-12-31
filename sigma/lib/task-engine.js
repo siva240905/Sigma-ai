@@ -35,6 +35,7 @@ function normalizeGoalText(rawInput) {
 
 const FIVE_GATES_RX = /\b(?:login|sign\s*in(?:\s+to)?|enter\s+(?:your\s+)?password|passwd|passcode|otp|one[\s-]?time\s*password|verification\s+code|2fa|captcha|recaptcha|hcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|payment|pay\s+now|checkout|card\s+number|cvv|cvc|upi\s*pin|delete\s+(?:account|repository|repo|forever)|permanently\s+delete|erase\s+all)\b/i;
 const STEP_TIMEOUT_MS = 10000;
+const APP_LAUNCH_TIMEOUT_MS = 25000;
 
 const runtimeDeps = {
   launchApp: null,
@@ -348,6 +349,57 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
     }
   }
 
+  // Template 4b: Direct Website Open ("Open Chrome and open GitHub", "Open Chrome and open my GitHub", "Chrome-la LeetCode open pannu")
+  const DIRECT_SITE_URLS = {
+    github: 'https://github.com',
+    leetcode: 'https://leetcode.com',
+    youtube: 'https://www.youtube.com',
+    gmail: 'https://mail.google.com',
+    instagram: 'https://www.instagram.com',
+    linkedin: 'https://www.linkedin.com',
+    chatgpt: 'https://chatgpt.com',
+    whatsapp: 'https://web.whatsapp.com'
+  };
+  const isMyGithubGoal = /\b(?:en|ennoda|my)\s+github(?:\s+(?:profile|page|account|link|url))?\b/i.test(cleanGoal);
+  if (isMyGithubGoal) {
+    const savedGh = String(curSettings?.githubUrl || '').trim();
+    const browser = extractRequestedBrowserFromGoal(cleanGoal);
+    if (/^https?:\/\/(?:www\.)?github\.com\/\S+/i.test(savedGh)) {
+      return {
+        taskType: 'direct_url_open',
+        steps: [
+          mkStep(1, `Open & focus ${browser}`, 'open_app', { app: browser }),
+          mkStep(2, `Open saved GitHub (${savedGh})`, 'open_url', { url: savedGh, browser })
+        ]
+      };
+    }
+    return {
+      taskType: 'ask_github_url',
+      steps: [
+        mkStep(1, 'Ask user for GitHub profile URL (not saved yet)', 'ask_github_url', { browser })
+      ]
+    };
+  }
+  const directSiteKeys = Object.keys(DIRECT_SITE_URLS).join('|');
+  const directSiteRx = new RegExp(`\\b(${directSiteKeys})\\b`, 'i');
+  const explicitUrlMatch = cleanGoal.match(/https?:\/\/[^\s"'<>]+|(?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|in|ai)(?:\/\S*)?/i);
+  if (!/\bsearch\b/i.test(cleanGoal) && (directSiteRx.test(cleanGoal) || explicitUrlMatch) && !/\b(?:whatsapp\s+desktop|chat\s+open|call|message|msg|reply)\b/i.test(cleanGoal)) {
+    const mSite = cleanGoal.match(directSiteRx);
+    const url = explicitUrlMatch
+      ? (/^https?:\/\//i.test(explicitUrlMatch[0]) ? explicitUrlMatch[0] : `https://${explicitUrlMatch[0]}`)
+      : DIRECT_SITE_URLS[String(mSite[1]).toLowerCase()];
+    const browser = extractRequestedBrowserFromGoal(cleanGoal);
+    if (url) {
+      return {
+        taskType: 'direct_url_open',
+        steps: [
+          mkStep(1, `Open & focus ${browser}`, 'open_app', { app: browser }),
+          mkStep(2, `Open direct URL ${url}`, 'open_url', { url, browser })
+        ]
+      };
+    }
+  }
+
   // Template 5: Lightweight Gemini Dynamic Planner (with chained deterministic fallback)
   if (curSettings?.geminiApiKey && typeof runtimeDeps.askGeminiJsonText === 'function') {
     try {
@@ -367,6 +419,7 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
         `- "scroll" (params: {"direction":"down|up","appHint":""})`,
         `- "wait" (params: {"ms":1500})`,
         `- "vision_goal" (params: {"goal":"specific screen step","appHint":""})`,
+        `Rules: NEVER use vision_goal or uia_click to open an app (ALWAYS use "open_app"). For known websites/domains, ALWAYS use "open_url" directly without searching.`,
         `Return ONLY JSON: {"steps":[{"title":"short step title","kind":"...","params":{...}}]}`
       ].join('\n');
       const raw = await runtimeDeps.askGeminiJsonText(prompt, curSettings);
@@ -576,12 +629,24 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
     return { ok: true, detail: `Dry-run verified: ${step.title}`, step };
   }
 
-  if (kind === 'open_app_verify') {
+  if (kind === 'ask_github_url') {
+    return {
+      pausedSafety: true,
+      reason: 'Machan, un GitHub profile URL enna? (e.g. https://github.com/username)'
+    };
+  }
+
+  if (kind === 'open_app' || kind === 'open_app_verify') {
     if (!runtimeDeps.launchApp) throw new Error('launchApp dependency missing');
-    const opened = await runtimeDeps.launchApp(p.app || 'chrome');
-    if (!opened) throw new Error(`Could not open ${p.app}`);
-    await waitForWindowSettled(p.app, { timeoutMs: 4500 }, signal);
-    return { ok: true, detail: `Opened & focused ${opened.label || p.app}` };
+    const appTarget = p.app || step.title.replace(/^(?:open|launch|start)\s+(?:&\s*focus\s+)?/i, '').trim() || 'chrome';
+    const opened = await runtimeDeps.launchApp(appTarget);
+    if (!opened || opened.ok === false) {
+      throw new Error(opened?.errorReason || `Could not open ${appTarget} within 20s`);
+    }
+    return {
+      ok: true,
+      detail: `Opened & focused ${opened.label || appTarget} (${opened.windowTitle || opened.method || 'process'})`
+    };
   }
 
   if (kind === 'open_url') {
@@ -904,15 +969,25 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
       visionTarget: p.target || step.title,
       settings
     });
-    if (!res.ok) throw new Error(`Element "${p.target || step.title}" not found`);
+    if (!res.ok) throw new Error(`Machan, "${p.target || step.title}" screen-la theriyala`);
     return { ok: true, detail: `Clicked ${res.label} (${res.method})` };
   }
 
   if (kind === 'type_text') {
     const gate = detectUniversalSafetyGate({ stepTitle: step.title, textToType: p.text });
     if (gate.blocked) return { pausedSafety: true, reason: gate.reason };
-    await runFreefallInput({ action: 'paste', text: String(p.text || ''), replace_all: Boolean(p.replaceAll) });
-    return { ok: true, detail: `Typed "${String(p.text || '').slice(0, 40)}"` };
+    const txt = String(p.text || '');
+    await runFreefallInput({ action: 'paste', text: txt, replace_all: Boolean(p.replaceAll) });
+    await new Promise((r) => setTimeout(r, 280));
+    const uiaAfterType = await inspectUiAutomation({ appHint: p.appHint || '' }).catch(() => ({ ok: false, elements: [] }));
+    const shortProbe = txt.trim().slice(0, 16).toLowerCase();
+    const focusedMatch = shortProbe && (uiaAfterType.elements || []).some(
+      (e) => (e.hasFocus && String(e.value || '').toLowerCase().includes(shortProbe)) || String(e.name || '').toLowerCase().includes(shortProbe)
+    );
+    return {
+      ok: true,
+      detail: focusedMatch ? `Typed "${txt.slice(0, 40)}" & verified on screen` : `Typed "${txt.slice(0, 40)}"`
+    };
   }
 
   if (kind === 'press_key') {
@@ -928,6 +1003,16 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
   if (kind === 'wait') {
     await new Promise((r) => setTimeout(r, Math.max(300, Math.min(10000, Number(p.ms || 1200)))));
     return { ok: true, detail: `Waited ${p.ms || 1200}ms` };
+  }
+
+  // Safety net: if a dynamic step title is still "Open <App>", NEVER click desktop icons via vision
+  const fallbackOpenMatch = String(step.title || '').match(/^(?:open|launch|start)\s+(?:the\s+)?([a-z0-9 ._+-]{2,30})$/i);
+  if (fallbackOpenMatch && fallbackOpenMatch[1] && runtimeDeps.launchApp) {
+    const opened = await runtimeDeps.launchApp(fallbackOpenMatch[1].trim());
+    if (!opened || opened.ok === false) {
+      throw new Error(opened?.errorReason || `Could not open ${fallbackOpenMatch[1].trim()}`);
+    }
+    return { ok: true, detail: `Opened & focused ${opened.label || fallbackOpenMatch[1].trim()}` };
   }
 
   // Fallback: vision-guided step
@@ -946,32 +1031,29 @@ function formatTaskCompletionReport(task) {
   const doneList = (task.plan || []).map((s, i) => `${s.done ? '✅' : '❌'} ${i + 1}. ${s.title}${s.detail ? ` (${s.detail})` : ''}`).join('\n');
   if (task.status === 'completed') {
     return [
+      `Machan, mudinjiduchu. ${task.resultSummary || 'Ella step-um complete aagiduchu.'}`,
       `Goal: ${task.goal}`,
       `Status: Mudinjiduchu ✅`,
-      `Result: ${task.resultSummary || 'All steps completed.'}`,
       doneList
     ].join('\n');
   }
   if (task.status === 'paused_safety') {
     return [
+      `Machan, safety pause ⚠️ Step ${task.currentStepIndex + 1}-la ninnuduchu.`,
       `Goal: ${task.goal}`,
-      `Status: Safety Pause ⚠️`,
-      `Step ${task.currentStepIndex + 1}/${task.plan.length}: ${task.plan[task.currentStepIndex]?.title || ''}`,
       `Reason: ${task.errorReason}`
     ].join('\n');
   }
   if (task.status === 'stopped') {
     return [
-      `Goal: ${task.goal}`,
-      `Status: Stopped by you`,
-      `Stopped at Step ${task.currentStepIndex + 1}/${task.plan.length}`
+      `Machan, stop pannitten. Step ${task.currentStepIndex + 1}/${task.plan.length}-la ninnuduchu.`,
+      `Goal: ${task.goal}`
     ].join('\n');
   }
   return [
-    `Goal: ${task.goal}`,
-    `Status: Mudiyala ❌`,
-    `Stopped at: Step ${task.currentStepIndex + 1}/${task.plan.length} (${task.plan[task.currentStepIndex]?.title || 'unknown'})`,
-    `Reason: ${task.errorReason || 'Step failed repeatedly'}`
+    `Machan, mudiyala. Step ${task.currentStepIndex + 1}-la ninnuduchu.`,
+    `Reason: ${task.errorReason || 'Step failed repeatedly'}`,
+    `Goal: ${task.goal}`
   ].join('\n');
 }
 
@@ -1035,7 +1117,8 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
 
       try {
         let stepTimer = null;
-        const stepTimeoutMs = Number(runtimeDeps.stepTimeoutMs || STEP_TIMEOUT_MS);
+        const isLaunchOrUrlStep = /^(?:open_app|open_app_verify|open_url|chrome_open_search|leetcode_open_daily)$/.test(task.plan[idx]?.kind || '');
+        const stepTimeoutMs = Number(runtimeDeps.stepTimeoutMs || (isLaunchOrUrlStep ? APP_LAUNCH_TIMEOUT_MS : STEP_TIMEOUT_MS));
         const res = await Promise.race([
           executeUniversalStep(task, task.plan[idx], { dryRun, signal }),
           new Promise((_, reject) => {

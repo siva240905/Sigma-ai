@@ -518,7 +518,7 @@ export async function runComputerUseLoop({
           if (sameErrorCount >= 2) {
             return {
               ok: false,
-              reply: 'Element exact position screen-la kandupudikka mudiyala bro — screen-la target theriyuthaa nu check pannunga.',
+              reply: `Machan, ${stepJson.target || chatTarget || 'target'} screen-la theriyala — konjam screen check pannunga.`,
               action: 'agent_stopped_error',
               steps: logs,
               verified: false
@@ -591,7 +591,7 @@ export async function runComputerUseLoop({
     if (sameErrorCount > 2) {
       return {
         ok: false,
-        reply: `Same step "${nextStep.target || nextStep.action}" rendu thadava retry panni mudiyala bro — screen-la element sariya theriyala, konjam check pannunga.`,
+        reply: `Machan, "${nextStep.target || nextStep.action}" screen-la theriyala (2 thadava retry panni fail aachu).`,
         action: 'agent_stopped_repeat',
         steps: logs,
         verified: false
@@ -616,7 +616,7 @@ export async function runComputerUseLoop({
 
   return {
     ok: false,
-    reply: `12 steps aagiduchu bro, aana "${goal}" mudiyala — screen-la enna issue irukku-nu sollunga.`,
+    reply: `Machan, mudiyala. 12 steps mela aagiduchu, adhunala niruththitten ("${goal}"). Screen-la enna issue irukku-nu sollunga.`,
     action: 'agent_max_steps',
     steps: logs,
     visionCalls,
