@@ -54,9 +54,12 @@ export function mountHoloOrb(canvas) {
       rafId = 0;
       return;
     }
-    rafId = requestAnimationFrame(draw);
-    const interval = state === 'idle' ? 500 : 40;
-    if (now - lastFrame < interval) return;
+    const interval = state === 'idle' ? 1000 : 200;
+    if (now - lastFrame < interval) {
+      rafId = requestAnimationFrame(draw);
+      return;
+    }
+    rafId = state === 'idle' ? 0 : requestAnimationFrame(draw);
     lastFrame = now;
     phase += state === 'thinking' ? 0.16 : 0.12;
 
@@ -176,6 +179,9 @@ export function mountHoloOrb(canvas) {
     setState(next) {
       state = next || 'idle';
       lastFrame = 0;
+      if (!document.hidden && !rafId) {
+        rafId = requestAnimationFrame(draw);
+      }
     }
   };
 }

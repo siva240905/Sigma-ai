@@ -2116,6 +2116,17 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     startWhatsAppCallScreening();
   }
 
+  // Lightweight 60s RAM watchdog: alerts with exact module/buffer breakdown if RSS > 150 MB
+  setInterval(() => {
+    const mu = process.memoryUsage();
+    const rssMb = Math.round((mu.rss / 1048576) * 10) / 10;
+    if (rssMb > 150) {
+      console.log(
+        `[SIGMA RAM ALERT] rssMb=${rssMb}MB (>150MB limit) | heapUsed=${Math.round(mu.heapUsed / 1048576)}MB | heapTotal=${Math.round(mu.heapTotal / 1048576)}MB | external=${Math.round(mu.external / 1048576)}MB | arrayBuffers=${Math.round(mu.arrayBuffers / 1048576)}MB | sseClients=${sseClients.size} | pluginsLoaded=${getLoadedPluginCount()}`
+      );
+    }
+  }, 60000).unref();
+
   startCloudBrainLoop({
     onCommand: (input, ctx) => processAssistantInput(input, ctx),
     onQueuedExecution: (input, result) => {

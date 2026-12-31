@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getSettings } from './storage.js';
 import {
+  cancelAllActiveMultiStepTasksDb,
   createMultiStepTaskRecord,
   getActiveRunningMultiStepTask,
   getMultiStepTaskById,
@@ -33,6 +34,7 @@ function normalizeGoalText(rawInput) {
 }
 
 const FIVE_GATES_RX = /\b(?:login|sign\s*in(?:\s+to)?|enter\s+(?:your\s+)?password|passwd|passcode|otp|one[\s-]?time\s*password|verification\s+code|2fa|captcha|recaptcha|hcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|payment|pay\s+now|checkout|card\s+number|cvv|cvc|upi\s*pin|delete\s+(?:account|repository|repo|forever)|permanently\s+delete|erase\s+all)\b/i;
+const STEP_TIMEOUT_MS = 10000;
 
 const runtimeDeps = {
   launchApp: null,
@@ -49,7 +51,22 @@ const runtimeDeps = {
 
 let activeWorkerTaskId = null;
 let activeAbortController = null;
+let taskEpoch = 0;
 let resumeBootScheduled = false;
+
+export function cancelAllActiveMultiStepTasks(reason = 'Cancelled by new command') {
+  taskEpoch += 1;
+  if (activeAbortController) {
+    try { activeAbortController.abort(); } catch {}
+    activeAbortController = null;
+  }
+  activeWorkerTaskId = null;
+  const changes = cancelAllActiveMultiStepTasksDb(reason);
+  if (changes > 0) {
+    console.log(`[SIGMA EXEC] cancelled=${changes} active task(s) | reason="${reason}"`);
+  }
+  return changes;
+}
 
 export function configureTaskEngineDeps(deps = {}) {
   Object.assign(runtimeDeps, deps);
@@ -257,21 +274,44 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
     };
   }
 
-  // Template 3: WhatsApp Chat Navigation (+ optional exact message)
+  // Template 3a: Strict Search Bar Click & Type flow ("WhatsApp open panni search bar click panni Varun type pannu")
+  if (
+    /\b(?:search\s*bar|search\s*box|search\s*input)\b/i.test(low) &&
+    /\b(?:click|tap|press|focus|type)\b/i.test(low)
+  ) {
+    const appM = cleanGoal.match(/\b(whatsapp|chrome|telegram|edge|brave|notepad|explorer)\b/i);
+    const appName = appM ? appM[1].toLowerCase() : 'whatsapp';
+    const typeM =
+      cleanGoal.match(/(?:click(?:\s+panni)?|search\s*(?:bar|box|input)(?:\s+click\s+panni)?)\s+(.+?)\s+type(?:\s*(?:pannu|panu|panna))?$/i) ||
+      cleanGoal.match(/\btype\s+["']?(.+?)["']?$/i);
+    const textToType = (typeM?.[1] || '').replace(/^(?:and|then|panni|lo|la)\s+/i, '').replace(/["']/g, '').trim();
+    const steps = [
+      mkStep(1, `Open & focus ${appName}`, 'open_app_verify', { app: appName }),
+      mkStep(2, `Find & click Search bar (verify focus)`, 'click_search_bar_verify', { appHint: appName, targetQuery: 'search' })
+    ];
+    if (textToType) {
+      steps.push(mkStep(3, `Type "${textToType}" & verify on screen`, 'type_into_focused_and_verify', { appHint: appName, text: textToType }));
+    }
+    return { taskType: 'search_click_and_type', steps };
+  }
+
+  // Template 3b: WhatsApp Chat Navigation (+ optional exact message)
   if (/\bwhatsapp\b/i.test(low) && /\b(?:chat|open|msg|message|send|anuppu)\b/i.test(low)) {
     const chatMatch =
       cleanGoal.match(/whatsapp(?:-la|\s+la|\s+open\s+panni|\s+open\s+and|\s+and|\s*,)?\s+(?:open\s+)?([a-z0-9 ._'-]{2,40}?)(?:-ku|\s+chat|\s+msg|\s+message)/i) ||
       cleanGoal.match(/(?:open|show)\s+([a-z0-9 ._'-]{2,40}?)\s+chat/i);
-    const chatTarget = (chatMatch?.[1] || '').replace(/^(?:the|my|open)\s+/i, '').trim() || 'WhatsApp';
-    const exactMsg = extractExactUserMessage(cleanGoal);
-    const steps = [
-      mkStep(1, 'Open & focus WhatsApp Desktop', 'open_app_verify', { app: 'whatsapp' }),
-      mkStep(2, `Search & open "${chatTarget}" chat`, 'whatsapp_open_chat', { chatTarget })
-    ];
-    if (exactMsg) {
-      steps.push(mkStep(3, `Type & send exact message to "${chatTarget}"`, 'whatsapp_send_exact_msg', { chatTarget, message: exactMsg }));
+    const chatTarget = (chatMatch?.[1] || '').replace(/^(?:the|my|open)\s+/i, '').trim();
+    if (chatTarget && chatTarget.toLowerCase() !== 'whatsapp') {
+      const exactMsg = extractExactUserMessage(cleanGoal);
+      const steps = [
+        mkStep(1, 'Open & focus WhatsApp Desktop', 'open_app_verify', { app: 'whatsapp' }),
+        mkStep(2, `Search & open "${chatTarget}" chat`, 'whatsapp_open_chat', { chatTarget })
+      ];
+      if (exactMsg) {
+        steps.push(mkStep(3, `Type & send exact message to "${chatTarget}"`, 'whatsapp_send_exact_msg', { chatTarget, message: exactMsg }));
+      }
+      return { taskType: 'whatsapp_chat_flow', steps };
     }
-    return { taskType: 'whatsapp_chat_flow', steps };
   }
 
   // Template 4: Chrome/YouTube Search & Open First Result / Video
@@ -776,6 +816,87 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
     return { ok: true, detail: `Submit verdict: ${task.payload.verdict}` };
   }
 
+  if (kind === 'click_search_bar_verify') {
+    const appHint = String(p.appHint || '').trim();
+    const isSearchElem = (el) => {
+      const hay = `${el?.name || ''} ${el?.automationId || ''}`.toLowerCase();
+      return /\bsearch\b|search\s*input|search\s*box|search\s*bar|search\s*or\s*start/i.test(hay);
+    };
+    const scoreSearchElem = (el) => {
+      let s = 0;
+      if (el.type === 'Edit') s += 40;
+      else if (el.type === 'Button' || el.type === 'Group' || el.type === 'Custom') s += 20;
+      const hay = `${el.name || ''} ${el.automationId || ''}`.toLowerCase();
+      if (/search\s*(?:input|or\s*start|chat|box|bar)/i.test(hay)) s += 25;
+      else if (/\bsearch\b/i.test(hay)) s += 15;
+      if (el.isFocusable) s += 10;
+      return s;
+    };
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (signal?.aborted) throw new Error('TASK_ABORTED');
+      const uia = await inspectUiAutomation({ appHint }).catch(() => ({ ok: false, elements: [] }));
+      const wb = uia.winBounds || { left: 0, top: 0, width: uia.screenW || 1920, height: uia.screenH || 1080 };
+      const cands = (uia.elements || [])
+        .filter((e) => isSearchElem(e) && e.x >= wb.left && e.x <= wb.left + wb.width && e.y >= wb.top && e.y <= wb.top + wb.height)
+        .sort((a, b) => scoreSearchElem(b) - scoreSearchElem(a) || a.y - b.y);
+
+      if (!cands.length) {
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        throw new Error('Machan, search bar kandupudikka mudiyala.');
+      }
+
+      const targetEl = cands[0];
+      console.log(
+        `[SIGMA EXEC] click="${targetEl.name || targetEl.automationId}" (${targetEl.type}) @ (${targetEl.x}, ${targetEl.y}) [dpi=${uia.dpiPct || 100}% win="${uia.windowTitle}"]`
+      );
+      await runSigmaPointer({ op: 'move', x: targetEl.x, y: targetEl.y, label: 'Search bar', ripple: true, autoHideMs: 1600 }).catch(() => {});
+      await runFreefallInput({ action: 'click', x: targetEl.x, y: targetEl.y, button: 'left', count: 1 });
+      await new Promise((r) => setTimeout(r, 260));
+
+      const after = await inspectUiAutomation({ appHint }).catch(() => ({ ok: false, elements: [] }));
+      const focusedSearch = (after.elements || []).find(
+        (e) => e.hasFocus && (isSearchElem(e) || (e.type === 'Edit' && Math.hypot(e.x - targetEl.x, e.y - targetEl.y) <= 60))
+      );
+      if (focusedSearch) {
+        return {
+          ok: true,
+          detail: `Clicked "${targetEl.name || 'Search'}" @ (${targetEl.x}, ${targetEl.y}) [dpi=${uia.dpiPct || 100}%] & focus verified`
+        };
+      }
+      console.log(`[SIGMA EXEC] search focus verify attempt=${attempt} miss -> ${attempt === 1 ? 'retrying click' : 'aborting'}`);
+    }
+    throw new Error('Machan, search bar kandupudikka mudiyala.');
+  }
+
+  if (kind === 'type_into_focused_and_verify') {
+    const appHint = String(p.appHint || '').trim();
+    const txt = String(p.text || '').trim();
+    if (!txt) throw new Error('Type panna text illa');
+    const gate = detectUniversalSafetyGate({ stepTitle: step.title, textToType: txt });
+    if (gate.blocked) return { pausedSafety: true, reason: gate.reason };
+
+    // Paste into already-focused Search box (do NOT click a blind coordinate!)
+    await runFreefallInput({ action: 'paste', text: txt, replace_all: false });
+    await new Promise((r) => setTimeout(r, 380));
+
+    const verifyUia = await inspectUiAutomation({ appHint }).catch(() => ({ ok: false, elements: [] }));
+    const typedFound = (verifyUia.elements || []).some(
+      (e) =>
+        (e.hasFocus && e.value && e.value.toLowerCase().includes(txt.toLowerCase())) ||
+        (e.type !== 'Edit' && String(e.name || '').toLowerCase().includes(txt.toLowerCase()))
+    );
+    return {
+      ok: true,
+      detail: typedFound
+        ? `Typed "${txt}" in Search box & verified on screen`
+        : `Typed "${txt}" into focused Search box`
+    };
+  }
+
   if (kind === 'uia_click') {
     const res = await clickViaUiaOrVision({
       appHint: p.appHint || '',
@@ -877,9 +998,9 @@ async function notifyTaskFinished(task, { dryRun = false } = {}) {
 }
 
 export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
+  const myEpoch = taskEpoch;
   let task = getMultiStepTaskById(taskId);
-  if (!task || task.status === 'completed' || task.status === 'stopped' || task.status === 'failed') {
-    drainNextQueuedTask({ dryRun }).catch(() => {});
+  if (!task || task.status === 'completed' || task.status === 'stopped' || task.status === 'failed' || task.status === 'cancelled') {
     return task;
   }
 
@@ -901,19 +1022,36 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
         updateMultiStepTaskRecord(task.id, { currentStepIndex: idx + 1 });
         continue;
       }
-      if (signal.aborted) {
-        task = updateMultiStepTaskRecord(task.id, { status: 'stopped', errorReason: 'Stopped by user' });
-        await notifyTaskFinished(task, { dryRun });
+      if (signal.aborted || myEpoch !== taskEpoch) {
+        task = updateMultiStepTaskRecord(task.id, { status: 'stopped', errorReason: 'Stopped/cancelled' });
         return task;
       }
 
       task.plan[idx].status = 'running';
       task.plan[idx].attempts = Number(task.plan[idx].attempts || 0) + 1;
       task = updateMultiStepTaskRecord(task.id, { currentStepIndex: idx, plan: task.plan });
-      console.log(`[SIGMA TASK] STEP ${idx + 1}/${task.plan.length} id=${task.id}: ${task.plan[idx].title}`);
+      const stepStartedAt = Date.now();
+      console.log(`[SIGMA EXEC] STEP ${idx + 1}/${task.plan.length} | goal="${task.goal}" | step="${task.plan[idx].title}"`);
 
       try {
-        const res = await executeUniversalStep(task, task.plan[idx], { dryRun, signal });
+        let stepTimer = null;
+        const stepTimeoutMs = Number(runtimeDeps.stepTimeoutMs || STEP_TIMEOUT_MS);
+        const res = await Promise.race([
+          executeUniversalStep(task, task.plan[idx], { dryRun, signal }),
+          new Promise((_, reject) => {
+            stepTimer = setTimeout(() => reject(new Error(`Step ${idx + 1} timeout (${Math.round(stepTimeoutMs / 1000)}s limit)`)), stepTimeoutMs);
+          })
+        ]).finally(() => {
+          if (stepTimer) clearTimeout(stepTimer);
+        });
+
+        if (signal.aborted || myEpoch !== taskEpoch) {
+          task = updateMultiStepTaskRecord(task.id, { status: 'stopped', errorReason: 'Stopped/cancelled' });
+          return task;
+        }
+        const tookSec = ((Date.now() - stepStartedAt) / 1000).toFixed(2);
+        console.log(`[SIGMA EXEC] STEP_OK ${idx + 1}/${task.plan.length} | took=${tookSec}s | detail="${res?.detail || 'ok'}"`);
+
         if (res?.pausedSafety) {
           task.plan[idx].status = 'paused_safety';
           task = updateMultiStepTaskRecord(task.id, {
@@ -928,7 +1066,7 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
         // Tick step off cleanly and save payload/progress immediately to SQLite!
         task.plan[idx].done = true;
         task.plan[idx].status = 'done';
-        task.plan[idx].detail = String(res?.detail || 'Done').slice(0, 200);
+        task.plan[idx].detail = `${String(res?.detail || 'Done').slice(0, 175)} (${tookSec}s)`;
         repeatErrCount = 0;
         lastErrSig = '';
         task = updateMultiStepTaskRecord(task.id, {
@@ -937,9 +1075,24 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
           payload: task.payload
         });
       } catch (err) {
-        if (err.message === 'TASK_ABORTED' || signal.aborted) {
+        const tookSec = ((Date.now() - stepStartedAt) / 1000).toFixed(2);
+        if (err.message === 'TASK_ABORTED' || signal.aborted || myEpoch !== taskEpoch) {
           task.plan[idx].status = 'stopped';
           task = updateMultiStepTaskRecord(task.id, { status: 'stopped', plan: task.plan, errorReason: 'Stopped by user' });
+          return task;
+        }
+
+        console.log(`[SIGMA EXEC] STEP_FAIL ${idx + 1}/${task.plan.length} | took=${tookSec}s | reason="${err.message}"`);
+
+        // Immediate stop on explicit "search bar kandupudikka mudiyala" or 10s timeout (don't blindly spin!)
+        if (/kandupudikka mudiyala|timeout/i.test(err.message)) {
+          task.plan[idx].status = 'failed';
+          task = updateMultiStepTaskRecord(task.id, {
+            status: 'failed',
+            plan: task.plan,
+            currentStepIndex: idx,
+            errorReason: err.message
+          });
           await notifyTaskFinished(task, { dryRun });
           return task;
         }
@@ -952,8 +1105,7 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
         updateMultiStepTaskRecord(task.id, { plan: task.plan });
 
         if (repeatErrCount < 2) {
-          // Wrong screen/loading recovery wait before 1 retry
-          await new Promise((r) => setTimeout(r, 900));
+          await new Promise((r) => setTimeout(r, 700));
           idx -= 1;
           continue;
         }
@@ -991,22 +1143,12 @@ export async function runMultiStepWorker(taskId, { dryRun = false } = {}) {
       activeWorkerTaskId = null;
       activeAbortController = null;
     }
-    if (!dryRun) {
-      drainNextQueuedTask({ dryRun: false }).catch(() => {});
-    }
   }
-}
-
-async function drainNextQueuedTask({ dryRun = false } = {}) {
-  if (activeWorkerTaskId || getActiveRunningMultiStepTask()) return null;
-  const next = getNextQueuedMultiStepTask();
-  if (!next) return null;
-  console.log(`[SIGMA TASK] DEQUEUE next task id=${next.id}: ${next.goal}`);
-  return runMultiStepWorker(next.id, { dryRun });
 }
 
 /**
  * Main entrypoint for any multi-step goal across Telegram, Pill, or CLI.
+ * Rule 1: One task at a time — new command immediately cancels any old active task (NO queuing).
  */
 export async function submitUniversalMultiStepTask({
   goal,
@@ -1017,27 +1159,8 @@ export async function submitUniversalMultiStepTask({
   waitForCompletion = false
 } = {}) {
   const cleanGoal = String(goal || '').trim();
+  cancelAllActiveMultiStepTasks('Replaced by new command');
   const planInfo = await buildUniversalTaskPlan(cleanGoal, getSettings());
-  const existingRunning = getActiveRunningMultiStepTask();
-
-  if (existingRunning && !waitForCompletion) {
-    const queued = createMultiStepTaskRecord({
-      goal: cleanGoal,
-      taskType: planInfo.taskType,
-      source,
-      chatId,
-      replyToMsgId: replyToMessageId,
-      status: 'queued',
-      plan: planInfo.steps
-    });
-    const curStepNum = Math.min(existingRunning.plan.length, existingRunning.currentStepIndex + 1);
-    return {
-      reply: `Sari machan, ippo "${existingRunning.goal}" (Step ${curStepNum}/${existingRunning.plan.length}) nadakkudhu. Adhu mudinjadhum "${cleanGoal}" start panniduren (Queue ID: ${queued.id}).`,
-      action: 'universal_task_queued',
-      task: queued,
-      verified: true
-    };
-  }
 
   const created = createMultiStepTaskRecord({
     goal: cleanGoal,
@@ -1126,11 +1249,10 @@ export function getTaskEngineStatusReport() {
 export function stopActiveMultiStepTask() {
   const running = getActiveRunningMultiStepTask();
   if (!running) {
+    cancelAllActiveMultiStepTasks('Stopped by user');
     return { reply: 'Stop panna ippo endha task-um nadakkala bro.', action: 'universal_task_stop_none', verified: false };
   }
-  if (activeAbortController) {
-    activeAbortController.abort();
-  }
+  cancelAllActiveMultiStepTasks('Stopped by user');
   const updated = updateMultiStepTaskRecord(running.id, {
     status: 'stopped',
     errorReason: 'Stopped by user'
@@ -1181,21 +1303,19 @@ export async function resumeInterruptedTasksOnStartup() {
   const interrupted = listInterruptedMultiStepTasks();
   if (!interrupted.length) return [];
 
-  const first = interrupted[0];
+  const first = interrupted[interrupted.length - 1];
+  for (let i = 0; i < interrupted.length - 1; i++) {
+    updateMultiStepTaskRecord(interrupted[i].id, { status: 'cancelled', errorReason: 'Only latest task resumed on restart' });
+  }
   const nextStepIdx = first.plan.findIndex((s) => !s.done);
   const resumeIdx = nextStepIdx >= 0 ? nextStepIdx : first.currentStepIndex;
   updateMultiStepTaskRecord(first.id, { currentStepIndex: resumeIdx });
   console.log(`[SIGMA TASK] Startup auto-resume id=${first.id} at step ${resumeIdx + 1}/${first.plan.length}: ${first.goal}`);
-
-  // Move any other stale 'running' rows cleanly into 'queued' so sequential order holds!
-  for (let i = 1; i < interrupted.length; i++) {
-    updateMultiStepTaskRecord(interrupted[i].id, { status: 'queued' });
-  }
 
   setTimeout(() => {
     runMultiStepWorker(first.id, { dryRun: false }).catch((err) => {
       console.log(`[SIGMA TASK] Startup resume error: ${err.message}`);
     });
   }, 1500);
-  return interrupted;
+  return [first];
 }

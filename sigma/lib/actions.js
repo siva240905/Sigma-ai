@@ -91,6 +91,7 @@ import {
 } from './learning-memory.js';
 import { confirmCorrectionRecord, upsertCorrectionRecord } from './memory-db.js';
 import {
+  cancelAllActiveMultiStepTasks,
   configureTaskEngineDeps,
   getTaskEngineStatusReport,
   isMultiStepGoalCommand,
@@ -100,11 +101,13 @@ import {
   submitUniversalMultiStepTask
 } from './task-engine.js';
 import {
+  clearPendingTelegramFileState,
   executeTelegramFileSendRequest,
   handlePendingTelegramFileInteraction,
   parseTelegramFileRequest
 } from './telegram-files.js';
 import {
+  clearPendingChatReplyState,
   configureChatReplyDeps,
   executeUniversalChatReply,
   handlePendingChatReplyChoice,
@@ -2338,6 +2341,14 @@ export async function processAssistantInput(rawInput, context = {}) {
       conversationTitle: activeConv.title
     };
   }
+  const shouldKeepExistingTask =
+    /^(?:yes|no|aama|illa|ok|okay|1|2|3|4|5|task\s*enna|continue\s*task|resume\s*task)/i.test(lowerRaw) ||
+    Boolean(pendingConfirm);
+  if (!shouldKeepExistingTask && !/\b(?:sigma\s+stop|stop\s+pannu|shutdown|exit\s+sigma|quit\s+sigma)\b/i.test(lowerRaw)) {
+    cancelAllActiveMultiStepTasks(`Superseded by "${rawTrimmed.slice(0, 60)}"`);
+  }
+
+  const execCmdStartMs = Date.now();
   const shouldWakePointer =
     !context?.isMobile &&
     !context?.dryRun &&
@@ -2383,6 +2394,10 @@ export async function processAssistantInput(rawInput, context = {}) {
     }
 
     const isErr = result?.action === 'error' || result?.verified === false;
+    const totalTookSec = ((Date.now() - execCmdStartMs) / 1000).toFixed(2);
+    console.log(
+      `[SIGMA EXEC] cmd="${rawTrimmed}" | understood="${result?.action || 'ok'}" | took=${totalTookSec}s | result=${isErr ? 'fail' : 'success'} | reply="${String(result?.reply || '').replace(/\s+/g, ' ').slice(0, 120)}"`
+    );
     completeTask(task.id, {
       reply: result?.reply || '',
       verified: isErr ? false : result?.verified !== false,
@@ -2845,7 +2860,25 @@ async function executeAssistantCommand(rawInput, context = {}) {
   const isMobile = isPhoneSource && context?.mode !== 'pc' && !explicitPc;
   let lower = input.toLowerCase().replace(/[.!?]+$/, '').trim();
 
-  if (/\b(turn\s+off|power\s+off|shut\s*down|off|stop|exit|quit|deactivate|kill|sleep)\s+(the\s+)?sigma\b|\bsigma\s+(off|stop|exit|quit)\b|\b(goodbye|bye)\s+sigma\b/.test(lower)) {
+  // Immediate "Sigma stop" stops ALL running tasks, confirmations, and pending states cleanly (without killing server)
+  if (/^(?:sigma\s+stop|stop\s+sigma|all\s+stop|stop\s+all|ellaam?\s+stop\s*(?:pannu)?)$/i.test(lower)) {
+    cancelAllActiveMultiStepTasks('Sigma stop');
+    dismissConfirmation();
+    clearPendingTelegramFileState();
+    clearPendingChatReplyState();
+    appendHistory({ input, action: 'sigma_stopped', ok: true });
+    return {
+      reply: 'Sari machan, ella velaiyum niruthitten.',
+      spokenReply: 'Sari machan, ella velaiyum niruthitten.',
+      action: 'sigma_stopped',
+      stopSession: true,
+      continueListening: false,
+      verified: true
+    };
+  }
+
+  if (/\b(turn\s+off|power\s+off|shut\s*down|exit|quit|deactivate|kill)\s+(the\s+)?sigma\b|\bsigma\s+(off|exit|quit|shutdown)\b|\b(goodbye|bye)\s+sigma\b/.test(lower)) {
+    cancelAllActiveMultiStepTasks('Sigma shutdown');
     appendHistory({ input, action: 'shutdown_sigma', ok: true });
     return {
       reply: `Powering down Sigma systems. Goodbye, ${settings.userName}.`,

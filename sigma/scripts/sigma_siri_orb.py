@@ -68,7 +68,7 @@ IDC_HAND = 32649
 PILL_W = 350
 PILL_H_BASE = 40
 PILL_H = 72  # Compact layered bitmap height; top bezel placement keeps app windows uncovered
-SCALE = 2    # 2x supersampling for crisp anti-aliased pill & battery graphics
+SCALE = 1    # Native 1:1 rendering (lightweight CPU & instant blit, no 2x LANCZOS overhead)
 
 
 def parse_hex_rgb(hex_color, default=(34, 211, 238)):
@@ -435,9 +435,10 @@ class SiriOrbApp:
 
         # Consume Windows STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide) cleanly,
         # render initial frame, and wait for 'show'.
+        self._canvas = Image.new('RGBA', (PILL_W * SCALE, PILL_H * SCALE), (0, 0, 0, 0))
         user32.ShowWindow(self.hwnd, SW_HIDE)
         self._render_frame(force=True)
-        user32.SetTimer(self.hwnd, 1, 60, None)
+        user32.SetTimer(self.hwnd, 1, 200, None)
 
     def _post_local(self, route):
         def worker():
@@ -455,6 +456,10 @@ class SiriOrbApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _post_activate(self):
+        if self.state == 'idle':
+            self.state = 'listening'
+            self.transcript = 'கேக்குறேன் bro'
+            self._render_frame(force=True)
         self._post_local('/api/overlay/activate')
 
     def _show_context_menu(self, hwnd):
@@ -535,7 +540,8 @@ class SiriOrbApp:
         pill_rect = (pad, pad, w - pad, cur_h - pad)
         radius = (PILL_H_BASE * SCALE - pad * 2) // 2
 
-        img = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        img = self._canvas
+        img.paste((0, 0, 0, 0), (0, 0, w, h))
         d = ImageDraw.Draw(img)
 
         active = self.state != 'idle'
@@ -574,9 +580,7 @@ class SiriOrbApp:
 
         cy = (PILL_H_BASE * SCALE) // 2
         sigma_x = pad + 12 * SCALE
-        sigma_alpha = int(205 + 50 * pulse) if active else 255
-        # Soft accent glow halo behind Σ + crisp foreground Σ
-        d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, 95), anchor='lm')
+        sigma_alpha = int(215 + 40 * pulse) if active else 255
         d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, sigma_alpha), anchor='lm')
         sigma_box = d.textbbox((sigma_x, cy), '\u03A3', font=self.sigma_font, anchor='lm')
 
@@ -598,36 +602,22 @@ class SiriOrbApp:
         bat_y0 = cy - bat_h // 2
         bat_y1 = bat_y0 + bat_h
 
+        fill_w = max(2 * SCALE, int(round((bat_w - 2) * (self.last_battery / 100.0))))
         d.rounded_rectangle(
             (bat_x0, bat_y0, bat_x1, bat_y1),
             radius=3 * SCALE,
             fill=(16, 18, 22, 235),
-        )
-
-        fill_w = max(3 * SCALE, int(round(bat_w * (self.last_battery / 100.0))))
-        fill_layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-        fd = ImageDraw.Draw(fill_layer)
-        fd.rectangle((bat_x0, bat_y0, bat_x0 + fill_w, bat_y1), fill=(255, 255, 255, 255))
-
-        bat_mask = Image.new('L', (w, h), 0)
-        md = ImageDraw.Draw(bat_mask)
-        md.rounded_rectangle((bat_x0, bat_y0, bat_x1, bat_y1), radius=3 * SCALE, fill=255)
-        img = Image.alpha_composite(img, Image.composite(fill_layer, Image.new('RGBA', (w, h), (0, 0, 0, 0)), bat_mask))
-
-        d2 = ImageDraw.Draw(img)
-        d2.rounded_rectangle(
-            (bat_x0, bat_y0, bat_x1, bat_y1),
-            radius=3 * SCALE,
             outline=(255, 255, 255, 190),
-            width=max(2, int(1.1 * SCALE)),
+            width=max(1, int(1.1 * SCALE)),
         )
+        d.rectangle((bat_x0 + 1, bat_y0 + 1, bat_x0 + 1 + fill_w, bat_y1 - 1), fill=(255, 255, 255, 255))
+        d2 = d
         nub_w = 2 * SCALE
         nub_h = 5 * SCALE
         nub_x0 = bat_x1 + 2 * SCALE
         nub_y0 = cy - nub_h // 2
-        d2.rounded_rectangle(
+        d2.rectangle(
             (nub_x0, nub_y0, nub_x0 + nub_w, nub_y0 + nub_h),
-            radius=1 * SCALE,
             fill=(255, 255, 255, 190),
         )
 
@@ -691,7 +681,7 @@ class SiriOrbApp:
             if txt:
                 d2.text((w // 2, live_cy), txt, font=self.transcript_font, fill=(223, 244, 255, 255), anchor='mm')
 
-        final_img = img.resize((PILL_W, PILL_H), Image.Resampling.LANCZOS)
+        final_img = img if SCALE == 1 else img.resize((PILL_W, PILL_H), Image.Resampling.BILINEAR)
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
         ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
         self._blit_layered()
@@ -782,7 +772,7 @@ class SiriOrbApp:
                         })
             except Exception:
                 pass
-            time.sleep(0.065 if self.state == 'listening' else 0.22)
+            time.sleep(0.20 if self.state != 'idle' else 0.40)
 
     def _read_stdin(self):
         for raw_line in sys.stdin:

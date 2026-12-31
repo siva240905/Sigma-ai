@@ -15,6 +15,8 @@ public static class SigmaScreenMetrics {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 }
 '@
@@ -23,6 +25,14 @@ try { [void][SigmaScreenMetrics]::SetProcessDpiAwareness(2) } catch { try { [voi
 
 $screenW = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(0))
 $screenH = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(1))
+$virtLeft = [SigmaScreenMetrics]::GetSystemMetrics(76)
+$virtTop = [SigmaScreenMetrics]::GetSystemMetrics(77)
+$virtW = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(78))
+$virtH = [Math]::Max(1, [SigmaScreenMetrics]::GetSystemMetrics(79))
+$sysDpi = 96
+try { $sysDpi = [int][SigmaScreenMetrics]::GetDpiForSystem() } catch {}
+if ($sysDpi -le 0) { $sysDpi = 96 }
+$dpiScale = [Math]::Round($sysDpi / 96.0, 2)
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $targetWin = $null
@@ -122,6 +132,15 @@ if (-not $targetWin) {
 
 $winTitle = (([string]$targetWin.Current.Name) -replace '[\x00-\x1f]', ' ').Trim()
 $winPid = [int]$targetWin.Current.ProcessId
+$winHwnd = [IntPtr]$targetWin.Current.NativeWindowHandle
+$winDpi = $sysDpi
+if ($winHwnd -ne [IntPtr]::Zero) {
+  try {
+    $wd = [int][SigmaScreenMetrics]::GetDpiForWindow($winHwnd)
+    if ($wd -gt 0) { $winDpi = $wd }
+  } catch {}
+}
+$dpiScale = [Math]::Round($winDpi / 96.0, 2)
 $procName = ''
 try { $procName = (Get-Process -Id $winPid -ErrorAction SilentlyContinue).ProcessName } catch {}
 $wrc = $targetWin.Current.BoundingRectangle
@@ -155,23 +174,41 @@ for ($i = 0; $i -lt $limit; $i++) {
   if (-not $rc -or $rc.IsEmpty -or [double]::IsInfinity($rc.Left) -or [double]::IsNaN($rc.Left)) { continue }
   if ($rc.Width -lt 12 -or $rc.Height -lt 12) { continue }
 
-  $cx = [int]($rc.Left + ($rc.Width / 2.0))
-  $cy = [int]($rc.Top + ($rc.Height / 2.0))
-  if ($cx -lt 0 -or $cy -lt 0 -or $cx -gt $screenW -or $cy -gt $screenH) { continue }
+  $cx = [int][Math]::Round($rc.Left + ($rc.Width / 2.0))
+  $cy = [int][Math]::Round($rc.Top + ($rc.Height / 2.0))
+  if ($cx -lt $virtLeft -or $cy -lt $virtTop -or $cx -gt ($virtLeft + $virtW) -or $cy -gt ($virtTop + $virtH)) { continue }
 
   $shortType = $ct.Replace('ControlType.', '')
-  $dedupKey = "$shortType|$nm|$cx|$cy"
+  $autoId = (([string]$el.Current.AutomationId) -replace '[\x00-\x1f]', ' ').Trim()
+  $hasFocus = [bool]$el.Current.HasKeyboardFocus
+  $isFocusable = [bool]$el.Current.IsKeyboardFocusable
+  $valText = ''
+  if ($shortType -eq 'Edit' -and $hasFocus) {
+    try {
+      $vp = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and $vp) {
+        $valText = ([string]$vp.Current.Value).Trim()
+        if ($valText.Length -gt 80) { $valText = $valText.Substring(0, 80) }
+      }
+    } catch {}
+  }
+
+  $dedupKey = "$shortType|$nm|$autoId|$cx|$cy"
   if (-not $seen.Add($dedupKey)) { continue }
 
   $elems.Add([PSCustomObject]@{
-    name = $nm
-    type = $shortType
-    x    = $cx
-    y    = $cy
-    xPct = [Math]::Round(($cx * 100.0) / $screenW, 1)
-    yPct = [Math]::Round(($cy * 100.0) / $screenH, 1)
-    w    = [int]$rc.Width
-    h    = [int]$rc.Height
+    name        = $nm
+    type        = $shortType
+    automationId = $autoId
+    hasFocus    = $hasFocus
+    isFocusable = $isFocusable
+    value       = $valText
+    x           = $cx
+    y           = $cy
+    xPct        = [Math]::Round((($cx - $virtLeft) * 100.0) / $virtW, 1)
+    yPct        = [Math]::Round((($cy - $virtTop) * 100.0) / $virtH, 1)
+    w           = [int]$rc.Width
+    h           = [int]$rc.Height
   })
 }
 
@@ -181,6 +218,12 @@ for ($i = 0; $i -lt $limit; $i++) {
   procName    = $procName
   screenW     = $screenW
   screenH     = $screenH
+  virtLeft    = $virtLeft
+  virtTop     = $virtTop
+  virtW       = $virtW
+  virtH       = $virtH
+  dpiScale    = $dpiScale
+  dpiPct      = [int][Math]::Round($dpiScale * 100)
   winBounds   = $winBounds
   elements    = $elems.ToArray()
 } | ConvertTo-Json -Compress -Depth 4

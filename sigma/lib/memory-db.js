@@ -694,3 +694,12 @@ export function listRecentMultiStepTasks(limit = 10) {
   const rows = db.prepare('SELECT * FROM multi_step_tasks ORDER BY created_at DESC LIMIT ?').all(limit);
   return rows.map(hydrateMultiStepTask);
 }
+
+export function cancelAllActiveMultiStepTasksDb(reason = 'Cancelled by new command') {
+  const db = getMemoryDb();
+  const now = new Date().toISOString();
+  const info = db
+    .prepare("UPDATE multi_step_tasks SET status = 'cancelled', error_reason = ?, updated_at = ? WHERE status IN ('running', 'queued')")
+    .run(String(reason || 'Cancelled'), now);
+  return info.changes;
+}
