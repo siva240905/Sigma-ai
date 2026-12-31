@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   addBriefing,
@@ -379,6 +379,27 @@ const BROWSER_META = {
   'microsoft edge': { proc: 'msedge', label: 'Microsoft Edge' }
 };
 
+let cachedRegistryChromePath = undefined;
+function readChromePathFromRegistry() {
+  if (cachedRegistryChromePath !== undefined) return cachedRegistryChromePath;
+  const regKeys = [
+    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe',
+    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe'
+  ];
+  for (const key of regKeys) {
+    try {
+      const out = execFileSync('reg.exe', ['query', key, '/ve'], { encoding: 'utf8', timeout: 2500, windowsHide: true });
+      const m = out.match(/REG_(?:SZ|EXPAND_SZ)\s+(.+\.exe)\s*$/im);
+      if (m && m[1] && fs.existsSync(m[1].trim())) {
+        cachedRegistryChromePath = m[1].trim();
+        return cachedRegistryChromePath;
+      }
+    } catch {}
+  }
+  cachedRegistryChromePath = null;
+  return null;
+}
+
 function findBrowserExecutable(browserProc) {
   const proc = String(browserProc || '').toLowerCase();
   if (proc === 'brave') {
@@ -390,7 +411,14 @@ function findBrowserExecutable(browserProc) {
     );
   }
   if (proc === 'chrome') {
-    return BROWSER_PATHS.find((p) => p.endsWith('chrome.exe') && fs.existsSync(p)) || null;
+    const regPath = readChromePathFromRegistry();
+    if (regPath) return regPath;
+    return (
+      [
+        ...BROWSER_PATHS.filter((p) => p.endsWith('chrome.exe')),
+        path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe')
+      ].find((p) => p && fs.existsSync(p)) || null
+    );
   }
   if (proc === 'msedge') {
     return BROWSER_PATHS.find((p) => p.endsWith('msedge.exe') && fs.existsSync(p)) || null;
@@ -423,9 +451,12 @@ function findDesktopBrowser() {
 
 export async function shellExecute(target, argumentList = []) {
   const cleanTarget = String(target || '').trim();
-  if (!cleanTarget) return;
+  if (!cleanTarget) return { command: '' };
 
   const cleanArgs = argumentList.map((a) => String(a ?? '')).filter(Boolean);
+  const launchCmd = cleanArgs.length
+    ? `Start-Process "${cleanTarget}" "${cleanArgs.join(' ')}"`
+    : `Start-Process "${cleanTarget}"`;
   const psScript = [
     '$t = $env:SIGMA_EXEC_TARGET',
     "$rawArgs = $env:SIGMA_EXEC_ARGS",
@@ -434,19 +465,25 @@ export async function shellExecute(target, argumentList = []) {
     'if ($argArr.Length -gt 0) { Start-Process -FilePath $t -ArgumentList $argArr -WindowStyle Normal } else { Start-Process -FilePath $t -WindowStyle Normal }'
   ].join('; ');
 
-  await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
-    {
-      timeout: 8000,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        SIGMA_EXEC_TARGET: cleanTarget,
-        SIGMA_EXEC_ARGS: cleanArgs.length ? JSON.stringify(cleanArgs) : ''
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      {
+        timeout: 8000,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          SIGMA_EXEC_TARGET: cleanTarget,
+          SIGMA_EXEC_ARGS: cleanArgs.length ? JSON.stringify(cleanArgs) : ''
+        }
       }
-    }
-  );
+    );
+  } catch (err) {
+    const winErr = String(err?.stderr || err?.message || 'Windows launch failed').trim();
+    throw new Error(`${launchCmd} -> ${winErr}`);
+  }
+  return { command: launchCmd };
 }
 
 export async function launchTarget(target, appId = null, extraArgs = []) {
@@ -494,22 +531,29 @@ export async function bringAppToForegroundAndVerify(appQuery, { waitMs = 500 } =
   };
 }
 
-function logAppLaunch({ app, method, appearedInSec, windowTitle = '', ok = true, reason = '' }) {
+function logAppLaunch({ app, method, execPath = '', launchCmd = '', processStarted = false, appearedInSec, windowTitle = '', ok = true, reason = '' }) {
+  const pathPart = execPath ? ` | path="${execPath}"` : '';
+  const cmdPart = launchCmd ? ` | cmd="${launchCmd}"` : '';
   if (ok) {
     console.log(
-      `[SIGMA LAUNCH] app="${app}" | method="${method}" | appearedIn=${appearedInSec}s | windowTitle="${windowTitle || app}" | status=ok`
+      `[SIGMA LAUNCH] app="${app}" | method="${method}"${pathPart}${cmdPart} | processStarted=${processStarted} | appearedIn=${appearedInSec}s | windowTitle="${windowTitle || app}" | status=ok`
     );
   } else {
     console.log(
-      `[SIGMA LAUNCH] app="${app}" | method="${method}" | elapsed=${appearedInSec}s | status=failed | reason="${reason || 'Window not detected'}"`
+      `[SIGMA LAUNCH] app="${app}" | method="${method}"${pathPart}${cmdPart} | processStarted=${processStarted} | elapsed=${appearedInSec}s | status=failed | reason="${reason || 'Window/process not detected'}"`
     );
   }
 }
 
-export async function waitForAppWindowReady(procHint, { timeoutMs = 20000, pollMs = 500, label = '' } = {}) {
+export async function waitForAppWindowReady(procHint, { timeoutMs = 30000, pollMs = 500, label = '' } = {}) {
   const startTs = Date.now();
   const target = String(procHint || label || '').trim();
+  let processStarted = false;
+  let processFirstSeenAt = 0;
+  let tick = 0;
+
   while (Date.now() - startTs < timeoutMs) {
+    tick += 1;
     const found = await runFreefallInput({ action: 'window_op', op: 'find', app: target }).catch(() => null);
     if (found?.found) {
       const fg = await bringAppToForegroundAndVerify(target, { waitMs: 250 });
@@ -517,20 +561,46 @@ export async function waitForAppWindowReady(procHint, { timeoutMs = 20000, pollM
       const appearedInSec = ((Date.now() - startTs) / 1000).toFixed(2);
       return {
         found: true,
+        byWindow: true,
+        processStarted: true,
         foreground: Boolean(fg?.foreground || fgCheck?.foreground),
         windowTitle: fgCheck?.fgTitle || fgCheck?.target || found.target || label || target,
         appearedInSec
       };
     }
+
+    // Every 2nd 500ms tick (~1s), check if non-Sigma real process is running ("process OR window -> success")
+    if (tick % 2 === 1) {
+      const runningNow = await isProcessRunning(target, { ignoreOrbTree: true }).catch(() => false);
+      if (runningNow) {
+        if (!processStarted) {
+          processStarted = true;
+          processFirstSeenAt = Date.now();
+        } else if (Date.now() - processFirstSeenAt >= 2000) {
+          // Process is confirmed running & we already gave window 2s to appear -> step succeeds without 10s timeout
+          const appearedInSec = ((Date.now() - startTs) / 1000).toFixed(2);
+          return {
+            found: true,
+            byProcess: true,
+            processStarted: true,
+            foreground: false,
+            windowTitle: label || target,
+            appearedInSec
+          };
+        }
+      }
+    }
     await new Promise((r) => setTimeout(r, pollMs));
   }
+
   const elapsedSec = ((Date.now() - startTs) / 1000).toFixed(2);
   return {
     found: false,
+    processStarted,
     foreground: false,
     windowTitle: '',
     appearedInSec: elapsedSec,
-    reason: `Window for "${label || target}" did not appear within ${Math.round(timeoutMs / 1000)}s`
+    reason: `Process/window for "${label || target}" did not start within ${Math.round(timeoutMs / 1000)}s`
   };
 }
 
@@ -542,7 +612,7 @@ async function launchAndVerifyAppWindow({ label, procHint, targetExe = '', appId
     const fgCheck = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: procHint }).catch(() => null);
     const windowTitle = fgCheck?.fgTitle || fgCheck?.target || existing.target || label;
     const appearedInSec = ((Date.now() - startTs) / 1000).toFixed(2);
-    logAppLaunch({ app: label, method: 'already_open_focus', appearedInSec, windowTitle, ok: true });
+    logAppLaunch({ app: label, method: 'already_open_focus', execPath: targetExe, processStarted: true, appearedInSec, windowTitle, ok: true });
     return {
       label,
       kind: 'app',
@@ -558,35 +628,41 @@ async function launchAndVerifyAppWindow({ label, procHint, targetExe = '', appId
   }
 
   let method = 'process';
+  let launchCmd = '';
   let ready = null;
   try {
     if (protocolUrl) {
       method = 'protocol';
-      await shellExecute(protocolUrl).catch(() => {});
-      ready = await waitForAppWindowReady(procHint, { timeoutMs: appId ? 4500 : 20000, pollMs: 500, label });
+      const shRes = await shellExecute(protocolUrl).catch(() => null);
+      launchCmd = shRes?.command || protocolUrl;
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: appId ? 5000 : 30000, pollMs: 500, label });
       if (!ready.found && appId) {
         method = 'protocol+apps_folder';
+        launchCmd = `Start-Process "shell:AppsFolder\\${appId}"`;
         await launchTarget('', appId, args);
-        ready = await waitForAppWindowReady(procHint, { timeoutMs: 15500, pollMs: 500, label });
+        ready = await waitForAppWindowReady(procHint, { timeoutMs: 25000, pollMs: 500, label });
       }
     } else if (targetExe && fs.existsSync(targetExe)) {
       method = 'process';
+      launchCmd = args?.length ? `Start-Process "${targetExe}" "${args.join(' ')}"` : `Start-Process "${targetExe}"`;
       await launchTarget(targetExe, null, args);
-      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 30000, pollMs: 500, label });
     } else if (appId) {
       method = 'apps_folder';
+      launchCmd = `Start-Process "shell:AppsFolder\\${appId}"`;
       await launchTarget('', appId, args);
-      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 30000, pollMs: 500, label });
     } else if (targetExe) {
       method = 'process';
+      launchCmd = args?.length ? `Start-Process "${targetExe}" "${args.join(' ')}"` : `Start-Process "${targetExe}"`;
       await launchTarget(targetExe, null, args);
-      ready = await waitForAppWindowReady(procHint, { timeoutMs: 20000, pollMs: 500, label });
+      ready = await waitForAppWindowReady(procHint, { timeoutMs: 30000, pollMs: 500, label });
     } else {
       throw new Error(`No process executable or AppID configured for ${label}`);
     }
   } catch (err) {
     const elapsedSec = ((Date.now() - startTs) / 1000).toFixed(2);
-    logAppLaunch({ app: label, method, appearedInSec: elapsedSec, ok: false, reason: err.message });
+    logAppLaunch({ app: label, method, execPath: targetExe, launchCmd, processStarted: false, appearedInSec: elapsedSec, ok: false, reason: err.message });
     return {
       label,
       kind: 'app',
@@ -605,6 +681,9 @@ async function launchAndVerifyAppWindow({ label, procHint, targetExe = '', appId
   logAppLaunch({
     app: label,
     method,
+    execPath: targetExe,
+    launchCmd,
+    processStarted: Boolean(ready?.processStarted),
     appearedInSec: totalSec,
     windowTitle: ready?.windowTitle || label,
     ok: Boolean(ready?.found),
@@ -640,41 +719,50 @@ export async function openSafeUrl(rawUrl, { browser = '', profile = '' } = {}) {
       if (matchedProfile) args.push(`--profile-directory=${matchedProfile.dir}`);
     }
     args.push(parsed.toString());
-    await shellExecute(exe, args);
+    const shRes = await shellExecute(exe, args);
+    const launchCmd = shRes?.command || `Start-Process "${exe}" "${parsed.toString()}"`;
     if (existing?.found) {
       const fg = await bringAppToForegroundAndVerify(browserProcHint, { waitMs: 350 });
       const fgCheck = await runFreefallInput({ action: 'window_op', op: 'check_fg', app: browserProcHint }).catch(() => null);
       logAppLaunch({
         app: browserProcHint,
         method: 'already_open_url',
+        execPath: exe,
+        launchCmd,
+        processStarted: true,
         appearedInSec: '0.35',
         windowTitle: fgCheck?.fgTitle || parsed.hostname,
         ok: true
       });
-      return { browser: browserProcHint, ...fg, windowTitle: fgCheck?.fgTitle || '' };
+      return { browser: browserProcHint, ...fg, windowTitle: fgCheck?.fgTitle || '', url: parsed.toString(), execPath: exe };
     }
-    const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 20000, pollMs: 500, label: browserProcHint });
+    const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 30000, pollMs: 500, label: browserProcHint });
     logAppLaunch({
       app: browserProcHint,
       method: 'process_url',
+      execPath: exe,
+      launchCmd,
+      processStarted: Boolean(ready.processStarted),
       appearedInSec: ready.appearedInSec,
       windowTitle: ready.windowTitle,
       ok: ready.found,
       reason: ready.reason || ''
     });
-    return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle };
+    return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle, url: parsed.toString(), execPath: exe };
   }
-  await shellExecute(parsed.toString());
-  const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 20000, pollMs: 500, label: browserProcHint });
+  const shRes = await shellExecute(parsed.toString());
+  const ready = await waitForAppWindowReady(browserProcHint, { timeoutMs: 30000, pollMs: 500, label: browserProcHint });
   logAppLaunch({
     app: browserProcHint,
     method: 'protocol_url',
+    launchCmd: shRes?.command || parsed.toString(),
+    processStarted: Boolean(ready.processStarted),
     appearedInSec: ready.appearedInSec,
     windowTitle: ready.windowTitle,
     ok: ready.found,
     reason: ready.reason || ''
   });
-  return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle };
+  return { browser: browserProcHint, foreground: ready.foreground, verified: ready.found, windowTitle: ready.windowTitle, url: parsed.toString() };
 }
 
 const ORB_PROFILE_DIR = path.join(DATA_DIR, 'orb-profile');
@@ -3498,7 +3586,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
 
     const personalSite = resolvePersonalSiteRequest(input, settings);
     if (personalSite) {
-      if (!personalSite.found) {
+      const explicitlyAskedChrome = /\b(?:open|launch|start)\s+.*chrome\b/i.test(input);
+      if (!personalSite.found && !explicitlyAskedChrome) {
         const askKey = String(context?.chatId || context?.source || 'default');
         pendingGithubUrlAsk.set(askKey, { browser: personalSite.browser || 'chrome', createdAt: Date.now() });
         return {
@@ -3510,10 +3599,25 @@ async function executeAssistantCommand(rawInput, context = {}) {
           verified: true
         };
       }
-      await openSafeUrl(personalSite.url, { browser: personalSite.browser || 'chrome' });
-      const reply = `Un GitHub (${personalSite.url}) Chrome-la open pannitten bro.`;
+      const targetGhUrl = personalSite.url || 'https://github.com';
+      const launched = await openSafeUrl(targetGhUrl, { browser: personalSite.browser || 'chrome' });
+      const askKey = String(context?.chatId || context?.source || 'default');
+      if (!personalSite.found) {
+        pendingGithubUrlAsk.set(askKey, { browser: personalSite.browser || 'chrome', createdAt: Date.now() });
+      }
+      const reply = personalSite.found
+        ? `Machan, mudinjiduchu. Un GitHub (${targetGhUrl}) Chrome-la open pannitten bro.`
+        : `Machan, mudinjiduchu. Chrome-la GitHub (${targetGhUrl}) open pannitten bro. Exact profile URL save panna un GitHub username/URL sollunga.`;
       appendHistory({ input: heardText, action: 'open_my_github', ok: true });
-      return { reply, spokenReply: reply, action: 'open_my_github', url: personalSite.url, continueListening: keepOpen, verified: true };
+      return {
+        reply,
+        spokenReply: reply,
+        action: 'open_my_github',
+        url: targetGhUrl,
+        continueListening: keepOpen,
+        foreground: Boolean(launched?.foreground),
+        verified: true
+      };
     }
 
     // Dedicated call routing for Tanglish ("Amma-ku call pannu", "WhatsApp open panni Amma-ku call pannu") before Task Engine

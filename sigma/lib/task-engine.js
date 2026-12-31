@@ -35,7 +35,7 @@ function normalizeGoalText(rawInput) {
 
 const FIVE_GATES_RX = /\b(?:login|sign\s*in(?:\s+to)?|enter\s+(?:your\s+)?password|passwd|passcode|otp|one[\s-]?time\s*password|verification\s+code|2fa|captcha|recaptcha|hcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|payment|pay\s+now|checkout|card\s+number|cvv|cvc|upi\s*pin|delete\s+(?:account|repository|repo|forever)|permanently\s+delete|erase\s+all)\b/i;
 const STEP_TIMEOUT_MS = 10000;
-const APP_LAUNCH_TIMEOUT_MS = 25000;
+const APP_LAUNCH_TIMEOUT_MS = 35000;
 
 const runtimeDeps = {
   launchApp: null,
@@ -368,8 +368,15 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
       return {
         taskType: 'direct_url_open',
         steps: [
-          mkStep(1, `Open & focus ${browser}`, 'open_app', { app: browser }),
-          mkStep(2, `Open saved GitHub (${savedGh})`, 'open_url', { url: savedGh, browser })
+          mkStep(1, `Open ${browser} & load saved GitHub (${savedGh})`, 'open_url', { url: savedGh, browser })
+        ]
+      };
+    }
+    if (/\b(?:open|launch|start)\s+.*chrome\b/i.test(cleanGoal)) {
+      return {
+        taskType: 'direct_url_open',
+        steps: [
+          mkStep(1, `Open ${browser} & load GitHub (https://github.com)`, 'open_url', { url: 'https://github.com', browser })
         ]
       };
     }
@@ -393,8 +400,7 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
       return {
         taskType: 'direct_url_open',
         steps: [
-          mkStep(1, `Open & focus ${browser}`, 'open_app', { app: browser }),
-          mkStep(2, `Open direct URL ${url}`, 'open_url', { url, browser })
+          mkStep(1, `Open ${browser} & load ${url}`, 'open_url', { url, browser })
         ]
       };
     }
@@ -641,7 +647,7 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
     const appTarget = p.app || step.title.replace(/^(?:open|launch|start)\s+(?:&\s*focus\s+)?/i, '').trim() || 'chrome';
     const opened = await runtimeDeps.launchApp(appTarget);
     if (!opened || opened.ok === false) {
-      throw new Error(opened?.errorReason || `Could not open ${appTarget} within 20s`);
+      throw new Error(opened?.errorReason || `Could not open ${appTarget} within 30s`);
     }
     return {
       ok: true,
@@ -651,11 +657,14 @@ async function executeUniversalStep(task, step, { dryRun = false, signal } = {})
 
   if (kind === 'open_url') {
     if (!runtimeDeps.openUrl) throw new Error('openUrl dependency missing');
-    await runtimeDeps.openUrl(p.url, { browser: p.browser || 'chrome' });
-    const uia = await waitForWindowSettled(p.browser || 'chrome', { timeoutMs: 6500 }, signal);
+    const launched = await runtimeDeps.openUrl(p.url, { browser: p.browser || 'chrome' });
+    if (launched && launched.verified === false && !launched.windowTitle) {
+      throw new Error(launched.errorReason || `Could not launch ${p.browser || 'chrome'} for ${p.url}`);
+    }
+    const uia = await waitForWindowSettled(p.browser || 'chrome', { timeoutMs: 3500 }, signal);
     const gate = detectUniversalSafetyGate({ stepTitle: step.title, uia });
     if (gate.blocked) return { pausedSafety: true, reason: gate.reason };
-    return { ok: true, detail: `Loaded ${uia.windowTitle || p.url}` };
+    return { ok: true, detail: `Loaded ${uia.windowTitle || launched?.windowTitle || p.url}` };
   }
 
   if (kind === 'chrome_open_search') {
