@@ -24,6 +24,13 @@ import { findUiaMatches, inspectUiAutomation, runComputerUseLoop } from './compu
 import { captureScreenContext } from './screen.js';
 import { runFreefallInput, runSigmaPointer, splitChainedSteps } from './jiwa.js';
 import { extractLocalTanglishIntent } from './app-aliases.js';
+import { toThanglish } from '../public/thanglish.js';
+
+function normalizeGoalText(rawInput) {
+  return toThanglish(String(rawInput || '').trim())
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const FIVE_GATES_RX = /\b(?:login|sign\s*in(?:\s+to)?|enter\s+(?:your\s+)?password|passwd|passcode|otp|one[\s-]?time\s*password|verification\s+code|2fa|captcha|recaptcha|hcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|payment|pay\s+now|checkout|card\s+number|cvv|cvc|upi\s*pin|delete\s+(?:account|repository|repo|forever)|permanently\s+delete|erase\s+all)\b/i;
 
@@ -52,7 +59,7 @@ export function configureTaskEngineDeps(deps = {}) {
  * Check if command is a status or stop control for the Multi-Step Task Engine.
  */
 export function parseTaskEngineControl(rawInput) {
-  const input = String(rawInput || '').trim();
+  const input = normalizeGoalText(rawInput);
   if (!input) return null;
   const low = input.toLowerCase().replace(/[.!?]+$/, '').trim();
 
@@ -84,8 +91,9 @@ export function parseTaskEngineControl(rawInput) {
  * Detect whether a command expresses a full multi-step goal across English, Tanglish, or Tamil.
  */
 export function isMultiStepGoalCommand(rawInput) {
-  const input = String(rawInput || '').trim();
-  if (!input || input.length < 6) return false;
+  const raw = String(rawInput || '').trim();
+  if (!raw || raw.length < 6) return false;
+  const input = normalizeGoalText(raw);
   const low = input.toLowerCase().trim();
 
   // Explicit goal/task prefix
@@ -95,7 +103,7 @@ export function isMultiStepGoalCommand(rawInput) {
   if (/^(?:hi|hello|hey|vanakkam|yes|no|aama|illa|ok|okay|sari|enna\s+kathukitta|stop\s+listening)\b/iu.test(low)) {
     return false;
   }
-  if (/(?:-na|-nu|\bmeans\b|என்றால்|என்பது)\s+.+/iu.test(input)) return false;
+  if (/(?:-na|-nu|\bmeans\b|என்றால்|என்பது)\s+.+/iu.test(raw)) return false;
 
   // LeetCode daily full workflow ("Chrome open panni LeetCode daily solve pannu", etc.)
   if (/\b(?:leetcode|lead\s*code|leet\s*code)\b/i.test(low) && /\b(?:daily|solve|submit|workflow|panni|chrome)\b/i.test(low)) {
@@ -111,11 +119,11 @@ export function isMultiStepGoalCommand(rawInput) {
     return true;
   }
 
-  // Find file + send to Telegram ("En resume file-a Telegram-la anuppu", "find resume pdf and send on telegram")
+  // Find file + send to Telegram ("En resume file-a Telegram-la anuppu", "என் resume file-ஐ Telegram-ல அனுப்பு.")
   if (
     /\b(?:telegram|tg)\b/i.test(low) &&
-    /\b(?:anuppu|anupu|send|share|upload)\b/i.test(low) &&
-    /\b(?:file|resume|cv|pdf|doc|docx|document|notes|photo|image|screenshot)\b/i.test(low)
+    /\b(?:anuppu|anuppunga|anupu|anupunga|send|share|upload)\b/i.test(low) &&
+    /\b(?:file|resume|cv|pdf|doc|docx|document|notes|photo|image|screenshot)(?:-(?:a|ai|va|la|ku))?\b/i.test(low)
   ) {
     return true;
   }
@@ -204,7 +212,9 @@ function mkStep(idx, title, kind, params = {}) {
  * Dynamically build a step-by-step plan tailored to the full goal.
  */
 export async function buildUniversalTaskPlan(goal, settings = null) {
-  const cleanGoal = String(goal || '').replace(/^(?:goal|task|multi[\s-]?step)\s*[:\-]\s*/i, '').trim();
+  const cleanGoal = normalizeGoalText(goal)
+    .replace(/^(?:goal|task|multi[\s-]?step)\s*[:\-]\s*/i, '')
+    .trim();
   const low = cleanGoal.toLowerCase();
   const curSettings = settings || getSettings();
 
@@ -222,16 +232,18 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
     };
   }
 
-  // Template 2: File Find & Send via Telegram ("En resume file-a Telegram-la anuppu")
+  // Template 2: File Find & Send via Telegram ("En resume file-a Telegram-la anuppu", "என் resume file-ஐ Telegram-ல அனுப்பு.")
   if (
     /\b(?:telegram|tg)\b/i.test(low) &&
-    /\b(?:anuppu|anupu|send|share|upload)\b/i.test(low)
+    /\b(?:anuppu|anuppunga|anupu|anupunga|send|share|upload)\b/i.test(low)
   ) {
     let q = cleanGoal
+      .replace(/[.!?]+$/g, '')
       .replace(/\b(?:en|ennoda|my|the|a|an|indha)\b/gi, ' ')
-      .replace(/(?:^|\s)(?:file|document|telegram|tg)(?:-[a-z]+)?(?=\s|$)/gi, ' ')
-      .replace(/\b(?:send|anuppu|anupu|find|search|thedu|kandupudi|panni)\b/gi, ' ')
-      .replace(/^[-,\s]+|[-,\s]+$/g, '')
+      .replace(/(?:^|\s)(?:file|document|telegram|tg)(?:-[a-z]+)?(?=\s|$|[.,!?])/gi, ' ')
+      .replace(/\b(?:send|anuppu|anuppunga|anupu|anupunga|find|search|thedu|kandupudi|panni)\b/gi, ' ')
+      .replace(/-(?:a|ai|va|la|ku)\b/gi, '')
+      .replace(/^[-,\s.]+|[-,\s.]+$/g, '')
       .replace(/\s+/g, ' ')
       .trim();
     if (!q) q = 'resume';
@@ -346,7 +358,7 @@ export async function buildUniversalTaskPlan(goal, settings = null) {
   return { taskType: 'universal_dynamic', steps: mappedSteps };
 }
 
-function searchUserFilesBounded(query) {
+function searchUserFilesBounded(query, userName = '') {
   const home = os.homedir();
   const roots = [
     ...(Array.isArray(runtimeDeps.extraSearchDirs) ? runtimeDeps.extraSearchDirs : []),
@@ -363,46 +375,60 @@ function searchUserFilesBounded(query) {
     .filter((t) => t.length >= 2);
   if (!tokens.length) tokens.push('resume');
 
+  const ownerTokens = String(userName || getSettings().userName || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+  if (ownerTokens.includes('shiva') && !ownerTokens.includes('siva')) ownerTokens.push('siva');
+  if (ownerTokens.includes('sivakumar')) ownerTokens.push('siva');
+
   const extWeight = { '.pdf': 22, '.docx': 18, '.doc': 16, '.txt': 10, '.png': 6, '.jpg': 6, '.jpeg': 6 };
   const matches = [];
-  let visited = 0;
 
-  function walk(dir, depth) {
-    if (depth > 3 || visited > 1500) return;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      visited += 1;
-      if (visited > 1500) return;
-      if (/^(?:node_modules|\.git|\$RECYCLE\.BIN|System Volume Information)$/i.test(ent.name)) continue;
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-        continue;
-      }
-      const low = ent.name.toLowerCase();
-      let score = 0;
-      for (const tok of tokens) {
-        if (low.includes(tok)) score += 35;
-      }
-      if (!score && tokens.includes('resume') && /\bcv\b/i.test(low)) {
-        score += 28;
-      }
-      if (!score) continue;
-      const ext = path.extname(low);
-      score += extWeight[ext] || 0;
+  for (const r of roots) {
+    let visited = 0;
+    function walk(dir, depth) {
+      if (depth > 3 || visited > 1500) return;
+      let entries;
       try {
-        const st = fs.statSync(full);
-        matches.push({ path: full, name: ent.name, size: st.size, mtimeMs: st.mtimeMs, score });
-      } catch {}
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        visited += 1;
+        if (visited > 1500) return;
+        if (/^(?:node_modules|\.git|\$RECYCLE\.BIN|System Volume Information)$/i.test(ent.name)) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(full, depth + 1);
+          continue;
+        }
+        const low = ent.name.toLowerCase();
+        let score = 0;
+        for (const tok of tokens) {
+          if (low.includes(tok)) score += 35;
+        }
+        if (!score && tokens.includes('resume') && /\bcv\b/i.test(low)) {
+          score += 28;
+        }
+        if (!score) continue;
+        for (const ot of ownerTokens) {
+          if (low.includes(ot)) {
+            score += 30;
+            break;
+          }
+        }
+        const ext = path.extname(low);
+        score += extWeight[ext] || 0;
+        try {
+          const st = fs.statSync(full);
+          matches.push({ path: full, name: ent.name, size: st.size, mtimeMs: st.mtimeMs, score });
+        } catch {}
+      }
     }
+    walk(r, 0);
   }
-
-  for (const r of roots) walk(r, 0);
   matches.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   return matches;
 }
