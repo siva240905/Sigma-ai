@@ -94,6 +94,25 @@ export function getMemoryDb() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_corrections_norm ON corrections(normalized_trigger);
+
+    CREATE TABLE IF NOT EXISTS multi_step_tasks (
+      id TEXT PRIMARY KEY,
+      goal TEXT NOT NULL,
+      task_type TEXT NOT NULL DEFAULT 'universal',
+      source TEXT NOT NULL DEFAULT 'orb',
+      chat_id TEXT NOT NULL DEFAULT '',
+      reply_to_msg_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'queued',
+      plan_json TEXT NOT NULL DEFAULT '[]',
+      current_step_index INTEGER NOT NULL DEFAULT 0,
+      result_summary TEXT NOT NULL DEFAULT '',
+      error_reason TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mst_status ON multi_step_tasks(status, created_at);
   `);
   dbInstance = db;
   return db;
@@ -557,4 +576,121 @@ export function clearCorrectionRecords() {
   const db = getMemoryDb();
   const info = db.prepare('DELETE FROM corrections').run();
   return info.changes;
+}
+
+function hydrateMultiStepTask(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    goal: row.goal,
+    taskType: row.task_type || 'universal',
+    source: row.source || 'orb',
+    chatId: row.chat_id || '',
+    replyToMsgId: row.reply_to_msg_id || '',
+    status: row.status || 'queued',
+    plan: safeJsonParse(row.plan_json, []),
+    currentStepIndex: Number(row.current_step_index || 0),
+    resultSummary: row.result_summary || '',
+    errorReason: row.error_reason || '',
+    payload: safeJsonParse(row.payload_json, {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+export function createMultiStepTaskRecord({
+  id = '',
+  goal,
+  taskType = 'universal',
+  source = 'orb',
+  chatId = '',
+  replyToMsgId = '',
+  status = 'queued',
+  plan = [],
+  payload = {}
+}) {
+  const db = getMemoryDb();
+  const taskId = id || `mst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO multi_step_tasks (
+      id, goal, task_type, source, chat_id, reply_to_msg_id,
+      status, plan_json, current_step_index, result_summary, error_reason,
+      payload_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, ?)
+  `).run(
+    taskId,
+    String(goal || '').trim().slice(0, 500),
+    String(taskType || 'universal'),
+    String(source || 'orb'),
+    String(chatId || ''),
+    String(replyToMsgId || ''),
+    String(status || 'queued'),
+    JSON.stringify(plan || []),
+    JSON.stringify(payload || {}),
+    now,
+    now
+  );
+  return getMultiStepTaskById(taskId);
+}
+
+export function getMultiStepTaskById(id) {
+  if (!id) return null;
+  const db = getMemoryDb();
+  const row = db.prepare('SELECT * FROM multi_step_tasks WHERE id = ?').get(String(id));
+  return hydrateMultiStepTask(row);
+}
+
+export function updateMultiStepTaskRecord(id, patch = {}) {
+  const cur = getMultiStepTaskById(id);
+  if (!cur) return null;
+  const db = getMemoryDb();
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE multi_step_tasks SET
+      task_type = ?,
+      status = ?,
+      plan_json = ?,
+      current_step_index = ?,
+      result_summary = ?,
+      error_reason = ?,
+      payload_json = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    patch.taskType ?? cur.taskType,
+    patch.status ?? cur.status,
+    JSON.stringify(patch.plan ?? cur.plan),
+    Number.isFinite(Number(patch.currentStepIndex)) ? Number(patch.currentStepIndex) : cur.currentStepIndex,
+    patch.resultSummary ?? cur.resultSummary,
+    patch.errorReason ?? cur.errorReason,
+    JSON.stringify(patch.payload ?? cur.payload),
+    now,
+    String(id)
+  );
+  return getMultiStepTaskById(id);
+}
+
+export function getActiveRunningMultiStepTask() {
+  const db = getMemoryDb();
+  const row = db.prepare("SELECT * FROM multi_step_tasks WHERE status = 'running' ORDER BY updated_at DESC LIMIT 1").get();
+  return hydrateMultiStepTask(row);
+}
+
+export function getNextQueuedMultiStepTask() {
+  const db = getMemoryDb();
+  const row = db.prepare("SELECT * FROM multi_step_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1").get();
+  return hydrateMultiStepTask(row);
+}
+
+export function listInterruptedMultiStepTasks() {
+  const db = getMemoryDb();
+  const rows = db.prepare("SELECT * FROM multi_step_tasks WHERE status = 'running' ORDER BY created_at ASC").all();
+  return rows.map(hydrateMultiStepTask);
+}
+
+export function listRecentMultiStepTasks(limit = 10) {
+  const db = getMemoryDb();
+  const rows = db.prepare('SELECT * FROM multi_step_tasks ORDER BY created_at DESC LIMIT ?').all(limit);
+  return rows.map(hydrateMultiStepTask);
 }

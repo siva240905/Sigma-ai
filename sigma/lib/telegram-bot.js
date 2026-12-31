@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { getSettings } from './storage.js';
 import { processAssistantInput, transcribeAudioWithGemini } from './actions.js';
 
@@ -335,7 +337,11 @@ export async function handleTelegramUpdate(update, deps = {}) {
       try { activityHandler({ phase: 'thinking', input: commandText }); } catch {}
     }
 
-    const result = await execFn(commandText, { source: 'telegram' });
+    const result = await execFn(commandText, {
+      source: 'telegram',
+      chatId: String(chatId || ''),
+      replyToMessageId: msg.message_id
+    });
     const rawReply = result?.shutdownSigma
       ? 'Sigma server நிறுத்திட்டேன். மறுபடியும் வேணும்னா Laptop Tray-ல Start பண்ணுங்க.'
       : String(result?.reply || '').trim() || `${commandText} செஞ்சிட்டேன்.`;
@@ -500,4 +506,68 @@ export async function sendTelegramTestMessage() {
     voiceText: formatted.voiceReply
   });
   return { ok: true, chatId: userIds[0], message: 'Test text + Tamil voice note Telegram-க்கு அனுப்பிட்டேன்!' };
+}
+
+export async function sendTelegramDocument({
+  token = '',
+  chatId = '',
+  filePath,
+  caption = '',
+  replyToMessageId = '',
+  fetchImpl = fetch
+} = {}) {
+  const s = getSettings();
+  const botToken = String(token || s.telegramBotToken || '').trim();
+  const allowed = [...parseAllowedUserIds(s.telegramUserId)];
+  const targetChat = String(chatId || allowed[0] || '').trim();
+  if (!botToken || !targetChat) {
+    throw new Error('Telegram Bot Token அல்லது User ID Settings-ல set பண்ணுங்க bro.');
+  }
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error(`File not found: ${filePath || '(empty)'}`);
+  }
+  const stat = fs.statSync(filePath);
+  if (stat.size > 45 * 1024 * 1024) {
+    throw new Error('File 45MB-க்கு மேல இருக்கு, Telegram-ல அனுப்ப முடியாது.');
+  }
+  const bytes = await fs.promises.readFile(filePath);
+  const form = new FormData();
+  form.append('chat_id', targetChat);
+  if (replyToMessageId) form.append('reply_to_message_id', String(replyToMessageId));
+  if (caption) form.append('caption', String(caption).slice(0, 900));
+  form.append('document', new Blob([bytes]), path.basename(filePath));
+
+  const res = await fetchImpl(`${TELEGRAM_API_BASE}/bot${encodeURIComponent(botToken)}/sendDocument`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(30000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.description || `Telegram sendDocument HTTP ${res.status}`);
+  }
+  return { ok: true, chatId: targetChat, fileName: path.basename(filePath), messageId: data.result?.message_id };
+}
+
+export async function sendTelegramTaskReport({
+  chatId = '',
+  text,
+  voiceText = '',
+  replyToMessageId = '',
+  fetchImpl = fetch
+} = {}) {
+  const s = getSettings();
+  const botToken = String(s.telegramBotToken || '').trim();
+  const allowed = [...parseAllowedUserIds(s.telegramUserId)];
+  const targetChat = String(chatId || allowed[0] || '').trim();
+  if (!botToken || !targetChat) return { ok: false, skipped: 'telegram_unconfigured' };
+  const formatted = formatTelegramReply({ reply: text, isError: false });
+  return sendTelegramResponse({
+    token: botToken,
+    chatId: targetChat,
+    text: formatted.textReply,
+    voiceText: voiceText || formatted.voiceReply,
+    replyToMessageId: replyToMessageId || undefined,
+    fetchImpl
+  });
 }

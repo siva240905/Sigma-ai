@@ -90,6 +90,51 @@ import {
   saveLearnedCorrection
 } from './learning-memory.js';
 import { confirmCorrectionRecord, upsertCorrectionRecord } from './memory-db.js';
+import {
+  configureTaskEngineDeps,
+  getTaskEngineStatusReport,
+  isMultiStepGoalCommand,
+  parseTaskEngineControl,
+  resumePausedOrInterruptedTask,
+  stopActiveMultiStepTask,
+  submitUniversalMultiStepTask
+} from './task-engine.js';
+
+let cachedFreefallHelpers = null;
+async function getFreefallHelpers() {
+  if (!cachedFreefallHelpers) {
+    cachedFreefallHelpers = await import('../plugins/07-freefall.js').catch(() => null);
+  }
+  return cachedFreefallHelpers;
+}
+
+configureTaskEngineDeps({
+  launchApp: (target) => resolveAndOpenApp(target),
+  closeApp: (target) => closeAppByName(target),
+  openUrl: (url, opts) => openSafeUrl(url, opts),
+  askGeminiJsonText: async (prompt, s) => {
+    const res = await postGeminiWithFallback(
+      s,
+      {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 400, responseMimeType: 'application/json' }
+      },
+      { timeoutMs: 8000, maxAttempts: 1 }
+    );
+    const d = await res.json();
+    return String(d?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+  },
+  solveOnScreen: async (prompt, ctx, s) => {
+    const h = await getFreefallHelpers();
+    if (!h?.solveAndTypeOnScreen) return { ok: false, explanation: 'Screen solver unavailable' };
+    return h.solveAndTypeOnScreen(prompt, ctx, s);
+  },
+  locateElement: async (desc, ctx, s) => {
+    const h = await getFreefallHelpers();
+    if (!h?.locateUiElement) return { found: false };
+    return h.locateUiElement(desc, ctx, s);
+  }
+});
 
 const execFileAsync = promisify(execFile);
 
@@ -3018,6 +3063,42 @@ async function executeAssistantCommand(rawInput, context = {}) {
         };
       }
     }
+  }
+
+  // 4. Universal Multi-Step Task Engine Control ("task enna aachu?", "stop pannu", "continue task")
+  const taskCtrl = parseTaskEngineControl(input);
+  if (taskCtrl) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    if (taskCtrl.kind === 'status') {
+      const st = getTaskEngineStatusReport();
+      return { ...st, spokenReply: st.reply, continueListening: keepOpen };
+    }
+    if (taskCtrl.kind === 'stop') {
+      const st = stopActiveMultiStepTask();
+      return { ...st, continueListening: keepOpen };
+    }
+    if (taskCtrl.kind === 'resume') {
+      const st = resumePausedOrInterruptedTask('', { dryRun: Boolean(context?.dryRun) });
+      return { ...st, spokenReply: st.reply, continueListening: keepOpen };
+    }
+  }
+
+  // 5. Universal Multi-Step Task Engine Execution (full goal -> dynamic plan -> UIA/Vision loop -> SQLite persistence)
+  if (!isMobile && !context?.skipMultiStep && !context?.skipChain && isMultiStepGoalCommand(input)) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    const taskRes = await submitUniversalMultiStepTask({
+      goal: heardText,
+      source: context?.source || 'orb',
+      chatId: context?.chatId || '',
+      replyToMessageId: context?.replyToMessageId || '',
+      dryRun: Boolean(context?.dryRun),
+      waitForCompletion: Boolean(context?.waitForCompletion)
+    });
+    appendHistory({ input: heardText, action: taskRes.action, ok: Boolean(taskRes.verified) });
+    return {
+      ...taskRes,
+      continueListening: keepOpen
+    };
   }
 
   // Instant local fast-path for "open chrome" / "open youtube" (zero Gemini wait)

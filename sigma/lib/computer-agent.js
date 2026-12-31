@@ -16,7 +16,7 @@ const SETTLE_WAIT_MS = 500;
 const VISION_MAX_WIDTH = 960;
 const CACHE_TOLERANCE_PCT = 7.5;
 
-const DANGEROUS_TEXT_RX = /\b(?:send(?:\s+message)?|pay|payment|checkout|transfer|upi|pin|password|passwd|otp|verification\s+code|delete|remove\s+account|erase|confirm\s+order)\b/i;
+const DANGEROUS_TEXT_RX = /\b(?:login|sign\s*in|password|passwd|passcode|otp|one[\s-]?time[\s-]?password|verification\s+code|2fa|captcha|recaptcha|verify\s+you\s+are\s+human|pay(?:\s+now)?|payment|checkout|transfer|upi\s*pin|card\s*number|cvv|cvc|delete(?:\s+(?:account|repository|repo|forever))?|remove\s+forever|erase)\b/i;
 
 let uiCacheMemory = null;
 
@@ -211,9 +211,9 @@ export function detectSafetyRisk({ goalText = '', step = null, uia = null } = {}
       reason: `Safety pause (${target || action}): confirm with "yes" to proceed.`
     };
   }
-  if (/otp|password|payment|upi|checkout/i.test(`${winTitle} ${goalText}`)) {
-    if (action === 'type' || (action === 'click' && /submit|pay|verify|send/i.test(target))) {
-      return { blocked: true, reason: 'OTP / Payment / Password screen detected — confirm "yes" to proceed.' };
+  if (/login|sign\s*in|otp|password|captcha|payment|upi\s*pin|checkout|delete/i.test(`${winTitle} ${goalText}`)) {
+    if (action === 'type' || (action === 'click' && /\b(?:pay|checkout|confirm\s+order|delete|erase|verify\s+human)\b/i.test(target))) {
+      return { blocked: true, reason: 'Login / OTP / Captcha / Payment / Delete screen detected — confirm "yes" to proceed.' };
     }
   }
   return { blocked: false };

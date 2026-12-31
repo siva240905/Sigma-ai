@@ -65,7 +65,12 @@ import {
   clearAllLearnedCorrections,
   deleteCorrectionByIdOrQuery
 } from './lib/learning-memory.js';
-import { deleteCorrectionRecord, getMemoryStats, listCorrectionRecords } from './lib/memory-db.js';
+import { deleteCorrectionRecord, getMemoryStats, listCorrectionRecords, listRecentMultiStepTasks } from './lib/memory-db.js';
+import {
+  configureTaskEngineDeps,
+  getTaskEngineStatusReport,
+  resumeInterruptedTasksOnStartup
+} from './lib/task-engine.js';
 import {
   checkGmailNow,
   getGmailMonitorStatus,
@@ -75,6 +80,8 @@ import {
 } from './lib/gmail-imap.js';
 import {
   getTelegramBotStatus,
+  sendTelegramDocument,
+  sendTelegramTaskReport,
   sendTelegramTestMessage,
   setTelegramActivityHandler,
   setTelegramDesktopControl,
@@ -1598,6 +1605,14 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, { ok: true, cleared });
     }
 
+    if (pathname === '/api/tasks/universal' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        status: getTaskEngineStatusReport(),
+        tasks: listRecentMultiStepTasks(15)
+      });
+    }
+
     if (pathname.startsWith('/api/learning/') && req.method === 'DELETE') {
       const idOrQuery = decodeURIComponent(pathname.slice('/api/learning/'.length));
       const numericId = Number(idOrQuery);
@@ -2018,6 +2033,32 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     speakFallback: speakOnWindows,
     broadcastEvent: broadcastSse
   });
+  configureTaskEngineDeps({
+    sendTelegramDoc: sendTelegramDocument,
+    sendTelegramReport: sendTelegramTaskReport,
+    notifyPill: async (shortLine, fullReport, taskObj) => {
+      const s = getSettings();
+      const spoken = taskObj?.status === 'completed'
+        ? `Mudinjiduchu machan. ${shortLine}`
+        : shortLine;
+      broadcastSse('universal_task', { task: taskObj, report: fullReport });
+      lastOrbTelemetry.state = 'speaking';
+      lastOrbTelemetry.detail = 'TASK_DONE';
+      lastOrbTelemetry.transcript = String(shortLine || '').slice(0, 120);
+      lastOrbTelemetry.updatedAt = new Date().toISOString();
+      runSiriOrb({ op: 'state', state: 'speaking', transcript: lastOrbTelemetry.transcript }).catch(() => {});
+      if (s.ttsEnabled && spoken) {
+        await speakOnWindows(spoken, s.voiceName);
+      }
+      if (lastOrbTelemetry.detail === 'TASK_DONE') {
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.detail = '';
+        lastOrbTelemetry.transcript = '';
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+      }
+    }
+  });
+  resumeInterruptedTasksOnStartup().catch(() => {});
   setNotificationDispatcher(async (item) => {
     const s = getSettings();
     lastOrbTelemetry.state = 'speaking';
