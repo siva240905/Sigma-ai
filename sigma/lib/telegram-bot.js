@@ -521,6 +521,11 @@ export async function sendTelegramDocument({
   const botToken = String(token || s.telegramBotToken || '').trim();
   const allowed = [...parseAllowedUserIds(s.telegramUserId)];
   const targetChat = String(chatId || allowed[0] || '').trim();
+  const redact = (msg) => {
+    let out = String(msg || '').replace(/\/bot[0-9]+:[A-Za-z0-9_-]+/g, '/bot<TOKEN>');
+    if (botToken) out = out.split(botToken).join('<TOKEN>');
+    return out;
+  };
   if (!botToken || !targetChat) {
     throw new Error('Telegram Bot Token அல்லது User ID Settings-ல set பண்ணுங்க bro.');
   }
@@ -528,26 +533,49 @@ export async function sendTelegramDocument({
     throw new Error(`File not found: ${filePath || '(empty)'}`);
   }
   const stat = fs.statSync(filePath);
-  if (stat.size > 45 * 1024 * 1024) {
-    throw new Error('File 45MB-க்கு மேல இருக்கு, Telegram-ல அனுப்ப முடியாது.');
+  if (stat.size > 50 * 1024 * 1024) {
+    throw new Error(`File ${Math.round(stat.size / (1024 * 1024))}MB-க்கு மேல இருக்கு (50MB Telegram limit).`);
   }
+  const fileName = path.basename(filePath);
   const bytes = await fs.promises.readFile(filePath);
   const form = new FormData();
   form.append('chat_id', targetChat);
   if (replyToMessageId) form.append('reply_to_message_id', String(replyToMessageId));
   if (caption) form.append('caption', String(caption).slice(0, 900));
-  form.append('document', new Blob([bytes]), path.basename(filePath));
+  form.append('document', new Blob([bytes]), fileName);
 
-  const res = await fetchImpl(`${TELEGRAM_API_BASE}/bot${encodeURIComponent(botToken)}/sendDocument`, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(30000)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.ok) {
-    throw new Error(data?.description || `Telegram sendDocument HTTP ${res.status}`);
+  const safeToken = botToken.replace(/\s+/g, '');
+  let res;
+  let data = {};
+  try {
+    res = await fetchImpl(`${TELEGRAM_API_BASE}/bot${safeToken}/sendDocument`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(45000)
+    });
+    data = await res.json().catch(() => ({}));
+  } catch (netErr) {
+    const safeMsg = redact(netErr?.message || 'Network error');
+    console.log(`[SIGMA TG DOCUMENT] file="${fileName}" size=${bytes.length}B chat_id=${targetChat} ok=false error="${safeMsg}"`);
+    const e = new Error(`Telegram network error: ${safeMsg}`);
+    e.tgCode = 0;
+    e.tgDescription = safeMsg;
+    throw e;
   }
-  return { ok: true, chatId: targetChat, fileName: path.basename(filePath), messageId: data.result?.message_id };
+
+  const ok = Boolean(res.ok && data?.ok);
+  const tgCode = data?.error_code || res.status;
+  const tgDesc = redact(data?.description || res.statusText || `HTTP ${res.status}`);
+  console.log(
+    `[SIGMA TG DOCUMENT] file="${fileName}" size=${bytes.length}B chat_id=${targetChat} ok=${ok}${ok ? '' : ` error_code=${tgCode} description="${tgDesc}"`}`
+  );
+  if (!ok) {
+    const err = new Error(`Telegram error ${tgCode}: ${tgDesc}`);
+    err.tgCode = tgCode;
+    err.tgDescription = tgDesc;
+    throw err;
+  }
+  return { ok: true, chatId: targetChat, fileName, fileSize: bytes.length, messageId: data.result?.message_id };
 }
 
 export async function sendTelegramTaskReport({

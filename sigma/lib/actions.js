@@ -1329,9 +1329,9 @@ function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile 
     preContext?.workingMemoryText ? `=== CONTINUOUS CONVERSATION & LONG-TERM MEMORY ===\n${preContext.workingMemoryText}` : '',
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
-    `HONESTY & CAPABILITIES RULE: You DO have real Telegram Bot API delivery, local PC file search, WhatsApp, Chrome, and desktop automation on this PC. NEVER lie, guess, or say "Telegram API access illa", "system limitations", or falsely claim you sent an email or file unless an executed tool actually returned success.`,
-    `STRICT CHANNEL & CONTACT RULE: ONLY use "send_email" if the user explicitly wrote "email", "mail", or "gmail". ONLY use "send_whatsapp" if the user explicitly wrote "whatsapp". NEVER guess or pick any unmentioned contact name (like "Umesh") from Saved contacts. When the user says "enaku"/"enakku"/"to me" or sends a request inside Telegram without naming another person, keep it inside THIS SAME Telegram chat — NEVER ask "yarukku anuppanum?" and NEVER redirect to email.`,
-    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
+    `HONESTY & CAPABILITIES RULE: You DO have real Telegram Bot API send_telegram_file delivery, local PC file search, WhatsApp, Chrome, and desktop automation on this PC. NEVER lie, guess, or say banned excuses like "permission illa", "API access illa", "system limitations", "folder-la irundhu eduthukonga", or falsely claim you sent an email or file unless an executed tool returned success.`,
+    `STRICT CHANNEL & CONTACT RULE: When user asks to send any file (resume / ரிஸியூம / CV / photo / PDF / video / zip / document) on Telegram or "enakku anuppu", DO NOT write a text excuse — ALWAYS emit action {"type":"send_telegram_file","value":"<query>|<resume|photo|pdf|video|zip|any>"} with reply "" so the real tool runs and reports the actual Telegram API result. ONLY use "send_email" if the user explicitly wrote "email"/"mail"/"gmail". ONLY use "send_whatsapp" if the user explicitly wrote "whatsapp". NEVER guess unmentioned contact names (like "Umesh").`,
+    `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_telegram_file"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
       : `For add_contact, set value as "<name>|<email>|<phone>". For set_timer, set value as "<seconds>|<label>". For send_email, set value as "<recipientNameOrEmail>|<subject>|<bodyText>". For send_whatsapp, set value as "<recipientNameOrPhone>|<message>". For whatsapp_call, set value as "<contactNameOrPhone>|<relayMessage>". For whatsapp_screening, set value as "on"|"off"|"status". For call_phone, set value as "<contactNameOrNumber>". For send_sms, set value as "<contactNameOrNumber>|<message>". Keep non-coding replies crisp (1-3 sentences) and suitable for voice synthesis.`
@@ -2050,7 +2050,7 @@ export async function transcribeAudioWithGemini(base64Audio, mimeType) {
   return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
 }
 
-async function executeStructuredAction(action, { isMobile = false, input = '' } = {}) {
+async function executeStructuredAction(action, { isMobile = false, input = '', context = {} } = {}) {
   if (!action || !action.type) return { tag: null };
   if (action.type === 'open_app') {
     if (isMobile) {
@@ -2137,6 +2137,20 @@ async function executeStructuredAction(action, { isMobile = false, input = '' } 
     if (seconds > 0) {
       return { tag: 'set_timer', timer: { seconds, label: rest.join('|') || 'Timer' } };
     }
+  } else if (action.type === 'send_telegram_file') {
+    const parts = String(action.value || '').split('|');
+    const q = (parts[0] || 'resume').trim();
+    const mt = (parts[1] || (/resume|cv/i.test(q) ? 'resume' : 'any')).trim().toLowerCase();
+    const res = await executeTelegramFileSendRequest(
+      { mediaType: mt, query: q, queryLabel: q, requestedFolder: '', isSensitive: false },
+      context || {}
+    );
+    return {
+      tag: res.action || 'send_telegram_file',
+      overrideReply: res.reply,
+      pendingConfirmation: res.pendingConfirmation || null,
+      alreadyDeliveredTelegramFile: Boolean(res.alreadyDeliveredTelegramFile)
+    };
   } else if (action.type === 'send_email' && action.value) {
     if (!/\b(?:e-?mail|mail|gmail|inbox)\b|@/i.test(input)) {
       return {
@@ -4513,13 +4527,33 @@ async function executeAssistantCommand(rawInput, context = {}) {
         preContext: context?.preContext || null,
         liveContextText: liveCtx?.contextText || ''
       });
-      if (ai && ai.reply) {
-        const execResult = await executeStructuredAction(ai.action, { isMobile, input });
+      if (ai && (ai.reply || ai.action)) {
+        const bannedExcuseRx = /(?:permission\s+illa|api\s+access\s+illa|system\s+limitations?|folder-la\s+irundhu\s+eduthukonga|eduthukonga|file\s+send\s+panna\s+(?:permission|mudiyadhu)|telegram\s+api\s+access)/i;
+        let activeAction = ai.action;
+        if (!activeAction && ai.reply && bannedExcuseRx.test(ai.reply) && /\b(?:anuppu|anuppunga|anupu|send|resume|risiyoom|risyoom|file|pdf|photo|video|zip)\b/i.test(toThanglish(input))) {
+          const fallbackReq = parseTelegramFileRequest(input, { source: 'telegram' }) || {
+            mediaType: /risiyoom|risyoom|resyoom|resume|cv/i.test(toThanglish(input)) ? 'resume' : 'any',
+            query: 'resume',
+            queryLabel: 'resume'
+          };
+          activeAction = { type: 'send_telegram_file', value: `${fallbackReq.query}|${fallbackReq.mediaType}` };
+        }
+        const execResult = await executeStructuredAction(activeAction, {
+          isMobile,
+          input,
+          context: { ...context, taskId }
+        });
+        const finalReply =
+          execResult.overrideReply ||
+          (ai.reply && !bannedExcuseRx.test(ai.reply)
+            ? ai.reply
+            : 'Machan, file tool vazhiya try pannen — exact command/file peru sollunga.');
         appendHistory({ input, action: execResult.tag || 'gemini', ok: true });
         return {
-          reply: execResult.overrideReply || ai.reply,
+          reply: finalReply,
           action: execResult.tag || 'ai',
           phoneAction: execResult.phoneAction || null,
+          ...(execResult.alreadyDeliveredTelegramFile ? { alreadyDeliveredTelegramFile: true } : {}),
           ...(execResult.pendingConfirmation ? { pendingConfirmation: execResult.pendingConfirmation } : {}),
           ...(execResult.settingsChanged ? { settingsChanged: execResult.settingsChanged } : {}),
           stateChanged: Boolean(execResult.stateChanged),

@@ -85,10 +85,21 @@ function detectMediaType(lowText) {
   return 'any';
 }
 
+export function normalizeTamilPhoneticFileText(rawInput) {
+  return toThanglish(String(rawInput || ''))
+    .replace(/\br[ie]s(?:i?y(?:oo|u)|u)m[ae]?\b/gi, 'resume')
+    .replace(/\btel[ie]?g[ie]?ram\w*\b/gi, 'telegram')
+    .replace(/\bp(?:h)?ot+o\w*\b/gi, 'photo')
+    .replace(/\bv(?:ee|i)d[ie]yo\w*\b/gi, 'video')
+    .replace(/\bp[ie]t[ie]y?ef\w*\b/gi, 'pdf')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function parseTelegramFileRequest(rawInput, { source = 'orb' } = {}) {
   const raw = String(rawInput || '').trim();
   if (!raw) return null;
-  const norm = toThanglish(raw).replace(/\s+/g, ' ').trim();
+  const norm = normalizeTamilPhoneticFileText(raw);
   const low = norm.toLowerCase();
 
   // Never hijack multi-step browser/WhatsApp/learning commands
@@ -100,7 +111,7 @@ export function parseTelegramFileRequest(rawInput, { source = 'orb' } = {}) {
 
   const mentionsTg = /\b(?:telegram|tg)(?:-(?:la|ku|a))?\b/i.test(low);
   const mentionsFileOrMedia =
-    /\b(?:file|files|resume|cv|biodata|pdf|docx|doc|document|documents|photo|photos|image|images|pic|pics|picture|video|videos|zip|rar|7z|notes|spreadsheet|excel|ppt)(?:-(?:a|ai|va|la|ku))?\b/i.test(
+    /\b(?:file|files|fail|payil|resume|cv|biodata|pdf|docx|doc|document|documents|photo|photos|image|images|pic|pics|picture|video|videos|zip|rar|7z|notes|spreadsheet|excel|ppt)(?:-(?:a|ai|va|la|ku))?\b/i.test(
       low
     ) || /\.[a-z0-9]{2,5}\b/i.test(low);
 
@@ -477,9 +488,12 @@ export async function sendSelectedFileToTelegram(selected, { mediaType = 'any', 
       verified: true
     };
   } catch (err) {
+    const exactErr = err?.tgCode ? `Telegram error ${err.tgCode}: ${err.tgDescription}` : err.message;
     return {
-      reply: `Telegram-la file anuppa mudiyala machan: ${err.message}`,
+      reply: `Machan, ${exactErr}`,
       action: 'telegram_file_error',
+      errorCode: err?.tgCode || 0,
+      errorDescription: err?.tgDescription || err.message,
       verified: false
     };
   } finally {
