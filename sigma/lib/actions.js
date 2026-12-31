@@ -1330,6 +1330,7 @@ function buildSigmaSystemPrompt(message, settings, telemetry, state, { isMobile 
     preContext?.followUpGuidance ? `=== FOLLOW-UP DIRECTIVE ===\n${preContext.followUpGuidance}` : '',
     `Never ignore prior conversation context or ask the user to repeat details already present in memory. If genuinely ambiguous, ask one short clarifying question.`,
     `HONESTY & CAPABILITIES RULE: You DO have real Telegram Bot API delivery, local PC file search, WhatsApp, Chrome, and desktop automation on this PC. NEVER lie, guess, or say "Telegram API access illa", "system limitations", or falsely claim you sent an email or file unless an executed tool actually returned success.`,
+    `STRICT CHANNEL & CONTACT RULE: ONLY use "send_email" if the user explicitly wrote "email", "mail", or "gmail". ONLY use "send_whatsapp" if the user explicitly wrote "whatsapp". NEVER guess or pick any unmentioned contact name (like "Umesh") from Saved contacts. When the user says "enaku"/"enakku"/"to me" or sends a request inside Telegram without naming another person, keep it inside THIS SAME Telegram chat — NEVER ask "yarukku anuppanum?" and NEVER redirect to email.`,
     `Respond in valid JSON only with shape: {"reply": string, "action": null | {"type": "open_app"|"close_app"|"open_url"|"play_song"|"web_search"|"add_note"|"add_task"|"complete_task"|"add_contact"|"set_timer"|"send_email"|"send_whatsapp"|"whatsapp_call"|"whatsapp_screening"|"call_phone"|"send_sms"|"ring_phone"|"lock_pc"|"shutdown_sigma", "value": string}}.`,
     isCodingOrFollowUp
       ? `When generating or modifying code, put a brief 1-2 sentence summary followed by clean, complete, updated code in markdown code fences (\`\`\`lang ... \`\`\`) inside "reply". Modify existing code incrementally instead of starting over unless explicitly asked.`
@@ -2137,6 +2138,12 @@ async function executeStructuredAction(action, { isMobile = false, input = '' } 
       return { tag: 'set_timer', timer: { seconds, label: rest.join('|') || 'Timer' } };
     }
   } else if (action.type === 'send_email' && action.value) {
+    if (!/\b(?:e-?mail|mail|gmail|inbox)\b|@/i.test(input)) {
+      return {
+        tag: 'blocked_wrong_channel_email',
+        overrideReply: 'Email-nu neenga sollala bro — adhunaala email anuppala. Endha chat-la irukkomo adhulaye reply/file anuppuren.'
+      };
+    }
     const [toQuery, explicitSubject, ...bodyParts] = String(action.value).split('|');
     const res = await composeAndSendEmail({
       toQuery,
@@ -2147,6 +2154,12 @@ async function executeStructuredAction(action, { isMobile = false, input = '' } 
     });
     return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };
   } else if (action.type === 'send_whatsapp' && action.value) {
+    if (!/\b(?:whatsapp|wa)\b/i.test(input)) {
+      return {
+        tag: 'blocked_wrong_channel_whatsapp',
+        overrideReply: 'WhatsApp-nu neenga sollala bro — adhunaala WhatsApp-ku maathala.'
+      };
+    }
     const [toQuery, ...msgParts] = String(action.value).split('|');
     const res = await sendWhatsAppMessage({ toQuery, message: msgParts.join('|'), isMobile });
     return { tag: res.action, overrideReply: res.reply, phoneAction: res.phoneAction || null };

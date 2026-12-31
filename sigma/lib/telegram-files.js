@@ -21,6 +21,7 @@ const SENSITIVE_FILE_RX = /(?:^|[^a-z0-9])(?:password|passwords|passwd|passcode|
 
 const pendingFileChoices = new Map(); // chatKey -> { candidates, mediaType, queryLabel, chatId, replyToMessageId, expiresAt }
 const pendingFolderPrompts = new Map(); // chatKey -> { mediaType, query, queryLabel, chatId, replyToMessageId, expiresAt }
+const activeFileTaskContext = new Map(); // chatKey -> { lastSelectedFile, mediaType, queryLabel, chatId, expiresAt }
 
 const MEDIA_EXTS = {
   resume: ['.pdf', '.docx', '.doc', '.txt', '.rtf'],
@@ -49,10 +50,12 @@ export function clearPendingTelegramFileState(chatKey = '') {
   if (!chatKey) {
     pendingFileChoices.clear();
     pendingFolderPrompts.clear();
+    activeFileTaskContext.clear();
     return;
   }
   pendingFileChoices.delete(String(chatKey));
   pendingFolderPrompts.delete(String(chatKey));
+  activeFileTaskContext.delete(String(chatKey));
 }
 
 function formatDateDdMmYyyy(ms) {
@@ -117,11 +120,11 @@ export function parseTelegramFileRequest(rawInput, { source = 'orb' } = {}) {
   }
 
   let query = norm
-    .replace(/[.!?]+$/g, '')
+    .replace(/[.!?,]+/g, ' ')
     .replace(/([a-zA-Z]:\\[^\n"']+)/g, ' ')
-    .replace(/\b(?:en|ennoda|my|the|a|an|that|this|indha|andha|please|bro|machan|machi)\b/gi, ' ')
+    .replace(/\b(?:en|ennoda|enakku|enaku|dhaan|than|my|the|a|an|that|this|indha|andha|please|pls|bro|macha|machan|machaa|machi|nanba|da|dei|boss|sir|thala)\b/gi, ' ')
     .replace(/(?:^|\s)(?:telegram|tg|file|files|document|documents|folder)(?:-[a-z]+)?(?=\s|$)/gi, ' ')
-    .replace(/\b(?:irukkura|irukura|kandupudi|thedu|find|search|panni|send|anuppu|anuppunga|anupu|anupunga|share|upload|kodu|thaa|in|on|from|to|at)\b/gi, ' ')
+    .replace(/\b(?:irukkura|irukura|kandupudi|thedu|find|search|panni|send|anuppu|anuppunga|anupu|anupunga|share|upload|kodu|kudunga|thaa|thaanga|in|on|from|to|at)\b/gi, ' ')
     .replace(/-(?:a|ai|va|la|ku|oda)\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -271,13 +274,9 @@ export function searchLaptopFiles({ query = '', mediaType = 'any', customFolder 
 
         // Owner priority boost when searching generic resume/CV without another person's name
         const hasOtherPersonSpecific = specificTokens.some((t) => !/^(?:resume|cv|biodata)$/.test(t));
-        if (mediaType === 'resume' && !hasOtherPersonSpecific) {
-          for (const ot of ownerTokens) {
-            if (lowName.includes(ot)) {
-              score += 35;
-              break;
-            }
-          }
+        const matchesOwner = ownerTokens.some((ot) => lowName.includes(ot));
+        if (mediaType === 'resume' && !hasOtherPersonSpecific && matchesOwner) {
+          score += 45;
         }
 
         if (resolvedCustom && full.toLowerCase().startsWith(resolvedCustom.toLowerCase())) {
@@ -295,6 +294,7 @@ export function searchLaptopFiles({ query = '', mediaType = 'any', customFolder 
           mtimeMs: st.mtimeMs,
           dateLabel: formatDateDdMmYyyy(st.mtimeMs),
           sizeLabel: formatSize(st.size),
+          matchesOwner,
           score
         });
       }
@@ -302,8 +302,29 @@ export function searchLaptopFiles({ query = '', mediaType = 'any', customFolder 
     walk(root, 0);
   }
 
-  found.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
-  return found;
+  let results = found;
+  // If user asked for generic/own resume ("en resume") and owner files exist, filter out other people's resumes
+  if (mediaType === 'resume' && !specificTokens.some((t) => !/^(?:resume|cv|biodata)$/.test(t))) {
+    const ownerOnly = results.filter((r) => r.matchesOwner);
+    if (ownerOnly.length > 0) {
+      // Also collapse duplicate .docx when exact same basename .pdf exists in same folder
+      const pdfStems = new Set(
+        ownerOnly
+          .filter((r) => r.ext === '.pdf')
+          .map((r) => `${r.folder.toLowerCase()}::${path.basename(r.name, '.pdf').toLowerCase()}`)
+      );
+      results = ownerOnly.filter((r) => {
+        if (r.ext === '.docx' || r.ext === '.doc') {
+          const stem = `${r.folder.toLowerCase()}::${path.basename(r.name, r.ext).toLowerCase()}`;
+          if (pdfStems.has(stem)) return false;
+        }
+        return true;
+      });
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+  return results;
 }
 
 async function compressFileToTempZip(filePath) {
@@ -438,6 +459,14 @@ export async function sendSelectedFileToTelegram(selected, { mediaType = 'any', 
       caption,
       replyToMessageId
     });
+    const chatKey = String(chatId || settings.telegramUserId || 'default').trim();
+    activeFileTaskContext.set(chatKey, {
+      lastSelectedFile: selected,
+      mediaType,
+      queryLabel: selected.name,
+      chatId: sent.chatId,
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
     console.log(`[SIGMA TG FILE] SENT "${sent.fileName}" -> chat=${sent.chatId}`);
     return {
       reply: `Anuppiten machan (${sent.fileName}).`,
@@ -460,15 +489,47 @@ export async function sendSelectedFileToTelegram(selected, { mediaType = 'any', 
   }
 }
 
+function extractOrdinalIndex(normText, maxLen) {
+  const s = String(normText || '').toLowerCase().trim();
+  const explicitNum = s.match(/(?:^|\s|#)(?:option\s+|number\s+)?(\d{1,2})(?:\b|$)/i);
+  if (explicitNum) {
+    const idx = Number(explicitNum[1]) - 1;
+    if (idx >= 0 && idx < maxLen) return idx;
+  }
+  const ordinalPatterns = [
+    [0, /\b(?:first|1st|farsd|farst|mudhal\w*|muthal\w*|modhal\w*|onnu|onnadhu)\b/i],
+    [1, /\b(?:second\w*|2nd|segand\w*|sekand\w*|rend\w*|irand\w*)\b/i],
+    [2, /\b(?:third\w*|3rd|thard|moon\w*|moondr\w*)\b/i],
+    [3, /\b(?:fourth\w*|4th|naal\w*|naang\w*)\b/i],
+    [4, /\b(?:fifth\w*|5th|aindh\w*|anj\w*)\b/i],
+    [5, /\b(?:sixth\w*|6th|aar\w*)\b/i],
+    [6, /\b(?:seventh\w*|7th|ezh\w*)\b/i],
+    [7, /\b(?:eighth\w*|8th|ett\w*)\b/i]
+  ];
+  for (const [idx, rx] of ordinalPatterns) {
+    if (idx < maxLen && rx.test(s)) return idx;
+  }
+  return -1;
+}
+
+function isSelfSendFollowUp(normText) {
+  const s = String(normText || '').toLowerCase().trim();
+  return (
+    /\b(?:enakku|enaku|enakku\s*dhaan|enaku\s*than|enaku\s*dhaan|me|to\s+me|indha\s+chat|inga|here)\b/i.test(s) &&
+    /\b(?:anuppu|anupu|anuppunga|send|share|kodu|thaa|dhaan|than|telegram|tg)\b/i.test(s) &&
+    !/\b(?:email|mail|gmail|whatsapp)\b/i.test(s)
+  );
+}
+
 /**
- * Resolve multi-choice selection ("1", "2", filename) or folder answer ("Downloads", "D:\\Docs") if pending.
+ * Resolve multi-choice selection ("1", "2", "செகண்டா இருக்கு பாரு", filename), self-chat resend, or folder answer.
  */
 export async function handlePendingTelegramFileInteraction(rawInput, context = {}) {
   const input = String(rawInput || '').trim();
   if (!input) return null;
   const chatKey = getChatKey(context);
   const now = Date.now();
-  const norm = toThanglish(input).toLowerCase().trim();
+  const norm = toThanglish(input).toLowerCase().replace(/[.!?,]+/g, ' ').replace(/\s+/g, ' ').trim();
 
   // 1. Check pending multi-match file choice
   const choiceState = pendingFileChoices.get(chatKey);
@@ -478,19 +539,22 @@ export async function handlePendingTelegramFileInteraction(rawInput, context = {
       return { reply: 'Sari machan, cancel pannitten.', action: 'telegram_file_cancelled', verified: true };
     }
     let picked = null;
-    const numMatch = norm.match(/^(?:#|option\s+|number\s+)?(\d{1,2})$/i) ||
-      (/^(?:first|1st|mudhal)\b/i.test(norm) ? ['', '1'] : /^(?:second|2nd|rendavadhu)\b/i.test(norm) ? ['', '2'] : null);
-    if (numMatch) {
-      const idx = Number(numMatch[1]) - 1;
-      if (idx >= 0 && idx < choiceState.candidates.length) {
-        picked = choiceState.candidates[idx];
-      }
+    const ordIdx = extractOrdinalIndex(norm, choiceState.candidates.length);
+    if (ordIdx >= 0) {
+      picked = choiceState.candidates[ordIdx];
     }
-    if (!picked) {
+    if (!picked && norm.length >= 3) {
       picked = choiceState.candidates.find((c) => c.name.toLowerCase().includes(norm));
     }
     if (picked) {
       pendingFileChoices.delete(chatKey);
+      activeFileTaskContext.set(chatKey, {
+        lastSelectedFile: picked,
+        mediaType: choiceState.mediaType,
+        queryLabel: choiceState.queryLabel,
+        chatId: context.chatId || choiceState.chatId,
+        expiresAt: now + 10 * 60 * 1000
+      });
       return sendSelectedFileToTelegram(picked, {
         mediaType: choiceState.mediaType,
         chatId: context.chatId || choiceState.chatId,
@@ -498,10 +562,47 @@ export async function handlePendingTelegramFileInteraction(rawInput, context = {
         taskId: context.taskId || ''
       });
     }
-    // If user typed something unrelated (not a number/filename), clear choice state so normal command executes
-    pendingFileChoices.delete(chatKey);
+    // Keep choice context alive if user says "enakku dhaan anuppu" instead of dropping to email/Umesh!
+    if (isSelfSendFollowUp(norm)) {
+      if (choiceState.candidates.length === 1) {
+        const only = choiceState.candidates[0];
+        pendingFileChoices.delete(chatKey);
+        return sendSelectedFileToTelegram(only, {
+          mediaType: choiceState.mediaType,
+          chatId: context.chatId || choiceState.chatId,
+          replyToMessageId: context.replyToMessageId || '',
+          taskId: context.taskId || ''
+        });
+      }
+      return {
+        reply: `Indha chat-la ungalukku dhaan anuppanum machan — endha number file venum-nu 1-${choiceState.candidates.length} sollunga.`,
+        action: 'telegram_file_choose_number',
+        verified: true
+      };
+    }
+    // Clear choice state ONLY when user pivots to an unrelated explicit app/web/memory command
+    if (/\b(?:open|close|chrome|youtube|leetcode|whatsapp|weather|time|email|mail|gmail|kathukitta|marandhudu|stop|task)\b/i.test(norm)) {
+      pendingFileChoices.delete(chatKey);
+    } else {
+      return {
+        reply: `Puriyala machan — 1-${choiceState.candidates.length} number sollunga (illana "first" / "second"), indha Telegram chat-laye anuppiduren.`,
+        action: 'telegram_file_choose_number',
+        verified: true
+      };
+    }
   } else if (choiceState) {
     pendingFileChoices.delete(chatKey);
+  }
+
+  // 2. Check active last-selected file continuation ("Enaku than telegram la Anupu")
+  const prevTask = activeFileTaskContext.get(chatKey);
+  if (prevTask && prevTask.expiresAt > now && prevTask.lastSelectedFile && isSelfSendFollowUp(norm)) {
+    return sendSelectedFileToTelegram(prevTask.lastSelectedFile, {
+      mediaType: prevTask.mediaType,
+      chatId: context.chatId || prevTask.chatId,
+      replyToMessageId: context.replyToMessageId || '',
+      taskId: context.taskId || ''
+    });
   }
 
   // 2. Check pending folder clarification ("machan, resume file kandupudikka mudiyala, endha folder-la irukku?")
