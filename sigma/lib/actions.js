@@ -104,6 +104,12 @@ import {
   handlePendingTelegramFileInteraction,
   parseTelegramFileRequest
 } from './telegram-files.js';
+import {
+  configureChatReplyDeps,
+  executeUniversalChatReply,
+  handlePendingChatReplyChoice,
+  parseUniversalChatReplyCommand
+} from './chat-reply.js';
 
 let cachedFreefallHelpers = null;
 async function getFreefallHelpers() {
@@ -139,6 +145,12 @@ configureTaskEngineDeps({
     if (!h?.locateUiElement) return { found: false };
     return h.locateUiElement(desc, ctx, s);
   }
+});
+
+configureChatReplyDeps({
+  launchApp: (target) => resolveAndOpenApp(target),
+  openUrl: (url, opts) => openSafeUrl(url, opts),
+  askGeminiVisionJson: (payload, s) => askGeminiVisionJson(payload, s)
 });
 
 const execFileAsync = promisify(execFile);
@@ -3047,7 +3059,8 @@ async function executeAssistantCommand(rawInput, context = {}) {
   }
 
   // 3. Priority Check in SQLite Learning Memory BEFORE Gemini & fast-paths
-  const learnedMatch = resolveCommandViaLearning(input);
+  const chatReplyCmd = !isMobile ? parseUniversalChatReplyCommand(input) : null;
+  const learnedMatch = !chatReplyCmd ? resolveCommandViaLearning(input) : null;
   if (learnedMatch && !context?.skipLearningLookup) {
     const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
     if (learnedMatch.kind === 'avoid') {
@@ -3111,6 +3124,18 @@ async function executeAssistantCommand(rawInput, context = {}) {
       const fileRes = await executeTelegramFileSendRequest(tgFileReq, { ...context, taskId });
       appendHistory({ input: heardText, action: fileRes.action, ok: Boolean(fileRes.verified) });
       return { ...fileRes, continueListening: keepOpen && !fileRes.pendingConfirmation };
+    }
+
+    // 3c. Universal Screen-Driven Chat Reply (WhatsApp, Instagram, Telegram, Messenger, Gmail, Active Window)
+    const pendingReplyChoice = await handlePendingChatReplyChoice(input, { ...context, taskId });
+    if (pendingReplyChoice) {
+      appendHistory({ input: heardText, action: pendingReplyChoice.action, ok: Boolean(pendingReplyChoice.verified) });
+      return { ...pendingReplyChoice, continueListening: keepOpen && !pendingReplyChoice.pendingConfirmation };
+    }
+    if (chatReplyCmd) {
+      const replyRes = await executeUniversalChatReply(chatReplyCmd, { ...context, taskId });
+      appendHistory({ input: heardText, action: replyRes.action, ok: Boolean(replyRes.verified) });
+      return { ...replyRes, continueListening: keepOpen && !replyRes.pendingConfirmation };
     }
   }
 

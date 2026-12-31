@@ -288,8 +288,14 @@ export function detectCorrectionInput(rawInput, lastTurn = null) {
       .trim();
 
     if (!rawLeft || !rawRight) continue;
-    // Skip accidental matching on regular conversational questions or greetings
+    // Skip accidental matching on Tamil quotative phrases ("naalaikku varen-nu sollu") or conversational questions
     if (/^(?:what|who|when|where|why|how|enna|yaaru|eppo|epdi|eng[ae]|which|time)\b/i.test(rawLeft)) {
+      continue;
+    }
+    if (/^(?:sollu|sollunga|solli|reply(?:\s*pannu)?|type(?:\s*pannu)?|anuppu|anuppunga|ezhudhu|pannu|msg\s*anuppu|send(?:\s*pannu)?)$/i.test(rawRight)) {
+      continue;
+    }
+    if (/,|\b(?:reply\s*pannu|open\s*panni|search\s*panni)\b/i.test(rawLeft)) {
       continue;
     }
 
