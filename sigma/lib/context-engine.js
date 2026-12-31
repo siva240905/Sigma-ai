@@ -13,6 +13,7 @@ import {
   upsertLongTermMemory
 } from './memory-db.js';
 import { getProfile } from './storage.js';
+import { formatLearnedRulesForPrompt } from './learning-memory.js';
 
 let profileSeeded = false;
 
@@ -157,6 +158,7 @@ export function buildContextForGemini(input, conversationId = '') {
   const recentMessages = getConversationMessages(conv.id, 24);
   const analysis = analyzeFollowUp(input, conv, recentMessages);
   const ltm = searchLongTermMemories(`${input} ${conv.projectName} ${conv.projectTech}`, { limit: 8 });
+  const learnedRulesText = formatLearnedRulesForPrompt(input, 6);
 
   const workingMemoryLines = [
     `Active Conversation: "${conv.title}" (ID: ${conv.id})`,
@@ -169,6 +171,7 @@ export function buildContextForGemini(input, conversationId = '') {
     conv.pendingQuestions?.length ? `Pending Question from Sigma: ${conv.pendingQuestions.slice(-1)[0]}` : '',
     conv.errors?.length ? `Recent Errors / Issues: ${conv.errors.slice(-3).join(' | ')}` : '',
     conv.lastAction ? `Previous Action Executed: ${conv.lastAction.action} (for "${conv.lastAction.input}")` : '',
+    learnedRulesText ? `User Corrections & Rules (STRICT PRIORITY):\n${learnedRulesText}` : '',
     ltm.length
       ? `Long-Term Persistent Memory:\n${ltm.map((m) => `- [${m.category}] ${m.key_topic}: ${m.content}`).join('\n')}`
       : ''

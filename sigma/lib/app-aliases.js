@@ -411,20 +411,20 @@ export function extractLocalTanglishIntent(rawText) {
     .replace(/தேடு(?:ங்க)?|சர்ச்(?:\s*பண்ணு)?/gu, ' search ')
     .trim();
 
-  // Direct close forms: "close X", "X close pannu", "X moodu", "ஆன்டிகிராவிட்டி மூடு"
+  // Direct close forms: "close X", "X close pannu", "X moodu", "X moodhu", "ஆன்டிகிராவிட்டி மூடு"
   let m = input.match(/^(?:please\s+|can you\s+)?(?:close|quit|exit|kill|stop)\s+(.+)$/i);
   if (m) {
     const n = normalizeAppQuery(m[1]);
     return { action: 'close', target: n.cleaned || m[1].trim(), via: 'local' };
   }
 
-  m = input.match(/^(.+?)\s+(?:close\s*(?:pannu|panu|panna)?|moodu|moodunga|off\s*pannu|மூடு(?:ங்க)?|க்ளோஸ்(?:\s*பண்ணு)?)$/iu);
+  m = input.match(/^(.+?)\s+(?:close\s*(?:pannu|panu|panna)?|moodu|moodhu|moodunga|moodhunga|off\s*pannu|மூடு(?:ங்க)?|க்ளோஸ்(?:\s*பண்ணு)?)$/iu);
   if (m) {
     const n = normalizeAppQuery(m[1]);
     return { action: 'close', target: n.cleaned || m[1].trim(), via: 'local' };
   }
 
-  m = low.match(/^(.+?)\s+(?:close\s*(?:pannu|panu)?|moodu|moodunga|off\s*pannu)$/i);
+  m = low.match(/^(.+?)\s+(?:close\s*(?:pannu|panu)?|moodu|moodhu|moodunga|moodhunga|off\s*pannu)$/i);
   if (m) {
     const n = normalizeAppQuery(m[1]);
     return { action: 'close', target: n.cleaned || m[1].trim(), via: 'local' };

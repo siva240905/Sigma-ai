@@ -98,7 +98,7 @@ export function completeTask(id, { reply = '', verified = true, error = '', reco
   return task;
 }
 
-export function createConfirmation({ taskId = '', kind = 'action', prompt, execute }) {
+export function createConfirmation({ taskId = '', kind = 'action', prompt, execute, onDeny = null }) {
   const id = `cfm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const entry = {
     id,
@@ -106,6 +106,7 @@ export function createConfirmation({ taskId = '', kind = 'action', prompt, execu
     kind,
     prompt,
     execute,
+    onDeny,
     createdAt: new Date().toISOString()
   };
   pendingConfirmations.set(id, entry);
@@ -133,12 +134,32 @@ export function getLatestPendingConfirmation() {
   return list.length ? list[list.length - 1] : null;
 }
 
-export async function resolveConfirmation(id, approved) {
+export function dismissConfirmation(id) {
+  const entry = id ? pendingConfirmations.get(id) : getLatestPendingConfirmation();
+  if (!entry) return false;
+  pendingConfirmations.delete(entry.id);
+  return true;
+}
+
+export async function resolveConfirmation(id, approved, extra = {}) {
   const entry = id ? pendingConfirmations.get(id) : getLatestPendingConfirmation();
   if (!entry) return { found: false, reply: 'No pending confirmation found.' };
   pendingConfirmations.delete(entry.id);
 
   if (!approved) {
+    if (typeof entry.onDeny === 'function') {
+      const denyRes = await entry.onDeny(extra);
+      if (entry.taskId) {
+        completeTask(entry.taskId, {
+          reply: denyRes?.reply || 'Action cancelled by user.',
+          verified: denyRes?.verified !== false,
+          currentAction: 'Updated per user'
+        });
+      } else {
+        setOverlayStatus('Idle', denyRes?.reply || 'Updated per user');
+      }
+      return { found: true, approved: false, ...(denyRes || {}) };
+    }
     if (entry.taskId) {
       completeTask(entry.taskId, {
         reply: 'Action cancelled by user.',

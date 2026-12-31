@@ -62,6 +62,11 @@ import {
   setNotificationDispatcher
 } from './lib/notifications.js';
 import {
+  clearAllLearnedCorrections,
+  deleteCorrectionByIdOrQuery
+} from './lib/learning-memory.js';
+import { deleteCorrectionRecord, getMemoryStats, listCorrectionRecords } from './lib/memory-db.js';
+import {
   checkGmailNow,
   getGmailMonitorStatus,
   startGmailMonitorLoop,
@@ -1578,6 +1583,30 @@ async function handleRequest(req, res) {
     if (pathname === '/api/memory/search' && req.method === 'GET') {
       const q = url.searchParams.get('q') || '';
       return sendJson(res, 200, { memories: searchLongTermMemories(q, { limit: 15 }) });
+    }
+
+    if (pathname === '/api/learning' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        corrections: listCorrectionRecords({ limit: 100 }),
+        stats: getMemoryStats()
+      });
+    }
+
+    if (pathname === '/api/learning/clear' && req.method === 'POST') {
+      const cleared = clearAllLearnedCorrections();
+      return sendJson(res, 200, { ok: true, cleared });
+    }
+
+    if (pathname.startsWith('/api/learning/') && req.method === 'DELETE') {
+      const idOrQuery = decodeURIComponent(pathname.slice('/api/learning/'.length));
+      const numericId = Number(idOrQuery);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        const ok = deleteCorrectionRecord(numericId);
+        return sendJson(res, 200, { ok, deletedCount: ok ? 1 : 0 });
+      }
+      const deleted = deleteCorrectionByIdOrQuery(idOrQuery);
+      return sendJson(res, 200, { ok: deleted.deletedCount > 0, ...deleted });
     }
 
     if (pathname === '/api/screen/analyze' && req.method === 'POST') {

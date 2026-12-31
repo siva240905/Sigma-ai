@@ -74,6 +74,26 @@ export function getMemoryDb() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_ltm_category ON long_term_memories(category);
+
+    CREATE TABLE IF NOT EXISTS corrections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      trigger_phrase TEXT NOT NULL,
+      normalized_trigger TEXT NOT NULL,
+      wrong_interpretation TEXT NOT NULL DEFAULT '',
+      correct_meaning TEXT NOT NULL,
+      target_type TEXT NOT NULL DEFAULT 'general',
+      target_value TEXT NOT NULL DEFAULT '',
+      applies_to_action TEXT NOT NULL DEFAULT 'any',
+      strength INTEGER NOT NULL DEFAULT 1,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      is_negative_rule INTEGER NOT NULL DEFAULT 0,
+      confirmed INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_corrections_norm ON corrections(normalized_trigger);
   `);
   dbInstance = db;
   return db;
@@ -363,6 +383,7 @@ export function getMemoryStats() {
   const convCount = db.prepare('SELECT COUNT(*) AS c FROM conversations').get()?.c || 0;
   const msgCount = db.prepare('SELECT COUNT(*) AS c FROM messages').get()?.c || 0;
   const ltmCount = db.prepare('SELECT COUNT(*) AS c FROM long_term_memories').get()?.c || 0;
+  const corrCount = db.prepare('SELECT COUNT(*) AS c FROM corrections WHERE confirmed = 1').get()?.c || 0;
   const topCommands = db
     .prepare("SELECT key_topic, hit_count FROM long_term_memories WHERE category = 'command' ORDER BY hit_count DESC LIMIT 5")
     .all();
@@ -371,6 +392,169 @@ export function getMemoryStats() {
     conversations: Number(convCount),
     messages: Number(msgCount),
     longTermMemories: Number(ltmCount),
+    corrections: Number(corrCount),
     topCommands
   };
+}
+
+function hydrateCorrection(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    triggerPhrase: row.trigger_phrase,
+    normalizedTrigger: row.normalized_trigger,
+    wrongInterpretation: row.wrong_interpretation || '',
+    correctMeaning: row.correct_meaning,
+    targetType: row.target_type || 'general',
+    targetValue: row.target_value || '',
+    appliesToAction: row.applies_to_action || 'any',
+    strength: Number(row.strength || 1),
+    useCount: Number(row.use_count || 0),
+    isNegativeRule: Boolean(row.is_negative_rule),
+    confirmed: Boolean(row.confirmed),
+    lastUsedAt: row.last_used_at || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+export function upsertCorrectionRecord({
+  triggerPhrase,
+  normalizedTrigger,
+  wrongInterpretation = '',
+  correctMeaning,
+  targetType = 'general',
+  targetValue = '',
+  appliesToAction = 'any',
+  isNegativeRule = false,
+  confirmed = true
+}) {
+  const db = getMemoryDb();
+  const cleanTrigger = String(triggerPhrase || '').trim().slice(0, 140);
+  const norm = String(normalizedTrigger || '').trim().slice(0, 140);
+  const cleanMeaning = String(correctMeaning || '').trim().slice(0, 400);
+  const cleanTarget = String(targetValue || '').trim().slice(0, 300);
+  if (!norm || !cleanMeaning) return null;
+
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare(
+      'SELECT * FROM corrections WHERE normalized_trigger = ? AND (target_type = ? OR applies_to_action = ? OR is_negative_rule = ?) ORDER BY strength DESC LIMIT 1'
+    )
+    .get(norm, targetType, appliesToAction, isNegativeRule ? 1 : 0);
+
+  if (existing) {
+    const nextStrength = Number(existing.strength || 1) + 1;
+    const prevWrong = existing.wrong_interpretation || '';
+    const mergedWrong = String(wrongInterpretation || prevWrong || '').trim().slice(0, 300);
+    db.prepare(`
+      UPDATE corrections SET
+        trigger_phrase = ?,
+        wrong_interpretation = ?,
+        correct_meaning = ?,
+        target_type = ?,
+        target_value = ?,
+        applies_to_action = ?,
+        strength = ?,
+        is_negative_rule = ?,
+        confirmed = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).run(
+      cleanTrigger || existing.trigger_phrase,
+      mergedWrong,
+      cleanMeaning,
+      targetType || existing.target_type,
+      cleanTarget || existing.target_value,
+      appliesToAction || existing.applies_to_action,
+      nextStrength,
+      isNegativeRule ? 1 : 0,
+      confirmed ? 1 : 0,
+      now,
+      existing.id
+    );
+    const updatedRow = db.prepare('SELECT * FROM corrections WHERE id = ?').get(existing.id);
+    return {
+      id: existing.id,
+      updated: true,
+      repeatedMistake: true,
+      previousWrong: prevWrong,
+      strength: nextStrength,
+      row: hydrateCorrection(updatedRow)
+    };
+  }
+
+  const info = db.prepare(`
+    INSERT INTO corrections (
+      trigger_phrase, normalized_trigger, wrong_interpretation, correct_meaning,
+      target_type, target_value, applies_to_action, strength, use_count,
+      is_negative_rule, confirmed, last_used_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, '', ?, ?)
+  `).run(
+    cleanTrigger || norm,
+    norm,
+    String(wrongInterpretation || '').trim().slice(0, 300),
+    cleanMeaning,
+    targetType || 'general',
+    cleanTarget,
+    appliesToAction || 'any',
+    isNegativeRule ? 1 : 0,
+    confirmed ? 1 : 0,
+    now,
+    now
+  );
+  const newId = Number(info.lastInsertRowid);
+  const row = db.prepare('SELECT * FROM corrections WHERE id = ?').get(newId);
+  return {
+    id: newId,
+    updated: false,
+    repeatedMistake: false,
+    previousWrong: '',
+    strength: 1,
+    row: hydrateCorrection(row)
+  };
+}
+
+export function listCorrectionRecords({ includeUnconfirmed = false, limit = 100 } = {}) {
+  const db = getMemoryDb();
+  const rows = includeUnconfirmed
+    ? db.prepare('SELECT * FROM corrections ORDER BY strength DESC, use_count DESC, updated_at DESC LIMIT ?').all(limit)
+    : db.prepare('SELECT * FROM corrections WHERE confirmed = 1 ORDER BY strength DESC, use_count DESC, updated_at DESC LIMIT ?').all(limit);
+  return rows.map(hydrateCorrection);
+}
+
+export function getCorrectionRecordById(id) {
+  if (!id) return null;
+  const db = getMemoryDb();
+  const row = db.prepare('SELECT * FROM corrections WHERE id = ?').get(Number(id));
+  return hydrateCorrection(row);
+}
+
+export function markCorrectionUsed(id) {
+  if (!id) return false;
+  const db = getMemoryDb();
+  const now = new Date().toISOString();
+  const info = db.prepare('UPDATE corrections SET use_count = use_count + 1, last_used_at = ?, updated_at = ? WHERE id = ?').run(now, now, Number(id));
+  return info.changes > 0;
+}
+
+export function confirmCorrectionRecord(id) {
+  if (!id) return false;
+  const db = getMemoryDb();
+  const now = new Date().toISOString();
+  const info = db.prepare('UPDATE corrections SET confirmed = 1, updated_at = ? WHERE id = ?').run(now, Number(id));
+  return info.changes > 0;
+}
+
+export function deleteCorrectionRecord(id) {
+  if (!id) return false;
+  const db = getMemoryDb();
+  const info = db.prepare('DELETE FROM corrections WHERE id = ?').run(Number(id));
+  return info.changes > 0;
+}
+
+export function clearCorrectionRecords() {
+  const db = getMemoryDb();
+  const info = db.prepare('DELETE FROM corrections').run();
+  return info.changes;
 }

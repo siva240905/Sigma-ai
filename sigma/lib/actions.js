@@ -60,6 +60,7 @@ import {
   completeTask,
   createConfirmation,
   createTask,
+  dismissConfirmation,
   getLatestPendingConfirmation,
   resolveConfirmation,
   updateTask
@@ -78,6 +79,17 @@ import {
 } from './context-engine.js';
 import { getNotificationSummary } from './notifications.js';
 import { runComputerUseLoop } from './computer-agent.js';
+import {
+  clearAllLearnedCorrections,
+  deleteCorrectionByIdOrQuery,
+  detectCorrectionInput,
+  downgradeCorrectionToTemporary,
+  formatLearnedCorrectionsReply,
+  parseLearningControlCommand,
+  resolveCommandViaLearning,
+  saveLearnedCorrection
+} from './learning-memory.js';
+import { confirmCorrectionRecord, upsertCorrectionRecord } from './memory-db.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -2149,7 +2161,7 @@ export async function processAssistantInput(rawInput, context = {}) {
 
   const lowerRaw = rawTrimmed.toLowerCase().replace(/[.!?]+$/, '').trim();
   const pendingConfirm = getLatestPendingConfirmation();
-  const isNegativeConfirm = /^(?:no|n|nope|cancel|deny|abort|stop|don't|do not|never|revoke|disable|illa|illai|vendam|venam|இல்ல|இல்லை|வேண்டாம்)(?:\s+.*)?$/iu.test(lowerRaw);
+  const isNegativeConfirm = /^(?:(?:no|n|nope|cancel|deny|abort|stop|don't|do not|never|revoke|disable|illa|illai|vendam|venam|இல்ல|இல்லை|வேண்டாம்)(?:[\s,]+.*)?|andha\s+vaatti\s+mattum|this\s+time\s+only|only\s+(?:this\s+time|once))$/iu.test(lowerRaw);
   const isAlwaysScreenPhrase =
     pendingConfirm?.kind === 'screen_permission' &&
     !isNegativeConfirm &&
@@ -2165,7 +2177,7 @@ export async function processAssistantInput(rawInput, context = {}) {
   if (
     pendingConfirm &&
     !isNegativeConfirm &&
-    (/^(?:yes|y|yeah|yep|yup|sure|allow|allow once|always|always allow|always hello|allow always|always allow screen|allow screen|always allow to see(?: the)? screen|confirm|proceed|ok|okay|do it|aama|ama|aam|aa|ha|haan|sari|seri|bro|pannu|open pannu|close pannu|moodu|thira|ஆமா|சரி|ஓகே|பண்ணு)$/iu.test(
+    (/^(?:yes|y|yeah|yep|yup|sure|allow|allow once|always|always allow|always hello|allow always|always allow screen|allow screen|always allow to see(?: the)? screen|confirm|proceed|ok|okay|do it|aama|ama|aam|aa|ha|haan|sari|seri|bro|pannu|open pannu|close pannu|moodu|thira|permanent|save\s*pannu|ஆமா|சரி|ஓகே|பண்ணு)$/iu.test(
       lowerRaw
     ) ||
       isAlwaysScreenPhrase ||
@@ -2173,7 +2185,7 @@ export async function processAssistantInput(rawInput, context = {}) {
   ) {
     const alwaysScreen = pendingConfirm.kind === 'screen_permission' && /\balways\b/i.test(lowerRaw);
     if (pendingConfirm.kind === 'screen_permission') grantScreenPermission({ persist: alwaysScreen });
-    const res = await resolveConfirmation(pendingConfirm.id, true);
+    const res = await resolveConfirmation(pendingConfirm.id, true, { rawInput: rawTrimmed });
     if (alwaysScreen && res?.reply) {
       res.reply = `${res.reply} (Always-allow screen access saved.)`;
     }
@@ -2200,8 +2212,11 @@ export async function processAssistantInput(rawInput, context = {}) {
       screenShareActive = false;
       updateSettings({ screenPermissionGranted: false });
     }
-    const res = await resolveConfirmation(pendingConfirm.id, false);
+    const res = await resolveConfirmation(pendingConfirm.id, false, { rawInput: rawTrimmed });
     return { ...res, conversationId: activeConv.id, conversationTitle: activeConv.title };
+  }
+  if (pendingConfirm && pendingConfirm.kind === 'correction_save') {
+    dismissConfirmation(pendingConfirm.id);
   }
 
   const preContext = buildContextForGemini(rawTrimmed, activeConv.id);
@@ -2617,6 +2632,115 @@ async function handleExtractedAppIntent({ heard, rawInput, intent, isMobile, set
   return null;
 }
 
+async function executeLearnedMatch(learnedMatch, rawInput, context, { taskId, settings, isMobile }) {
+  const { rule, mode, targetType, targetValue } = learnedMatch;
+
+  if (targetType === 'whatsapp_chat') {
+    if (context?.dryRun) {
+      return {
+        reply: `Dry run: would open WhatsApp "${targetValue}" chat (from learned correction).`,
+        action: 'learned_whatsapp_chat',
+        target: targetValue,
+        verified: true
+      };
+    }
+    const agentRes = await runComputerUseLoop({
+      goal: rawInput,
+      appHint: 'whatsapp',
+      chatTarget: targetValue,
+      confirmed: Boolean(context?.confirmed),
+      taskId,
+      launchAppFn: resolveAndOpenApp,
+      openUrlFn: openSafeUrl
+    });
+    appendHistory({ input: rawInput, action: agentRes.action, ok: Boolean(agentRes.ok) });
+    return { ...agentRes, learnedRuleId: rule?.id };
+  }
+
+  if (targetType === 'folder') {
+    if (!context?.dryRun) {
+      await launchTarget('explorer.exe', null, [targetValue]);
+    }
+    const reply = `"${targetValue}" folder open பண்ணிட்டேன் bro.`;
+    appendHistory({ input: rawInput, action: `learned_folder:${targetValue}`, ok: true });
+    return {
+      reply,
+      action: `learned_folder:${targetValue}`,
+      learnedRuleId: rule?.id,
+      verified: true
+    };
+  }
+
+  if (targetType === 'command' && /^(open|close):(.+)$/i.test(targetValue)) {
+    const [, act, tgt] = targetValue.match(/^(open|close):(.+)$/i);
+    if (act.toLowerCase() === 'close') {
+      if (context?.dryRun) {
+        return { reply: `Dry run: would close ${tgt} (from learned correction).`, action: `learned_close:${tgt}`, target: tgt, verified: true };
+      }
+      const res = await performCloseCandidate(tgt, tgt, settings, taskId);
+      if (res) {
+        appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+        return { ...res, learnedRuleId: rule?.id };
+      }
+      return { reply: `${tgt} is not running right now, ${settings.userName}.`, action: 'close_not_running', verified: false };
+    }
+    if (context?.dryRun) {
+      return { reply: `Dry run: would open ${tgt} (from learned correction).`, action: `learned_open:${tgt}`, target: tgt, verified: true };
+    }
+    const res = await performOpenCandidate({ appKey: tgt, label: tgt, proc: tgt }, tgt, settings, isMobile, taskId);
+    if (res) {
+      appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+      return { ...res, learnedRuleId: rule?.id };
+    }
+  }
+
+  if (mode === 'close') {
+    if (context?.dryRun) {
+      return {
+        reply: `Dry run: would close ${targetValue} (from learned correction).`,
+        action: `learned_close:${targetValue}`,
+        target: targetValue,
+        verified: true
+      };
+    }
+    const res = await performCloseCandidate(targetValue, targetValue, settings, taskId);
+    if (res) {
+      appendHistory({ input: rawInput, action: res.action, ok: res.verified });
+      logIntentFlow(rawInput, `learned:close(${targetValue})`, targetValue, res.logResult);
+      return { ...res, learnedRuleId: rule?.id };
+    }
+    return {
+      reply: `${targetValue} is not running right now, ${settings.userName}.`,
+      action: 'close_not_running',
+      learnedRuleId: rule?.id,
+      verified: false
+    };
+  }
+
+  // Default: open app or target
+  if (context?.dryRun) {
+    return {
+      reply: `Dry run: would open ${targetValue} (from learned correction).`,
+      action: `learned_open:${targetValue}`,
+      target: targetValue,
+      verified: true
+    };
+  }
+  const openRes = await performOpenCandidate(
+    { appKey: targetValue, label: targetValue, proc: targetValue },
+    targetValue,
+    settings,
+    isMobile,
+    taskId
+  );
+  if (openRes) {
+    appendHistory({ input: rawInput, action: openRes.action, ok: openRes.verified });
+    logIntentFlow(rawInput, `learned:open(${targetValue})`, targetValue, openRes.logResult);
+    return { ...openRes, learnedRuleId: rule?.id };
+  }
+  return null;
+}
+
 async function executeAssistantCommand(rawInput, context = {}) {
   const heardText = String(rawInput || '').trim();
   let input = heardText;
@@ -2705,6 +2829,195 @@ async function executeAssistantCommand(rawInput, context = {}) {
       continueListening: keepOpen,
       verified: true
     };
+  }
+
+  // 1. Learning Memory Control ("Enna kathukitta?", "Adha marandhudu")
+  const learnCtrl = parseLearningControlCommand(input);
+  if (learnCtrl) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    if (learnCtrl.kind === 'list_corrections') {
+      const reply = formatLearnedCorrectionsReply();
+      return {
+        reply,
+        spokenReply: reply,
+        action: 'learning_list',
+        continueListening: keepOpen,
+        verified: true
+      };
+    }
+    if (learnCtrl.kind === 'clear_all') {
+      const n = clearAllLearnedCorrections();
+      const reply = `Sari machan, ${n} learned corrections-um marandhutten.`;
+      return {
+        reply,
+        spokenReply: reply,
+        action: 'learning_cleared',
+        continueListening: keepOpen,
+        verified: true
+      };
+    }
+    const delRes = deleteCorrectionByIdOrQuery(learnCtrl.kind === 'forget_query' ? learnCtrl.query : '');
+    const reply = delRes.deletedCount > 0
+      ? `Sari machan, "${delRes.items.map((i) => i.triggerPhrase).join(', ')}" rule-a memory-la irundhu marandhutten.`
+      : 'Andha maadhiri endha rule-um learning memory-la illa bro.';
+    return {
+      reply,
+      spokenReply: reply,
+      action: 'learning_deleted',
+      continueListening: keepOpen,
+      verified: delRes.deletedCount > 0
+    };
+  }
+
+  // 2. Detect New Corrections ("illa machan, adhu illa", "thappu, idhu dhaan", "X-na Y dhaan", "inime ipdi pannaadha")
+  const recentActionCtx = context?.preContext?.conversation?.lastAction || null;
+  const detectedCorrection = detectCorrectionInput(input, recentActionCtx);
+  if (detectedCorrection && !context?.skipLearningDetect) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    if (detectedCorrection.needsClarification) {
+      const reply = 'Sorry machan, adha niruththiten. Sariyaana artham enna-nu sollunga — naan kathukittu odane panniduren.';
+      return {
+        reply,
+        spokenReply: reply,
+        action: 'learning_clarify',
+        continueListening: keepOpen,
+        verified: true
+      };
+    }
+
+    const savedRes = saveLearnedCorrection(detectedCorrection, { permanent: true });
+    if (savedRes?.blockedSensitive) {
+      const reply = 'Sorry machan, password, OTP, bank details edhayum naan learning memory-la save panna maatten.';
+      return {
+        reply,
+        spokenReply: reply,
+        action: 'learning_sensitive_blocked',
+        continueListening: keepOpen,
+        verified: false
+      };
+    }
+
+    // If user explicitly corrected a running/previous mistake ("thappu, ...", "illa machan, ..."), perform the right action right away
+    let correctedExecReply = '';
+    if (detectedCorrection.hasRejectionPrefix) {
+      dismissConfirmation();
+      if (detectedCorrection.immediateCommand && !detectedCorrection.isNegativeRule) {
+        const execNow = await executeAssistantCommand(detectedCorrection.immediateCommand, {
+          ...context,
+          skipLearningDetect: true
+        });
+        if (execNow?.reply) correctedExecReply = ` ${execNow.reply}`;
+      } else if (recentActionCtx?.input && !detectedCorrection.isNegativeRule) {
+        const learnedNow = resolveCommandViaLearning(recentActionCtx.input);
+        if (learnedNow?.kind === 'matched') {
+          const execNow = await executeLearnedMatch(learnedNow, recentActionCtx.input, context, { taskId, settings, isMobile });
+          if (execNow?.reply) correctedExecReply = ` ${execNow.reply}`;
+        }
+      }
+      if (savedRes?.repeatedMistake) {
+        console.log(
+          `[SIGMA LEARN] REPEAT_FIX | oldWrong="${savedRes.previousWrong || detectedCorrection.wrongInterpretation || 'none'}" | correction="${detectedCorrection.triggerPhrase} -> ${detectedCorrection.correctMeaning}" | actionNow="${correctedExecReply.trim() || 'rule strengthened'}"`
+        );
+      }
+    }
+
+    const ruleSummary = `${detectedCorrection.triggerPhrase}-na ${detectedCorrection.correctMeaning} dhaan`;
+    const apologyPrefix = savedRes?.repeatedMistake
+      ? 'Sorry machan, adhe thappu marubadiyum aagiduchu — pazhaya rule-a strong-a update pannitten.'
+      : 'Sorry machan, kathukitten.';
+    const confirmPrompt = `Kathukitten machan: ${ruleSummary}. Permanent-a save pannattuma? ("aama" / "illa, andha vaatti mattum")`;
+    const cfm = createConfirmation({
+      taskId,
+      kind: 'correction_save',
+      prompt: confirmPrompt,
+      execute: async () => {
+        if (savedRes?.id) confirmCorrectionRecord(savedRes.id);
+        return {
+          reply: `Done machan! "${ruleSummary}" permanent-a SQLite memory-la save pannitten.`,
+          action: 'learning_confirmed',
+          verified: true
+        };
+      },
+      onDeny: async ({ rawInput: denyText } = {}) => {
+        const keepSession = /vaatti\s+mattum|this\s+time|only\s+once|temporary/i.test(String(denyText || ''));
+        if (keepSession && savedRes?.id) {
+          downgradeCorrectionToTemporary(savedRes.id);
+          return {
+            reply: `Sari machan, permanent-a save pannala — indha vaatti mattum use pannikkiren.`,
+            action: 'learning_temp_only',
+            verified: true
+          };
+        }
+        if (savedRes?.id) deleteCorrectionByIdOrQuery(detectedCorrection.triggerPhrase);
+        return {
+          reply: 'Sari machan, permanent-a save pannala.',
+          action: 'learning_discarded',
+          verified: true
+        };
+      }
+    });
+    const fullReply = `${apologyPrefix}${correctedExecReply} ${confirmPrompt}`;
+    return {
+      reply: fullReply,
+      spokenReply: fullReply,
+      action: 'awaiting_confirmation',
+      learnedRuleId: savedRes?.id || null,
+      pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind },
+      continueListening: keepOpen,
+      verified: true
+    };
+  }
+
+  // 3. Priority Check in SQLite Learning Memory BEFORE Gemini & fast-paths
+  const learnedMatch = resolveCommandViaLearning(input);
+  if (learnedMatch && !context?.skipLearningLookup) {
+    const keepOpen = context?.source === 'orb' && settings.continuousVoice !== false;
+    if (learnedMatch.kind === 'avoid') {
+      return {
+        reply: learnedMatch.reply,
+        spokenReply: learnedMatch.reply,
+        action: 'learning_avoid_blocked',
+        continueListening: keepOpen,
+        verified: false
+      };
+    }
+    if (learnedMatch.kind === 'ambiguous') {
+      const cfm = createConfirmation({
+        taskId,
+        kind: 'correction_confirm',
+        prompt: learnedMatch.prompt,
+        execute: async () => {
+          upsertCorrectionRecord({
+            triggerPhrase: learnedMatch.rule.triggerPhrase,
+            normalizedTrigger: learnedMatch.rule.normalizedTrigger,
+            correctMeaning: learnedMatch.rule.correctMeaning,
+            targetType: learnedMatch.rule.targetType,
+            targetValue: learnedMatch.rule.targetValue,
+            appliesToAction: learnedMatch.rule.appliesToAction,
+            confirmed: true
+          });
+          const execRes = await executeLearnedMatch(learnedMatch, input, context, { taskId, settings, isMobile });
+          return execRes || { reply: 'Sari machan.', action: 'learning_applied', verified: true };
+        }
+      });
+      return {
+        reply: learnedMatch.prompt,
+        spokenReply: learnedMatch.prompt,
+        action: 'awaiting_confirmation',
+        pendingConfirmation: { id: cfm.id, prompt: cfm.prompt, kind: cfm.kind },
+        continueListening: keepOpen,
+        verified: true
+      };
+    }
+    if (learnedMatch.kind === 'matched') {
+      const execRes = await executeLearnedMatch(learnedMatch, input, context, { taskId, settings, isMobile });
+      if (execRes) {
+        return {
+          ...execRes,
+          continueListening: keepOpen && !execRes.pendingConfirmation
+        };
+      }
+    }
   }
 
   // Instant local fast-path for "open chrome" / "open youtube" (zero Gemini wait)
