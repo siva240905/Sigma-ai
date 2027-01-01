@@ -390,6 +390,261 @@ function releaseMicResources() {
   }
 }
 
+// =========================================================================
+// Optional Pipecat Real-Time Voice Client (127.0.0.1 WebSocket PCM)
+// =========================================================================
+let pipecatWs = null;
+let pipecatActive = false;
+let pipecatInCtx = null;
+let pipecatOutCtx = null;
+let pipecatProc = null;
+let pipecatMicStream = null;
+let pipecatPlaybackSources = new Set();
+let pipecatNextPlayTime = 0;
+
+function clearPipecatPlayback() {
+  for (const src of pipecatPlaybackSources) {
+    try { src.stop(); } catch {}
+    try { src.disconnect(); } catch {}
+  }
+  pipecatPlaybackSources.clear();
+  if (pipecatOutCtx) {
+    pipecatNextPlayTime = pipecatOutCtx.currentTime;
+  } else {
+    pipecatNextPlayTime = 0;
+  }
+}
+
+function downsampleToInt16Pcm(float32Input, inputRate, targetRate = 16000) {
+  if (!float32Input || !float32Input.length) return null;
+  if (inputRate === targetRate) {
+    const out = new Int16Array(float32Input.length);
+    for (let i = 0; i < float32Input.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32Input[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out.buffer;
+  }
+  const ratio = inputRate / targetRate;
+  const newLen = Math.max(1, Math.floor(float32Input.length / ratio));
+  const out = new Int16Array(newLen);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < newLen) {
+    const nextOffsetBuffer = Math.min(float32Input.length, Math.round((offsetResult + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      accum += float32Input[i];
+      count += 1;
+    }
+    const sample = count > 0 ? accum / count : 0;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    offsetResult += 1;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return out.buffer;
+}
+
+function playPipecatPcm24k(arrayBuffer) {
+  if (!pipecatActive || !arrayBuffer || arrayBuffer.byteLength < 2) return;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  if (!pipecatOutCtx || pipecatOutCtx.state === 'closed') {
+    pipecatOutCtx = new AudioCtx({ sampleRate: 24000 });
+    pipecatNextPlayTime = pipecatOutCtx.currentTime;
+  }
+  if (pipecatOutCtx.state === 'suspended') {
+    pipecatOutCtx.resume().catch(() => {});
+  }
+  const int16 = new Int16Array(arrayBuffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) {
+    float32[i] = int16[i] / 32768.0;
+  }
+  const buf = pipecatOutCtx.createBuffer(1, float32.length, 24000);
+  buf.getChannelData(0).set(float32);
+  const src = pipecatOutCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(pipecatOutCtx.destination);
+  const now = pipecatOutCtx.currentTime;
+  if (pipecatNextPlayTime < now + 0.02) {
+    pipecatNextPlayTime = now + 0.02;
+  }
+  pipecatPlaybackSources.add(src);
+  src.onended = () => pipecatPlaybackSources.delete(src);
+  src.start(pipecatNextPlayTime);
+  pipecatNextPlayTime += buf.duration;
+}
+
+function stopPipecatVoiceClient(reason = 'user_off') {
+  const wasActive = pipecatActive || Boolean(pipecatWs || pipecatMicStream);
+  pipecatActive = false;
+  clearPipecatPlayback();
+  if (pipecatProc) {
+    try { pipecatProc.onaudioprocess = null; pipecatProc.disconnect(); } catch {}
+    pipecatProc = null;
+  }
+  if (pipecatInCtx && pipecatInCtx.state !== 'closed') {
+    pipecatInCtx.close().catch(() => {});
+  }
+  pipecatInCtx = null;
+  if (pipecatOutCtx && pipecatOutCtx.state !== 'closed') {
+    pipecatOutCtx.close().catch(() => {});
+  }
+  pipecatOutCtx = null;
+  if (pipecatMicStream) {
+    try {
+      pipecatMicStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+    } catch {}
+    pipecatMicStream = null;
+  }
+  if (pipecatWs) {
+    try {
+      if (pipecatWs.readyState === WebSocket.OPEN) {
+        pipecatWs.send(JSON.stringify({ type: 'stop', reason }));
+      }
+      pipecatWs.onopen = null;
+      pipecatWs.onmessage = null;
+      pipecatWs.onerror = null;
+      pipecatWs.onclose = null;
+      pipecatWs.close();
+    } catch {}
+    pipecatWs = null;
+  }
+  if (wasActive) {
+    console.log(`[SIGMA PIPECAT] browser client stopped (${reason})`);
+  }
+}
+
+async function startPipecatVoiceClient(wsUrl) {
+  stopPipecatVoiceClient('restart');
+  cancelActiveMic('switching_to_pipecat');
+  conversationSessionActive = true;
+  pipecatActive = true;
+
+  if (!navigator.mediaDevices?.getUserMedia) {
+    stopPipecatVoiceClient('unsupported_mic');
+    startGeminiMicSession('pipecat_fallback_mic');
+    return false;
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    });
+  } catch (err) {
+    stopPipecatVoiceClient('mic_error');
+    const mapped = mapMicErrorToTamil(err);
+    showTamilError(mapped.text, mapped.code);
+    fetch('/api/pipecat/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'mic_error' }) }).catch(() => {});
+    return false;
+  }
+
+  if (!pipecatActive) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+    return false;
+  }
+  pipecatMicStream = stream;
+
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = 'arraybuffer';
+  pipecatWs = ws;
+  let lastLevelPush = 0;
+  let fallbackTriggered = false;
+
+  ws.onopen = async () => {
+    if (!pipecatActive || pipecatWs !== ws) return;
+    console.log(`[SIGMA PIPECAT] browser WS connected -> ${wsUrl}`);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    pipecatInCtx = new AudioCtx();
+    if (pipecatInCtx.state === 'suspended') await pipecatInCtx.resume();
+    const src = pipecatInCtx.createMediaStreamSource(stream);
+    const proc = pipecatInCtx.createScriptProcessor(1024, 1, 1);
+    const silentGain = pipecatInCtx.createGain();
+    silentGain.gain.value = 0;
+    pipecatProc = proc;
+
+    proc.onaudioprocess = (ev) => {
+      if (!pipecatActive || ws.readyState !== WebSocket.OPEN) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      let sq = 0;
+      for (let i = 0; i < input.length; i++) sq += input[i] * input[i];
+      const rms = Math.sqrt(sq / input.length);
+      const now = Date.now();
+      if (now - lastLevelPush >= 200 && currentOrbState === 'listening') {
+        lastLevelPush = now;
+        postOrbTelemetry({ state: 'listening', micLevel: Math.min(1, Number((rms * 12).toFixed(3))) });
+      }
+      const pcmBuf = downsampleToInt16Pcm(input, pipecatInCtx.sampleRate, 16000);
+      if (pcmBuf) {
+        try { ws.send(pcmBuf); } catch {}
+      }
+    };
+    src.connect(proc);
+    proc.connect(silentGain);
+    silentGain.connect(pipecatInCtx.destination);
+    setOrbState('listening', 'LISTENING');
+  };
+
+  ws.onmessage = (ev) => {
+    if (!pipecatActive) return;
+    if (ev.data instanceof ArrayBuffer) {
+      playPipecatPcm24k(ev.data);
+      return;
+    }
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'interrupt') {
+          clearPipecatPlayback();
+          setOrbState('listening', 'கேக்குறேன் bro');
+        } else if (msg.type === 'state') {
+          currentLiveLabel = msg.transcript || currentLiveLabel;
+          setOrbState(msg.state || 'listening', msg.transcript || '');
+        } else if (msg.type === 'transcript') {
+          currentLiveLabel = toThanglish(String(msg.text || ''));
+        } else if (msg.type === 'fallback') {
+          fallbackTriggered = true;
+          const errText = msg.reason || 'Gemini Live error — falling back';
+          stopPipecatVoiceClient('fallback');
+          showPillBanner(errText, {
+            state: 'error',
+            holdMs: 2200,
+            lastError: errText,
+            onDone: () => startGeminiMicSession('pipecat_fallback')
+          });
+        }
+      } catch {}
+    }
+  };
+
+  ws.onerror = () => {
+    if (!pipecatActive || fallbackTriggered) return;
+    fallbackTriggered = true;
+    stopPipecatVoiceClient('ws_error');
+    showPillBanner('Pipecat connection error — Classic Voice fallback', {
+      state: 'error',
+      holdMs: 1800,
+      onDone: () => startGeminiMicSession('pipecat_ws_fallback')
+    });
+  };
+
+  ws.onclose = () => {
+    if (!pipecatActive || fallbackTriggered) return;
+    stopPipecatVoiceClient('ws_closed');
+    conversationSessionActive = false;
+    setOrbState('idle', idleLabel());
+  };
+  return true;
+}
+
 function stopRecorderCapture(cancel = false, reason = 'manual') {
   cancelCurrentCapture = Boolean(cancel);
   recyclingRecorderOnly = false;
@@ -417,6 +672,7 @@ function deactivateConversationSession(reason = 'user_off') {
   conversationSessionActive = false;
   clearRelistenTimer();
   cancelSpeech();
+  stopPipecatVoiceClient(reason);
   cancelActiveMic(reason);
   setOrbState('idle', idleLabel(), { lastEvent: `session_off:${reason}` });
 }
@@ -1027,15 +1283,42 @@ function closeOrbWindow() {
       try { payload = JSON.parse(ev?.data || '{}'); } catch {}
       setWaitingForServer(false);
       isSpeaking = false;
+      if (payload.pipecat && payload.wsUrl) {
+        startPipecatVoiceClient(payload.wsUrl);
+        return;
+      }
       if (payload.autoRelisten && !conversationSessionActive) {
         setOrbState('idle', idleLabel());
         return;
       }
       startGeminiMicSession(payload.autoRelisten ? 'auto_loop' : 'pill_click');
     });
+    events.addEventListener('pipecat_fallback', (ev) => {
+      let payload = {};
+      try { payload = JSON.parse(ev?.data || '{}'); } catch {}
+      if (!pipecatActive && !conversationSessionActive) return;
+      stopPipecatVoiceClient('server_fallback');
+      showPillBanner(payload.reason || 'Gemini Live unavailable — fallback', {
+        state: 'error',
+        holdMs: 1800,
+        lastError: payload.reason || '',
+        onDone: () => startGeminiMicSession('pipecat_server_fallback')
+      });
+    });
+    events.addEventListener('pipecat_stopped', () => {
+      if (pipecatActive) {
+        stopPipecatVoiceClient('server_stopped');
+        conversationSessionActive = false;
+        setOrbState('idle', idleLabel());
+      }
+    });
     events.addEventListener('stop_command', () => {
       setWaitingForServer(false);
       isSpeaking = false;
+      if (pipecatActive) {
+        deactivateConversationSession('user_pill_off');
+        return;
+      }
       const hasCapturedSpeech = Boolean(
         activeRecording && (captureSpeechDetected || sessionInterimText || sessionFinalText || captureMaxPeak >= 0.015)
       );

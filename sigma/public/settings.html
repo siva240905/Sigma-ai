@@ -169,6 +169,17 @@
     </div>
 
     <div class="card">
+      <h2>4b. Pipecat Gemini Live Voice (Optional Sidecar)</h2>
+      <div class="sub">Real-time speech-to-speech sidecar (starts only when Pill voice turns ON, stops completely when OFF). Turn OFF anytime to use Classic Sigma Voice as fallback.</div>
+      <div class="row">
+        <label style="margin:0;color:var(--text)"><input id="pipecatVoice" type="checkbox" /> Enable Pipecat Real-Time Voice (Gemini Live)</label>
+        <button class="primary" onclick="savePipecatVoice()">Save Voice Mode</button>
+        <span id="pipecatStatus" class="status"></span>
+      </div>
+      <pre id="pipecatMetrics" style="max-height:130px;overflow-y:auto">Sidecar: idle (0 MB)</pre>
+    </div>
+
+    <div class="card">
       <div class="row" style="justify-content:space-between">
         <h2>5. Recent Notifications</h2>
         <button onclick="loadAll()">Refresh</button>
@@ -201,6 +212,22 @@
       const tg = s.telegramBot || {};
       window.__tgWasEnabled = Boolean(s.telegramBotEnabled);
       document.getElementById('autoAttend').checked = Boolean(s.sigmaAutoAttend);
+      document.getElementById('pipecatVoice').checked = s.usePipecatVoice !== false;
+      const pc = s.pipecat || {};
+      document.getElementById('pipecatStatus').textContent = pc.running
+        ? ('RUNNING (PID ' + pc.pid + ')')
+        : (s.usePipecatVoice !== false ? 'Ready (on-demand)' : 'OFF (Classic Voice Fallback Active)');
+      document.getElementById('pipecatMetrics').textContent = JSON.stringify({
+        running: Boolean(pc.running),
+        pid: pc.pid || 0,
+        startMs: pc.sidecarStartMs || 0,
+        ramBeforeMb: pc.ramBeforeMb || 0,
+        ramDuringMb: pc.ramDuringMb || 0,
+        ramAfterMb: pc.ramAfterMb || 0,
+        lastFirstAudioMs: pc.lastFirstAudioMs || 0,
+        lastCommandToToolStartMs: pc.lastCommandToToolStartMs || 0,
+        lastError: pc.lastError || ''
+      }, null, 2);
       document.getElementById('lastCallReport').textContent = s.lastWhatsAppCallReport
         ? JSON.stringify(s.lastWhatsAppCallReport, null, 2)
         : 'No WhatsApp call report yet.';
@@ -306,6 +333,19 @@
       });
       document.getElementById('autoAttendStatus').textContent = res.ok
         ? (enabled ? 'Sigma Auto Attend ON!' : 'Sigma Auto Attend OFF')
+        : 'Failed to save';
+      await loadAll();
+    }
+
+    async function savePipecatVoice() {
+      const enabled = document.getElementById('pipecatVoice').checked;
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usePipecatVoice: enabled })
+      });
+      document.getElementById('pipecatStatus').textContent = res.ok
+        ? (enabled ? 'Pipecat Voice ON!' : 'Pipecat Voice OFF (Classic fallback)')
         : 'Failed to save';
       await loadAll();
     }

@@ -92,6 +92,13 @@ import {
 } from './lib/telegram-bot.js';
 import { configureTelegramFileDeps } from './lib/telegram-files.js';
 import {
+  getPipecatStatus,
+  setPipecatEventCallback,
+  startPipecatSidecar,
+  stopPipecatSidecar,
+  verifyPipecatInternalToken
+} from './lib/pipecat-bridge.js';
+import {
   getLoadedPluginCount,
   listPlugins,
   loadPlugins,
@@ -489,6 +496,7 @@ export function triggerSigmaShutdown() {
   stopCloudBrainLoop();
   stopLocalWakeEngine();
   stopFreefallWorker();
+  stopPipecatSidecar('shutdown').catch(() => {});
   stopWhatsAppCallScreening();
   stopGmailMonitorLoop();
   stopTelegramBotLoop();
@@ -654,10 +662,11 @@ async function handleRequest(req, res) {
       } else {
         runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
       }
-      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking')) {
+      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking' || getPipecatStatus().running)) {
         const wasSpeaking = lastOrbTelemetry.state === 'speaking';
         stopWindowsSpeech();
-        if (wasSpeaking || lastOrbTelemetry.state === 'thinking') {
+        stopPipecatSidecar('pill_click_off').catch(() => {});
+        if (wasSpeaking || lastOrbTelemetry.state === 'thinking' || lastOrbTelemetry.state === 'listening') {
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           lastOrbTelemetry.detail = 'SIGMA';
@@ -672,8 +681,30 @@ async function handleRequest(req, res) {
         return sendJson(res, 200, { ok: true, alreadyActive: true });
       }
       const cur = getSettings();
+      if (cur.usePipecatVoice !== false && cur.geminiApiKey) {
+        const started = await startPipecatSidecar({ port: activeHttpPort, triggerSource: source });
+        if (started.ok && started.wsUrl) {
+          lastOrbTelemetry.state = 'listening';
+          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
+          lastOrbTelemetry.detail = 'LISTENING';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
+          broadcastSseRole('orb', 'listen_command', {
+            timestamp: Date.now(),
+            pipecat: true,
+            wsUrl: started.wsUrl
+          });
+          return sendJson(res, 200, { ok: true, activating: true, pipecat: true, wsUrl: started.wsUrl, metrics: started.metrics });
+        }
+        // Gemini Live failed / quota / model access error -> show exact error on Pill & fall back cleanly to classic Sigma voice
+        const errMsg = started.reason || 'Gemini Live error — falling back';
+        lastOrbTelemetry.state = 'error';
+        lastOrbTelemetry.transcript = errMsg;
+        lastOrbTelemetry.lastError = errMsg;
+        runSiriOrb({ op: 'state', state: 'error', transcript: errMsg }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 900));
+      }
       const firstGreeting = source !== 'click' && cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
-      sendJson(res, 200, { ok: true, activating: true, needsGreeting: Boolean(firstGreeting) });
+      sendJson(res, 200, { ok: true, activating: true, pipecat: false, needsGreeting: Boolean(firstGreeting) });
       if (firstGreeting) {
         broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
         const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
@@ -685,9 +716,65 @@ async function handleRequest(req, res) {
       lastOrbTelemetry.detail = 'LISTENING';
       runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
       if (!body.fast || firstGreeting) {
-        broadcastSseRole('orb', 'listen_command', { timestamp: Date.now() });
+        broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), pipecat: false });
       }
       return;
+    }
+
+    if (pathname === '/api/pipecat/status' && req.method === 'GET' && isLocalRequest(req)) {
+      return sendJson(res, 200, getPipecatStatus());
+    }
+
+    if (pathname === '/api/pipecat/start' && req.method === 'POST' && isLocalRequest(req)) {
+      const body = await readBody(req).catch(() => ({}));
+      const resStart = await startPipecatSidecar({ port: activeHttpPort, triggerSource: body.source || 'api' });
+      return sendJson(res, resStart.ok ? 200 : 503, resStart);
+    }
+
+    if (pathname === '/api/pipecat/stop' && req.method === 'POST' && isLocalRequest(req)) {
+      const body = await readBody(req).catch(() => ({}));
+      const resStop = await stopPipecatSidecar(body.reason || 'api_stop');
+      lastOrbTelemetry.state = 'idle';
+      lastOrbTelemetry.transcript = '';
+      runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+      broadcastSseRole('orb', 'session_off', { timestamp: Date.now() });
+      return sendJson(res, 200, resStop);
+    }
+
+    if (pathname === '/api/pipecat/execute' && req.method === 'POST') {
+      if (!isLocalRequest(req)) {
+        return sendJson(res, 403, { ok: false, error: 'Localhost only' });
+      }
+      const tokenHdr = req.headers['x-sigma-internal-token'];
+      if (getPipecatStatus().running && !verifyPipecatInternalToken(tokenHdr)) {
+        return sendJson(res, 401, { ok: false, error: 'Invalid sidecar token' });
+      }
+      const body = await readBody(req).catch(() => ({}));
+      const goal = String(body.goal || '').trim();
+      if (!goal) {
+        return sendJson(res, 400, { ok: false, error: 'goal required' });
+      }
+      console.log(`[SIGMA PIPECAT] execute_sigma_task goal=${JSON.stringify(goal)}`);
+      const result = await processAssistantInput(goal, {
+        source: 'pipecat',
+        waitForCompletion: true
+      });
+      if (result?.stopSession || result?.action === 'stop_listening') {
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.transcript = '';
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+      }
+      return sendJson(res, 200, {
+        ok: result?.verified !== false,
+        verified: Boolean(result?.verified),
+        action: result?.action || '',
+        reply: result?.completionReport || result?.reply || '',
+        spokenReply: result?.spokenReply || result?.reply || '',
+        pendingConfirmation: result?.pendingConfirmation || null,
+        needsConfirmation: Boolean(result?.pendingConfirmation),
+        stopSession: Boolean(result?.stopSession || result?.action === 'stop_listening' || result?.shutdownSigma),
+        errorReason: result?.verified === false ? (result?.errorReason || result?.reply || 'Failed') : ''
+      });
     }
 
     if (pathname === '/api/shutdown' && req.method === 'POST' && isLocalRequest(req)) {
@@ -1073,6 +1160,8 @@ async function handleRequest(req, res) {
         hasTelegramToken: Boolean(s.telegramBotToken),
         telegramBot: getTelegramBotStatus(),
         sigmaAutoAttend: Boolean(s.sigmaAutoAttend ?? s.whatsappCallScreeningEnabled),
+        usePipecatVoice: s.usePipecatVoice !== false,
+        pipecat: getPipecatStatus(),
         lastWhatsAppCallReport: getLastWhatsAppCallReport(),
         lanIps,
         notifyUrl: `http://${primaryIp}:${activeHttpPort}/api/notify`,
@@ -1099,6 +1188,18 @@ async function handleRequest(req, res) {
         patch.geminiModel = body.geminiModel.trim();
       }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
+      if (typeof body.usePipecatVoice === 'boolean') {
+        patch.usePipecatVoice = body.usePipecatVoice;
+        if (!body.usePipecatVoice) {
+          stopPipecatSidecar('toggle_off').catch(() => {});
+        }
+      }
+      if (typeof body.pipecatModel === 'string' && body.pipecatModel.trim()) {
+        patch.pipecatModel = body.pipecatModel.trim().slice(0, 80);
+      }
+      if (typeof body.pipecatVoice === 'string' && body.pipecatVoice.trim()) {
+        patch.pipecatVoice = body.pipecatVoice.trim().slice(0, 40);
+      }
       if (typeof body.whatsappCallScreeningEnabled === 'boolean') {
         setWhatsAppScreeningEnabled(body.whatsappCallScreeningEnabled);
       }
@@ -1236,6 +1337,7 @@ async function handleRequest(req, res) {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
+        usePipecatVoice: updated.usePipecatVoice !== false,
         whatsappCallScreeningEnabled: Boolean(updated.whatsappCallScreeningEnabled),
         sigmaAutoAttend: Boolean(updated.sigmaAutoAttend ?? updated.whatsappCallScreeningEnabled),
         inactivityTimeoutSec: Number(updated.inactivityTimeoutSec || 60),
@@ -2063,6 +2165,25 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
   configureTelegramFileDeps({
     sendDocument: sendTelegramDocument,
     isAuthorizedUser: isAuthorizedTelegramUser
+  });
+  setPipecatEventCallback((ev) => {
+    if (ev.type === 'fallback') {
+      const reason = String(ev.reason || 'Gemini Live error');
+      lastOrbTelemetry.state = 'error';
+      lastOrbTelemetry.transcript = reason;
+      lastOrbTelemetry.lastError = reason;
+      runSiriOrb({ op: 'state', state: 'error', transcript: reason }).catch(() => {});
+      broadcastSseRole('orb', 'pipecat_fallback', { reason });
+    } else if (ev.type === 'exit') {
+      if (!lastOrbTelemetry.lastError || lastOrbTelemetry.state !== 'error') {
+        lastOrbTelemetry.state = 'idle';
+        lastOrbTelemetry.transcript = '';
+        lastOrbTelemetry.micLevel = 0;
+        lastOrbTelemetry.micBands = [];
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+      }
+      broadcastSseRole('orb', 'pipecat_stopped', { metrics: ev.metrics || {} });
+    }
   });
   resumeInterruptedTasksOnStartup().catch(() => {});
   setNotificationDispatcher(async (item) => {

@@ -561,6 +561,11 @@ class SiriOrbApp:
             pill_fill = (4, 18, 12, 252)
             border_col = (*state_rgb, int(155 + pulse * 95))
             border_w = max(2, int(1.9 * SCALE))
+        elif self.state == 'error':
+            state_rgb = (239, 68, 68)      # Red = error
+            pill_fill = (24, 6, 8, 252)
+            border_col = (*state_rgb, int(185 + pulse * 70))
+            border_w = max(2, int(1.9 * SCALE))
         else:
             state_rgb = self.accent_rgb     # Black = off / sleep
             pill_fill = (0, 0, 0, 252)
@@ -847,7 +852,7 @@ class SiriOrbApp:
 
         if op == 'state':
             st = str(cmd.get('state', 'idle')).lower()
-            if st in ('idle', 'listening', 'thinking', 'speaking'):
+            if st in ('idle', 'listening', 'thinking', 'speaking', 'error'):
                 self.state = st
             if cmd.get('accent'):
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
