@@ -1,17 +1,16 @@
-"""Matte-black Dynamic Island Pill overlay (32-bit per-pixel alpha, live date/time + Windows battery)."""
+"""Transparent Siri-style glowing floating Sigma Orb overlay (32-bit per-pixel alpha, lightweight 8GB RAM)."""
 
 import ctypes
 import ctypes.wintypes as wt
-from datetime import datetime
 import json
 import math
-import os
 import queue
+import re
 import sys
 import threading
 import time
 import urllib.request
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
@@ -57,18 +56,20 @@ TPM_RIGHTBUTTON = 0x0002
 CMD_ACTIVATE = 101
 CMD_HIDE_ORB = 102
 CMD_CLOSE_SIGMA = 103
-CMD_SETTINGS = 104
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 IDC_HAND = 32649
+ERROR_ALREADY_EXISTS = 183
 
-PILL_W = 350
-PILL_H_BASE = 40
-PILL_H = 72  # Compact layered bitmap height; top bezel placement keeps app windows uncovered
-SCALE = 1    # Native 1:1 rendering (lightweight CPU & instant blit, no 2x LANCZOS overhead)
+# Compact window: optional live caption above orb + floating Siri-style glowing orb bottom-centre
+WIN_W = 280
+WIN_H = 166
+ORB_R = 42
+ORB_CX = WIN_W // 2
+ORB_CY = WIN_H - 54
 
 
 def parse_hex_rgb(hex_color, default=(34, 211, 238)):
@@ -97,7 +98,7 @@ def tamil_to_thanglish(text):
     s = str(text or '')
     if not any('\u0B80' <= ch <= '\u0BFF' for ch in s):
         return s
-    import re
+
     def conv_word(m):
         w = m.group(0)
         if w in _TA_LOANWORDS:
@@ -140,7 +141,7 @@ def tamil_to_thanglish(text):
                 continue
             if prv_u and prv_u[2]:
                 pb = prv_u[0]
-                if (pb, b) in (('ங','க'),('ஞ','ச'),('ண','ட'),('ந','த'),('ன','ற'),('ம','ப')):
+                if (pb, b) in (('ங', 'க'), ('ஞ', 'ச'), ('ண', 'ட'), ('ந', 'த'), ('ன', 'ற'), ('ம', 'ப')):
                     out.append(v); continue
                 if pb == 'ச' and b == 'ச': out.append('h' + v); continue
                 if pb == 'த' and b == 'த': out.append('th' + v); continue
@@ -153,6 +154,7 @@ def tamil_to_thanglish(text):
             elif b == 'த': c = 'th' if (idx == 0 or (prv_u and prv_u[2])) else 'dh'
             out.append(c + v)
         return ''.join(out)
+
     return re.sub(r'[\u0B80-\u0BFF]+', conv_word, s)
 
 
@@ -186,17 +188,6 @@ class BITMAPINFOHEADER(ctypes.Structure):
         ('biYPelsPerMeter', ctypes.c_long),
         ('biClrUsed', wt.DWORD),
         ('biClrImportant', wt.DWORD),
-    ]
-
-
-class SYSTEM_POWER_STATUS(ctypes.Structure):
-    _fields_ = [
-        ('ACLineStatus', ctypes.c_ubyte),
-        ('BatteryFlag', ctypes.c_ubyte),
-        ('BatteryLifePercent', ctypes.c_ubyte),
-        ('SystemStatusFlag', ctypes.c_ubyte),
-        ('BatteryLifeTime', wt.DWORD),
-        ('BatteryFullLifeTime', wt.DWORD),
     ]
 
 
@@ -295,18 +286,16 @@ user32.DispatchMessageW.restype = ctypes.c_ssize_t
 
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HINSTANCE
-kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
-kernel32.GetSystemPowerStatus.restype = wt.BOOL
 kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
 kernel32.CreateMutexW.restype = wt.HANDLE
 kernel32.GetLastError.argtypes = []
 kernel32.GetLastError.restype = wt.DWORD
 
-ERROR_ALREADY_EXISTS = 183
-
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
-gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.POINTER(BITMAPINFOHEADER), wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+gdi32.CreateDIBSection.argtypes = [
+    wt.HDC, ctypes.POINTER(BITMAPINFOHEADER), wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD
+]
 gdi32.CreateDIBSection.restype = wt.HBITMAP
 gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
 gdi32.SelectObject.restype = wt.HGDIOBJ
@@ -314,78 +303,49 @@ gdi32.SelectObject.restype = wt.HGDIOBJ
 
 def get_work_area():
     rect = wt.RECT()
-    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
         return rect.left, rect.top, rect.right, rect.bottom
     return 0, 0, max(1, user32.GetSystemMetrics(0)), max(1, user32.GetSystemMetrics(1))
 
 
-def load_pill_font(px_size, prefer_tamil=False):
-    candidates = (
-        [
-            r'C:\Windows\Fonts\Nirmala.ttc',
-            r'C:\Windows\Fonts\seguisb.ttf',
-            r'C:\Windows\Fonts\segoeui.ttf',
-            r'C:\Windows\Fonts\arial.ttf',
-        ]
-        if prefer_tamil
-        else [
-            r'C:\Windows\Fonts\seguisb.ttf',
-            r'C:\Windows\Fonts\segoeui.ttf',
-            r'C:\Windows\Fonts\arialbd.ttf',
-            r'C:\Windows\Fonts\arial.ttf',
-        ]
-    )
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, px_size)
-            except Exception:
-                pass
+def load_ui_font(size_px, bold=False):
+    names = ['segoeuib.ttf' if bold else 'segoeui.ttf', 'arialbd.ttf' if bold else 'arial.ttf']
+    for fn in names:
+        try:
+            return ImageFont.truetype(fn, size_px)
+        except Exception:
+            pass
     return ImageFont.load_default()
-
-
-def read_windows_battery():
-    sps = SYSTEM_POWER_STATUS()
-    if kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
-        if sps.BatteryFlag != 128 and sps.BatteryLifePercent <= 100:
-            return int(sps.BatteryLifePercent), bool(sps.ACLineStatus == 1)
-    return 100, False
-
-
-def format_pill_clock():
-    now = datetime.now()
-    hour12 = now.hour % 12 or 12
-    ampm = 'PM' if now.hour >= 12 else 'AM'
-    return f'{now.strftime("%a")} {now.day} \u00B7 {hour12}:{now.minute:02d} {ampm}'
 
 
 class SiriOrbApp:
     def __init__(self):
         self.port = 4242
-        self.state = 'idle'  # idle | listening | thinking | speaking
+        self.state = 'idle'  # idle | listening | thinking | speaking | error
         self.visible = False
         self.topmost = True
         self.phase = 0.0
+        self.accent_rgb = (34, 211, 238)
+        self.transcript = ''
+        self.mic_level = 0.0
+        self.mic_bands = [0.0] * 9
         self.dragging = False
         self.drag_moved = False
         self.drag_start_cursor = (0, 0)
         self.drag_start_win = (0, 0)
+        self.last_static_sig = None
         self.cmd_queue = queue.Queue()
-        self.font = load_pill_font(12 * SCALE)
-        self.sigma_font = load_pill_font(15 * SCALE)
-        self.transcript_font = load_pill_font(11 * SCALE, prefer_tamil=True)
-        self.accent_rgb = (34, 211, 238)
-        self.transcript = ''
-        self.mic_level = 0.0
-        self.mic_bands = [0.0] * 13
-        self.last_battery = 100
-        self.last_charging = False
-        self.last_battery_check = 0.0
-        self.last_idle_key = None
 
-        wl, wt_top, wr, _ = get_work_area()
-        self.wx = wl + (wr - wl - PILL_W) // 2
-        self.wy = wt_top + 4
+        # Bottom-centre default placement
+        wl, _wt, wr, wb = get_work_area()
+        self.wx = wl + (wr - wl - WIN_W) // 2
+        self.wy = wb - WIN_H - 10
+
+        self.caption_font = load_ui_font(12, bold=False)
+        self.sigma_font = load_ui_font(22, bold=True)
+
+        # Precompute soft outer aura + sphere alpha mask ONCE (zero GaussianBlur per animation tick!)
+        self._build_cached_orb_layers()
 
         self.hinst = kernel32.GetModuleHandleW(None)
         self.hand_cursor = user32.LoadCursorW(None, ctypes.cast(IDC_HAND, wt.LPCWSTR))
@@ -402,25 +362,24 @@ class SiriOrbApp:
         self.hwnd = user32.CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             'SigmaSiriOrbClass',
-            'SIGMA Island',
+            'SIGMA Siri Orb',
             WS_POPUP,
             self.wx,
             self.wy,
-            PILL_W,
-            PILL_H,
+            WIN_W,
+            WIN_H,
             None,
             None,
             self.hinst,
             None,
         )
 
-        # Reusable 32-bit DIB section for fast UpdateLayeredWindow blits
         self.screen_dc = user32.GetDC(None)
         self.mem_dc = gdi32.CreateCompatibleDC(self.screen_dc)
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = PILL_W
-        bmi.biHeight = -PILL_H  # top-down DIB
+        bmi.biWidth = WIN_W
+        bmi.biHeight = -WIN_H
         bmi.biPlanes = 1
         bmi.biBitCount = 32
         bmi.biCompression = DIB_RGB_COLORS
@@ -433,12 +392,48 @@ class SiriOrbApp:
         self.poll_thread = threading.Thread(target=self._poll_server_state, daemon=True)
         self.poll_thread.start()
 
-        # Consume Windows STARTUPINFO.wShowWindow (e.g. SW_HIDE from Node windowsHide) cleanly,
-        # render initial frame, and wait for 'show'.
-        self._canvas = Image.new('RGBA', (PILL_W * SCALE, PILL_H * SCALE), (0, 0, 0, 0))
         user32.ShowWindow(self.hwnd, SW_HIDE)
         self._render_frame(force=True)
-        user32.SetTimer(self.hwnd, 1, 200, None)
+        user32.SetTimer(self.hwnd, 1, 80, None)  # ~12.5fps only while active; paused completely when idle
+
+    def _build_cached_orb_layers(self):
+        # Soft blurred halo cache by state
+        self._aura_cache = {}
+        palettes = {
+            'idle': ((34, 211, 238, 72), (99, 102, 241, 64)),
+            'listening': ((34, 211, 238, 125), (236, 72, 153, 95)),
+            'thinking': ((139, 92, 246, 125), (56, 189, 248, 95)),
+            'speaking': ((45, 212, 191, 130), (168, 85, 247, 95)),
+            'error': ((239, 68, 68, 130), (249, 115, 22, 85)),
+        }
+        for st, (c1, c2) in palettes.items():
+            aura = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+            ad = ImageDraw.Draw(aura)
+            ar1 = ORB_R * 1.44
+            ar2 = ORB_R * 1.20
+            ad.ellipse((ORB_CX - ar1, ORB_CY - ar1, ORB_CX + ar1, ORB_CY + ar1), fill=c1)
+            ad.ellipse((ORB_CX - ar2, ORB_CY - ar2, ORB_CX + ar2, ORB_CY + ar2), fill=c2)
+            self._aura_cache[st] = aura.filter(ImageFilter.GaussianBlur(radius=12))
+
+        # Circular feathered sphere mask + specular glint overlay (computed once!)
+        mask = Image.new('L', (WIN_W, WIN_H), 0)
+        md = ImageDraw.Draw(mask)
+        md.ellipse((ORB_CX - ORB_R, ORB_CY - ORB_R, ORB_CX + ORB_R, ORB_CY + ORB_R), fill=250)
+        self._orb_mask = mask.filter(ImageFilter.GaussianBlur(radius=1.5))
+
+        self._zero_rgba = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+
+        base_sphere = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(base_sphere)
+        sd.ellipse((ORB_CX - ORB_R, ORB_CY - ORB_R, ORB_CX + ORB_R, ORB_CY + ORB_R), fill=(10, 18, 40, 215))
+        self._base_sphere = base_sphere
+
+        glint = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glint)
+        gx, gy, gr = ORB_CX - ORB_R * 0.28, ORB_CY - ORB_R * 0.30, ORB_R * 0.32
+        gd.ellipse((gx - gr, gy - gr, gx + gr, gy + gr), fill=(255, 255, 255, 92))
+        gd.ellipse((ORB_CX - ORB_R + 1, ORB_CY - ORB_R + 1, ORB_CX + ORB_R - 1, ORB_CY + ORB_R - 1), outline=(186, 244, 255, 130), width=2)
+        self._glint = glint.filter(ImageFilter.GaussianBlur(radius=1.8))
 
     def _post_local(self, route):
         def worker():
@@ -456,10 +451,6 @@ class SiriOrbApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _post_activate(self):
-        if self.state == 'idle':
-            self.state = 'listening'
-            self.transcript = 'கேக்குறேன் bro'
-            self._render_frame(force=True)
         self._post_local('/api/overlay/activate')
 
     def _show_context_menu(self, hwnd):
@@ -467,9 +458,9 @@ class SiriOrbApp:
         if not menu:
             return
         try:
-            user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, 'Activate Voice (Listen)')
-            user32.AppendMenuW(menu, MF_STRING, CMD_SETTINGS, 'Settings (Notify & Gmail)')
-            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Sigma Bar')
+            label = 'Stop Listening' if self.state in ('listening', 'thinking', 'speaking') else 'Start Listening'
+            user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, label)
+            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Orb')
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE_SIGMA, 'Close SIGMA')
             pt = POINT()
@@ -486,12 +477,6 @@ class SiriOrbApp:
             )
             if cmd_id == CMD_ACTIVATE:
                 self._post_activate()
-            elif cmd_id == CMD_SETTINGS:
-                try:
-                    import webbrowser
-                    webbrowser.open(f'http://127.0.0.1:{self.port}/settings')
-                except Exception:
-                    pass
             elif cmd_id == CMD_HIDE_ORB:
                 self.visible = False
                 user32.ShowWindow(self.hwnd, SW_HIDE)
@@ -507,7 +492,7 @@ class SiriOrbApp:
             return
         pt_dst = POINT(self.wx, self.wy)
         pt_src = POINT(0, 0)
-        sz = SIZE(PILL_W, PILL_H)
+        sz = SIZE(WIN_W, WIN_H)
         blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
         user32.UpdateLayeredWindow(
             self.hwnd,
@@ -522,175 +507,141 @@ class SiriOrbApp:
         )
 
     def _render_frame(self, force=False):
-        now_s = time.monotonic()
-        if now_s - self.last_battery_check >= 3.0 or force:
-            self.last_battery, self.last_charging = read_windows_battery()
-            self.last_battery_check = now_s
-
-        clock_str = format_pill_clock()
-        idle_key = (self.state, clock_str, self.last_battery, self.accent_rgb, self.transcript)
-        if not force and self.state == 'idle' and not self.transcript and self.last_idle_key == idle_key:
+        st = self.state if self.state in ('idle', 'listening', 'thinking', 'speaking', 'error') else 'idle'
+        static_sig = (st, self.transcript, self.accent_rgb)
+        if not force and st == 'idle' and not self.transcript and self.last_static_sig == static_sig:
             return
-        self.last_idle_key = idle_key
+        self.last_static_sig = static_sig
 
-        show_drawer = (self.state == 'listening') or bool(self.transcript)
-        w, h = PILL_W * SCALE, PILL_H * SCALE
-        cur_h = (PILL_H if show_drawer else PILL_H_BASE) * SCALE
-        pad = 4 * SCALE
-        pill_rect = (pad, pad, w - pad, cur_h - pad)
-        radius = (PILL_H_BASE * SCALE - pad * 2) // 2
+        t = self.phase
+        lv = max(0.0, min(1.0, float(self.mic_level)))
 
-        img = self._canvas
-        img.paste((0, 0, 0, 0), (0, 0, w, h))
-        d = ImageDraw.Draw(img)
+        # Composite pre-blurred aura + glass base sphere
+        canvas = self._aura_cache[st].copy()
+        sphere = self._base_sphere.copy()
 
-        active = self.state != 'idle'
-        pulse = 0.55 + 0.45 * math.sin(self.phase) if active else 0.0
-        if self.state == 'listening':
-            state_rgb = (56, 189, 248)     # Blue = listening
-            pill_fill = (4, 14, 24, 252)
-            border_col = (*state_rgb, int(155 + pulse * 95))
-            border_w = max(2, int(1.9 * SCALE))
-        elif self.state == 'thinking':
-            state_rgb = (167, 139, 250)    # Violet = thinking
-            pill_fill = (12, 8, 22, 252)
-            border_col = (*state_rgb, int(155 + pulse * 95))
-            border_w = max(2, int(1.9 * SCALE))
-        elif self.state == 'speaking':
-            state_rgb = (52, 211, 153)     # Green = speaking
-            pill_fill = (4, 18, 12, 252)
-            border_col = (*state_rgb, int(155 + pulse * 95))
-            border_w = max(2, int(1.9 * SCALE))
-        elif self.state == 'error':
-            state_rgb = (239, 68, 68)      # Red = error
-            pill_fill = (24, 6, 8, 252)
-            border_col = (*state_rgb, int(185 + pulse * 70))
-            border_w = max(2, int(1.9 * SCALE))
-        else:
-            state_rgb = self.accent_rgb     # Black = off / sleep
-            pill_fill = (0, 0, 0, 252)
-            border_col = (74, 82, 92, 120)
-            border_w = max(2, int(1.3 * SCALE))
+        # Siri-style plasma ribbons (fast direct alpha drawing without heavy blur)
+        if st == 'listening':
+            speed = 1.15 + lv * 1.6
+            ribbons = [
+                (0.0, (34, 211, 238, 175)),   # Cyan
+                (1.8, (236, 72, 153, 155)),   # Magenta
+                (3.6, (59, 130, 246, 165)),   # Electric Blue
+            ]
+        elif st == 'thinking':
+            speed = 1.7
+            ribbons = [
+                (0.0, (139, 92, 246, 185)),   # Violet
+                (2.0, (56, 189, 248, 170)),   # Cyan
+                (4.0, (236, 72, 153, 155)),   # Pink
+            ]
+        elif st == 'speaking':
+            speed = 1.6
+            ribbons = [
+                (0.0, (45, 212, 191, 185)),   # Teal
+                (1.9, (56, 189, 248, 175)),   # Cyan
+                (3.9, (168, 85, 247, 165)),   # Purple
+            ]
+        elif st == 'error':
+            speed = 1.2
+            ribbons = [
+                (0.0, (239, 68, 68, 195)),    # Red
+                (2.5, (249, 115, 22, 165)),   # Amber
+            ]
+        else:  # idle (soft static glow)
+            speed = 0.0
+            ribbons = [
+                (0.0, (34, 211, 238, 145)),
+                (2.1, (99, 102, 241, 135)),
+                (4.2, (217, 70, 239, 115)),
+            ]
 
-        ar, ag, ab = state_rgb
+        lobe_layer = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+        for idx, (offset, col) in enumerate(ribbons):
+            ang = t * speed + offset
+            amp_mul = 0.25 if st != 'listening' else (0.18 + lv * 0.16)
+            ox = math.cos(ang) * ORB_R * amp_mul
+            oy = math.sin(ang * 1.25) * ORB_R * amp_mul
+            rx = ORB_R * (0.70 + (0.10 * lv if st == 'listening' else 0.08 * math.sin(t + idx)))
+            ry = ORB_R * (0.48 + (0.10 * lv if st == 'listening' else 0.08 * math.cos(t + idx)))
+            lobe = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+            ld = ImageDraw.Draw(lobe)
+            ld.ellipse((ORB_CX + ox - rx, ORB_CY + oy - ry, ORB_CX + ox + rx, ORB_CY + oy + ry), fill=col)
+            lobe_layer = ImageChops.lighter(lobe_layer, lobe)
 
-        # Pill capsule with distinct state colors (Blue=listen, Violet=think, Green=speak, Black=idle/sleep)
-        d.rounded_rectangle(
-            pill_rect,
-            radius=radius,
-            fill=pill_fill,
-            outline=border_col,
-            width=border_w,
-        )
+        sphere = Image.alpha_composite(sphere, Image.composite(lobe_layer, self._zero_rgba, self._orb_mask))
+        sphere = Image.alpha_composite(sphere, self._glint)
+        final_img = Image.alpha_composite(canvas, sphere)
 
-        cy = (PILL_H_BASE * SCALE) // 2
-        sigma_x = pad + 12 * SCALE
-        sigma_alpha = int(215 + 40 * pulse) if active else 255
-        d.text((sigma_x, cy), '\u03A3', font=self.sigma_font, fill=(ar, ag, ab, sigma_alpha), anchor='lm')
-        sigma_box = d.textbbox((sigma_x, cy), '\u03A3', font=self.sigma_font, anchor='lm')
+        d = ImageDraw.Draw(final_img)
 
-        left_x = sigma_box[2] + 9 * SCALE
-        d.text((left_x, cy), clock_str, font=self.font, fill=(255, 255, 255, 255), anchor='lm')
-        clk_box = d.textbbox((left_x, cy), clock_str, font=self.font, anchor='lm')
+        # Centered Sigma emblem inside the orb (higher when listening/speaking wave is active)
+        sigma_y = ORB_CY - 8 if st in ('listening', 'speaking') else ORB_CY
+        d.text((ORB_CX, sigma_y), '\u03A3', font=self.sigma_font, fill=(245, 252, 255, 240), anchor='mm')
 
-        # Right side: outlined horizontal rounded battery + numeric percentage
-        pct_text = str(self.last_battery)
-        right_edge = w - pad - 12 * SCALE
-        bbox = d.textbbox((0, 0), pct_text, font=self.font)
-        pct_w = max(1, bbox[2] - bbox[0])
-        d.text((right_edge, cy), pct_text, font=self.font, fill=(255, 255, 255, 255), anchor='rm')
+        # Reactive wave inside lower orb ONLY while active (strictly driven by real mic_level in listening!)
+        if st in ('listening', 'speaking', 'thinking'):
+            weights = [0.35, 0.55, 0.78, 0.95, 1.0, 0.95, 0.78, 0.55, 0.35]
+            n_bars = len(weights)
+            bw, gap = 3, 3
+            total_w = n_bars * bw + (n_bars - 1) * gap
+            bx_start = ORB_CX - total_w // 2
+            wy_center = ORB_CY + 16
+            max_h = 18
+            for i, w_base in enumerate(weights):
+                if st == 'listening':
+                    band_val = float(self.mic_bands[i]) if i < len(self.mic_bands) else lv
+                    real_lv = max(band_val, lv * w_base)
+                    amp = 0.14 + min(1.0, real_lv) * 0.86
+                    col = (186, 244, 255, 250 if real_lv > 0.04 else 145)
+                elif st == 'speaking':
+                    mod = 0.40 + 0.60 * abs(math.sin(t * 2.2 + i * 0.7))
+                    amp = min(1.0, 0.22 + w_base * mod * 0.78)
+                    col = (167, 243, 208, 245)
+                else:
+                    ripple = 0.30 + 0.70 * max(0.0, math.sin(t * 2.0 - i * 0.55))
+                    amp = 0.20 + ripple * 0.65
+                    col = (221, 214, 254, 235)
+                bh = max(3, int(round(max_h * amp)))
+                bx = bx_start + i * (bw + gap)
+                d.rounded_rectangle((bx, wy_center - bh // 2, bx + bw, wy_center + bh // 2), radius=1, fill=col)
 
-        bat_w = 19 * SCALE
-        bat_h = 10 * SCALE
-        bat_x1 = right_edge - pct_w - 6 * SCALE - 2 * SCALE
-        bat_x0 = bat_x1 - bat_w
-        bat_y0 = cy - bat_h // 2
-        bat_y1 = bat_y0 + bat_h
-
-        fill_w = max(2 * SCALE, int(round((bat_w - 2) * (self.last_battery / 100.0))))
-        d.rounded_rectangle(
-            (bat_x0, bat_y0, bat_x1, bat_y1),
-            radius=3 * SCALE,
-            fill=(16, 18, 22, 235),
-            outline=(255, 255, 255, 190),
-            width=max(1, int(1.1 * SCALE)),
-        )
-        d.rectangle((bat_x0 + 1, bat_y0 + 1, bat_x0 + 1 + fill_w, bat_y1 - 1), fill=(255, 255, 255, 255))
-        d2 = d
-        nub_w = 2 * SCALE
-        nub_h = 5 * SCALE
-        nub_x0 = bat_x1 + 2 * SCALE
-        nub_y0 = cy - nub_h // 2
-        d2.rectangle(
-            (nub_x0, nub_y0, nub_x0 + nub_w, nub_y0 + nub_h),
-            fill=(255, 255, 255, 190),
-        )
-
-        # Middle 13-bar waveform equalizer matching .pill-wave
-        wave_weights = [0.24, 0.36, 0.56, 0.82, 1.00, 0.72, 0.44, 0.72, 1.00, 0.82, 0.56, 0.36, 0.24]
-        n_bars = len(wave_weights)
-        bar_w = max(2, int(2.0 * SCALE))
-        bar_gap = int(2.2 * SCALE)
-        total_wave_w = n_bars * bar_w + (n_bars - 1) * bar_gap
-        wave_space_left = clk_box[2] + 7 * SCALE
-        wave_space_right = bat_x0 - 7 * SCALE
-        wave_x0 = wave_space_left + ((wave_space_right - wave_space_left) - total_wave_w) // 2
-        max_bar_h = 15 * SCALE
-
-        for idx, wt_base in enumerate(wave_weights):
-            if self.state == 'listening':
-                lv = max(0.0, min(1.0, float(self.mic_level)))
-                band = max(0.0, min(1.0, float(self.mic_bands[idx]))) if idx < len(self.mic_bands) else 0.0
-                real_energy = band if band > 0.01 else (lv * (0.45 + 0.55 * wt_base))
-                amp = min(1.0, max(0.14, 0.14 + real_energy * 0.86))
-                bar_col = (ar, ag, ab, 255 if real_energy > 0.04 else 135)
-            elif self.state == 'speaking':
-                mod = 0.45 + 0.65 * abs(math.sin(self.phase * 1.45 + idx * 0.68))
-                amp = min(1.0, max(0.22, wt_base * mod + 0.12))
-                bar_col = (ar, ag, ab, 255)
-            elif self.state == 'thinking':
-                ripple = 0.35 + 0.65 * max(0.0, math.sin(self.phase * 1.5 - idx * 0.5))
-                amp = min(1.0, max(0.22, 0.24 + 0.76 * ripple * wt_base))
-                bar_col = (ar, ag, ab, 240)
-            else:
-                amp = wt_base * 0.65
-                bar_col = (255, 255, 255, 240)
-
-            bh = max(bar_w, int(round(max_bar_h * amp)))
-            bx0 = wave_x0 + idx * (bar_w + bar_gap)
-            by0 = cy - bh // 2
-            d2.rounded_rectangle(
-                (bx0, by0, bx0 + bar_w, by0 + bh),
-                radius=bar_w // 2,
-                fill=bar_col,
-            )
-
-        # Expandable row 2 (.pill-live): live state badge + transcript / reply
-        if show_drawer:
-            default_map = {
-                'listening': 'கேக்குறேன் bro',
-                'thinking': 'யோசிக்கிறேன் bro...',
-                'speaking': 'பேசுறேன் bro...'
-            }
-            live_text = str(self.transcript or '').strip() or default_map.get(self.state, '')
-            live_cy = (PILL_H_BASE + (PILL_H - PILL_H_BASE) // 2 - 2) * SCALE
-            max_text_w = w - 2 * pad - 44 * SCALE
-            txt = live_text
+        # Small floating live text bubble ABOVE orb only while listening/thinking/speaking/error
+        caption = str(self.transcript or '').strip()
+        if not caption and st == 'listening':
+            caption = 'Listening...'
+        elif not caption and st == 'thinking':
+            caption = 'Thinking...'
+        elif not caption and st == 'speaking':
+            caption = 'Speaking...'
+        if (st != 'idle' or caption) and caption:
+            display_txt = tamil_to_thanglish(caption)
+            max_w = WIN_W - 36
+            txt = display_txt
             while len(txt) > 1:
-                tb = d2.textbbox((0, 0), txt, font=self.transcript_font)
-                if (tb[2] - tb[0]) <= max_text_w:
+                tb = d.textbbox((0, 0), txt, font=self.caption_font)
+                if (tb[2] - tb[0]) <= max_w:
                     break
                 txt = txt[1:]
-            if txt != live_text:
+            if txt != display_txt:
                 txt = '...' + txt.lstrip()
-            if txt:
-                d2.text((w // 2, live_cy), txt, font=self.transcript_font, fill=(223, 244, 255, 255), anchor='mm')
+            tb = d.textbbox((0, 0), txt, font=self.caption_font)
+            tw = max(44, (tb[2] - tb[0]) + 22)
+            x0 = max(6, (WIN_W - tw) // 2)
+            x1 = min(WIN_W - 6, x0 + tw)
+            y0, y1 = 10, 38
+            border_c = (
+                (239, 68, 68, 210) if st == 'error'
+                else (52, 211, 153, 200) if st == 'speaking'
+                else (167, 139, 250, 200) if st == 'thinking'
+                else (56, 189, 248, 200)
+            )
+            d.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(10, 14, 24, 228), outline=border_c, width=1)
+            d.text((WIN_W // 2, (y0 + y1) // 2), txt, font=self.caption_font, fill=(241, 245, 249, 255), anchor='mm')
 
-        final_img = img if SCALE == 1 else img.resize((PILL_W, PILL_H), Image.Resampling.BILINEAR)
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
         ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
         self._blit_layered()
-        return
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_SETCURSOR:
@@ -735,13 +686,10 @@ class SiriOrbApp:
 
         if msg == WM_TIMER:
             self._drain_commands()
-            if self.visible:
-                if self.state != 'idle':
-                    step = 0.22 if self.state == 'thinking' else 0.16
-                    self.phase += step
-                    self._render_frame(force=True)
-                else:
-                    self._render_frame(force=False)
+            # Pause animation & skip redraw when idle so 8GB laptop stays lag-free!
+            if self.visible and self.state != 'idle':
+                self.phase += 0.16 if self.state == 'thinking' else 0.13
+                self._render_frame(force=True)
             return 0
 
         if msg == WM_DESTROY:
@@ -763,7 +711,7 @@ class SiriOrbApp:
                     ac = str(data.get('accentColor') or '').strip()
                     ml = round(float(data.get('micLevel') or 0.0), 3)
                     raw_bands = data.get('micBands')
-                    bands = tuple(round(float(x), 3) for x in raw_bands[:13]) if isinstance(raw_bands, list) else ()
+                    bands = tuple(round(float(x), 3) for x in raw_bands[:9]) if isinstance(raw_bands, list) else ()
                     sig = (st, tx, ac, ml if st == 'listening' else 0.0, bands if st == 'listening' else ())
                     if sig != last_sig:
                         last_sig = sig
@@ -777,7 +725,7 @@ class SiriOrbApp:
                         })
             except Exception:
                 pass
-            time.sleep(0.20 if self.state != 'idle' else 0.40)
+            time.sleep(0.20 if self.state != 'idle' else 0.45)
 
     def _read_stdin(self):
         for raw_line in sys.stdin:
@@ -817,7 +765,6 @@ class SiriOrbApp:
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             self.topmost = bool(cmd.get('topmost', True))
             self.visible = True
-            user32.ShowWindow(self.hwnd, SW_SHOWNA)
             user32.ShowWindow(self.hwnd, SW_SHOWNA)
             user32.SetWindowPos(
                 self.hwnd,
@@ -868,17 +815,17 @@ class SiriOrbApp:
                         self.mic_level = 0.0
                 if isinstance(cmd.get('micBands'), list) and len(cmd.get('micBands')) > 0:
                     vals = []
-                    for v in cmd.get('micBands')[:13]:
+                    for v in cmd.get('micBands')[:9]:
                         try:
                             vals.append(max(0.0, min(1.0, float(v))))
                         except Exception:
                             vals.append(0.0)
-                    while len(vals) < 13:
+                    while len(vals) < 9:
                         vals.append(0.0)
                     self.mic_bands = vals
             else:
                 self.mic_level = 0.0
-                self.mic_bands = [0.0] * 13
+                self.mic_bands = [0.0] * 9
             if self.visible:
                 self._render_frame(force=True)
             return {'ok': True, 'state': self.state, 'transcript': self.transcript}
@@ -893,10 +840,8 @@ class SiriOrbApp:
 
 
 if __name__ == '__main__':
-    # Enforce single visible pill across server.js, cli.js, and tray launches
     _pill_mutex = kernel32.CreateMutexW(None, False, 'Local\\SigmaDynamicPillMutex')
     if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        # Proxy stdin cleanly without creating a second window
         for _line in sys.stdin:
             if not _line.strip():
                 continue

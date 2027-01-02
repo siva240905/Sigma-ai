@@ -67,6 +67,7 @@ import {
 } from './lib/learning-memory.js';
 import { deleteCorrectionRecord, getMemoryStats, listCorrectionRecords, listRecentMultiStepTasks } from './lib/memory-db.js';
 import {
+  cancelAllActiveMultiStepTasks,
   configureTaskEngineDeps,
   getTaskEngineStatusReport,
   resumeInterruptedTasksOnStartup
@@ -92,13 +93,6 @@ import {
 } from './lib/telegram-bot.js';
 import { configureTelegramFileDeps } from './lib/telegram-files.js';
 import {
-  getPipecatStatus,
-  setPipecatEventCallback,
-  startPipecatSidecar,
-  stopPipecatSidecar,
-  verifyPipecatInternalToken
-} from './lib/pipecat-bridge.js';
-import {
   getLoadedPluginCount,
   listPlugins,
   loadPlugins,
@@ -107,6 +101,7 @@ import {
 import {
   completeTask,
   createTask,
+  dismissConfirmation,
   getMonitorSnapshot,
   resolveConfirmation,
   setOverlayStatus,
@@ -208,6 +203,21 @@ let commandListener = null;
 const sseClients = new Set();
 const phoneClients = new Set();
 let lastOrbTelemetry = { state: 'idle', detail: '', transcript: '', lastEvent: '', lastError: '', micLevel: 0, micBands: [], updatedAt: '' };
+let activeVoiceSession = null; // { id: string, startedAt: number }
+
+function clearVoiceSessionState(reason = 'reset') {
+  activeVoiceSession = null;
+  stopWindowsSpeech();
+  try { cancelAllActiveMultiStepTasks(reason); } catch {}
+  try { dismissConfirmation(); } catch {}
+  lastOrbTelemetry.state = 'idle';
+  lastOrbTelemetry.detail = '';
+  lastOrbTelemetry.transcript = '';
+  lastOrbTelemetry.micLevel = 0;
+  lastOrbTelemetry.micBands = [];
+  lastOrbTelemetry.updatedAt = new Date().toISOString();
+  console.log(`[SIGMA VOICE] cleared session/pending tasks (${reason})`);
+}
 let activeSpeakProc = null;
 let speakToken = 0;
 let ttsWorkerProc = null;
@@ -496,7 +506,7 @@ export function triggerSigmaShutdown() {
   stopCloudBrainLoop();
   stopLocalWakeEngine();
   stopFreefallWorker();
-  stopPipecatSidecar('shutdown').catch(() => {});
+  clearVoiceSessionState('shutdown');
   stopWhatsAppCallScreening();
   stopGmailMonitorLoop();
   stopTelegramBotLoop();
@@ -651,130 +661,104 @@ async function handleRequest(req, res) {
     if (pathname === '/api/overlay/activate' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
       const source = String(body.source || 'click').toLowerCase();
-      const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
-      if (!hasOrbBridge) {
-        await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
-        const deadline = Date.now() + 4500;
-        while (Date.now() < deadline) {
-          if ([...sseClients].some((c) => c._sigmaRole === 'orb')) break;
-          await new Promise((r) => setTimeout(r, 150));
-        }
-      } else {
-        runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
-      }
-      if (source !== 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking' || getPipecatStatus().running)) {
-        const wasSpeaking = lastOrbTelemetry.state === 'speaking';
-        stopWindowsSpeech();
-        stopPipecatSidecar('pill_click_off').catch(() => {});
-        if (wasSpeaking || lastOrbTelemetry.state === 'thinking' || lastOrbTelemetry.state === 'listening') {
-          lastOrbTelemetry.state = 'idle';
-          lastOrbTelemetry.transcript = '';
-          lastOrbTelemetry.detail = 'SIGMA';
-          lastOrbTelemetry.micLevel = 0;
-          lastOrbTelemetry.micBands = [];
-          runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-        }
-        broadcastSseRole('orb', 'stop_command', { timestamp: Date.now(), reason: 'pill_click_off' });
-        return sendJson(res, 200, { ok: true, toggled: 'stop_or_submit' });
+      console.log(`[SIGMA ORB] POST /api/overlay/activate source=${source} fast=${Boolean(body.fast)} ua=${JSON.stringify(req.headers['user-agent'] || '')}`);
+      const passiveBanner = lastOrbTelemetry.state === 'speaking' && (lastOrbTelemetry.detail === 'NOTIFY' || lastOrbTelemetry.detail === 'TASK_DONE');
+      if (source !== 'voice' && (activeVoiceSession || lastOrbTelemetry.state === 'listening' || lastOrbTelemetry.state === 'thinking' || (lastOrbTelemetry.state === 'speaking' && !passiveBanner))) {
+        const endedSessionId = activeVoiceSession?.id || '';
+        clearVoiceSessionState('orb_click_off');
+        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+        broadcastSseRole('orb', 'stop_command', { timestamp: Date.now(), reason: 'orb_click_off', voiceSessionId: endedSessionId });
+        return sendJson(res, 200, { ok: true, toggled: 'off', endedSessionId });
       }
       if (source === 'voice' && (lastOrbTelemetry.state === 'speaking' || lastOrbTelemetry.state === 'listening')) {
         return sendJson(res, 200, { ok: true, alreadyActive: true });
       }
-      const cur = getSettings();
-      if (cur.usePipecatVoice !== false && cur.geminiApiKey) {
-        const started = await startPipecatSidecar({ port: activeHttpPort, triggerSource: source });
-        if (started.ok && started.wsUrl) {
-          lastOrbTelemetry.state = 'listening';
-          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
-          lastOrbTelemetry.detail = 'LISTENING';
-          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
-          broadcastSseRole('orb', 'listen_command', {
-            timestamp: Date.now(),
-            pipecat: true,
-            wsUrl: started.wsUrl
-          });
-          return sendJson(res, 200, { ok: true, activating: true, pipecat: true, wsUrl: started.wsUrl, metrics: started.metrics });
+
+      // Fresh listening session: cancel any stale/queued/half-finished voice work & show listening <300ms
+      clearVoiceSessionState('orb_click_on');
+      const startedAt = Date.now();
+      const voiceSessionId = `vs-${startedAt}-${Math.random().toString(36).slice(2, 7)}`;
+      activeVoiceSession = { id: voiceSessionId, startedAt };
+      lastOrbTelemetry.state = 'listening';
+      lastOrbTelemetry.transcript = 'Listening...';
+      lastOrbTelemetry.detail = 'LISTENING';
+      lastOrbTelemetry.lastError = '';
+      lastOrbTelemetry.updatedAt = new Date().toISOString();
+      runSiriOrb({ op: 'show', port: activeHttpPort, topmost: true }).catch(() => {});
+      runSiriOrb({ op: 'state', state: 'listening', transcript: 'Listening...' }).catch(() => {});
+
+      const hasOrbBridge = [...sseClients].some((c) => c._sigmaRole === 'orb');
+      if (!hasOrbBridge) {
+        await bringOrbToFront({ activate: false, topmost: true, ensureOpen: true, port: activeHttpPort });
+        const deadline = Date.now() + 4500;
+        while (Date.now() < deadline && activeVoiceSession?.id === voiceSessionId) {
+          if ([...sseClients].some((c) => c._sigmaRole === 'orb')) break;
+          await new Promise((r) => setTimeout(r, 120));
         }
-        // Gemini Live failed / quota / model access error -> show exact error on Pill & fall back cleanly to classic Sigma voice
-        const errMsg = started.reason || 'Gemini Live error — falling back';
+      }
+
+      if (!activeVoiceSession || activeVoiceSession.id !== voiceSessionId) {
+        return sendJson(res, 200, { ok: false, cancelled: true });
+      }
+
+      const bridgeConnected = [...sseClients].some((c) => c._sigmaRole === 'orb');
+      if (!bridgeConnected) {
+        const errMsg = 'Voice audio bridge failed to connect';
+        clearVoiceSessionState('bridge_connect_failed');
         lastOrbTelemetry.state = 'error';
         lastOrbTelemetry.transcript = errMsg;
         lastOrbTelemetry.lastError = errMsg;
         runSiriOrb({ op: 'state', state: 'error', transcript: errMsg }).catch(() => {});
-        await new Promise((r) => setTimeout(r, 900));
+        setTimeout(() => {
+          if (!activeVoiceSession) {
+            lastOrbTelemetry.state = 'idle';
+            lastOrbTelemetry.transcript = '';
+            runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+          }
+        }, 2500);
+        return sendJson(res, 503, { ok: false, error: errMsg });
       }
-      const firstGreeting = source !== 'click' && cur.ttsEnabled ? consumeFirstWakeGreeting(cur.userName) : null;
-      sendJson(res, 200, { ok: true, activating: true, pipecat: false, needsGreeting: Boolean(firstGreeting) });
-      if (firstGreeting) {
-        broadcastSseRole('orb', 'abort_wake', { timestamp: Date.now() });
-        const notCancelled = await speakOnWindows(firstGreeting, cur.voiceName);
-        if (!notCancelled) return;
-        await new Promise((r) => setTimeout(r, 220));
-      }
-      lastOrbTelemetry.state = 'listening';
-      lastOrbTelemetry.transcript = '';
-      lastOrbTelemetry.detail = 'LISTENING';
-      runSiriOrb({ op: 'state', state: 'listening', transcript: '' }).catch(() => {});
-      if (!body.fast || firstGreeting) {
-        broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), pipecat: false });
+
+      sendJson(res, 200, { ok: true, activating: true, voiceSessionId, startedAt });
+      if (!body.fast) {
+        broadcastSseRole('orb', 'listen_command', {
+          timestamp: Date.now(),
+          voiceSessionId,
+          startedAt
+        });
       }
       return;
     }
 
-    if (pathname === '/api/pipecat/status' && req.method === 'GET' && isLocalRequest(req)) {
-      return sendJson(res, 200, getPipecatStatus());
-    }
-
-    if (pathname === '/api/pipecat/start' && req.method === 'POST' && isLocalRequest(req)) {
+    if (pathname === '/api/orb/session/stop' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
-      const resStart = await startPipecatSidecar({ port: activeHttpPort, triggerSource: body.source || 'api' });
-      return sendJson(res, resStart.ok ? 200 : 503, resStart);
-    }
-
-    if (pathname === '/api/pipecat/stop' && req.method === 'POST' && isLocalRequest(req)) {
-      const body = await readBody(req).catch(() => ({}));
-      const resStop = await stopPipecatSidecar(body.reason || 'api_stop');
-      lastOrbTelemetry.state = 'idle';
-      lastOrbTelemetry.transcript = '';
-      runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-      broadcastSseRole('orb', 'session_off', { timestamp: Date.now() });
-      return sendJson(res, 200, resStop);
-    }
-
-    if (pathname === '/api/pipecat/execute' && req.method === 'POST') {
-      if (!isLocalRequest(req)) {
-        return sendJson(res, 403, { ok: false, error: 'Localhost only' });
+      const reason = String(body.reason || 'client_session_off');
+      const sid = String(body.voiceSessionId || '');
+      if (sid && activeVoiceSession && sid !== activeVoiceSession.id) {
+        return sendJson(res, 200, { ok: true, ignored: true });
       }
-      const tokenHdr = req.headers['x-sigma-internal-token'];
-      if (getPipecatStatus().running && !verifyPipecatInternalToken(tokenHdr)) {
-        return sendJson(res, 401, { ok: false, error: 'Invalid sidecar token' });
-      }
-      const body = await readBody(req).catch(() => ({}));
-      const goal = String(body.goal || '').trim();
-      if (!goal) {
-        return sendJson(res, 400, { ok: false, error: 'goal required' });
-      }
-      console.log(`[SIGMA PIPECAT] execute_sigma_task goal=${JSON.stringify(goal)}`);
-      const result = await processAssistantInput(goal, {
-        source: 'pipecat',
-        waitForCompletion: true
-      });
-      if (result?.stopSession || result?.action === 'stop_listening') {
-        lastOrbTelemetry.state = 'idle';
-        lastOrbTelemetry.transcript = '';
+      clearVoiceSessionState(reason);
+      if (reason === 'inactivity_60s' || body.preserveBanner) {
+        const msg = String(body.message || (reason === 'inactivity_60s' ? 'Timed out (no speech for 60s)' : ''));
+        if (msg) {
+          lastOrbTelemetry.state = 'error';
+          lastOrbTelemetry.transcript = msg;
+          lastOrbTelemetry.detail = msg;
+          lastOrbTelemetry.lastEvent = reason;
+          runSiriOrb({ op: 'state', state: 'error', transcript: msg }).catch(() => {});
+        }
+        setTimeout(() => {
+          if (!activeVoiceSession && lastOrbTelemetry.lastEvent === reason) {
+            lastOrbTelemetry.state = 'idle';
+            lastOrbTelemetry.transcript = '';
+            lastOrbTelemetry.detail = '';
+            runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
+          }
+        }, 2500);
+      } else {
         runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
       }
-      return sendJson(res, 200, {
-        ok: result?.verified !== false,
-        verified: Boolean(result?.verified),
-        action: result?.action || '',
-        reply: result?.completionReport || result?.reply || '',
-        spokenReply: result?.spokenReply || result?.reply || '',
-        pendingConfirmation: result?.pendingConfirmation || null,
-        needsConfirmation: Boolean(result?.pendingConfirmation),
-        stopSession: Boolean(result?.stopSession || result?.action === 'stop_listening' || result?.shutdownSigma),
-        errorReason: result?.verified === false ? (result?.errorReason || result?.reply || 'Failed') : ''
-      });
+      return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/shutdown' && req.method === 'POST' && isLocalRequest(req)) {
@@ -1047,11 +1031,6 @@ async function handleRequest(req, res) {
       });
       res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, snapshot: getMonitorSnapshot() })}\n\n`);
       sseClients.add(res);
-      if (role === 'orb' && lastOrbTelemetry.state === 'listening') {
-        try {
-          res.write(`event: listen_command\ndata: ${JSON.stringify({ timestamp: Date.now(), catchup: true })}\n\n`);
-        } catch {}
-      }
       const keepAlive = setInterval(() => {
         try {
           res.write(': ping\n\n');
@@ -1160,8 +1139,6 @@ async function handleRequest(req, res) {
         hasTelegramToken: Boolean(s.telegramBotToken),
         telegramBot: getTelegramBotStatus(),
         sigmaAutoAttend: Boolean(s.sigmaAutoAttend ?? s.whatsappCallScreeningEnabled),
-        usePipecatVoice: s.usePipecatVoice !== false,
-        pipecat: getPipecatStatus(),
         lastWhatsAppCallReport: getLastWhatsAppCallReport(),
         lanIps,
         notifyUrl: `http://${primaryIp}:${activeHttpPort}/api/notify`,
@@ -1188,18 +1165,6 @@ async function handleRequest(req, res) {
         patch.geminiModel = body.geminiModel.trim();
       }
       if (typeof body.ttsEnabled === 'boolean') patch.ttsEnabled = body.ttsEnabled;
-      if (typeof body.usePipecatVoice === 'boolean') {
-        patch.usePipecatVoice = body.usePipecatVoice;
-        if (!body.usePipecatVoice) {
-          stopPipecatSidecar('toggle_off').catch(() => {});
-        }
-      }
-      if (typeof body.pipecatModel === 'string' && body.pipecatModel.trim()) {
-        patch.pipecatModel = body.pipecatModel.trim().slice(0, 80);
-      }
-      if (typeof body.pipecatVoice === 'string' && body.pipecatVoice.trim()) {
-        patch.pipecatVoice = body.pipecatVoice.trim().slice(0, 40);
-      }
       if (typeof body.whatsappCallScreeningEnabled === 'boolean') {
         setWhatsAppScreeningEnabled(body.whatsappCallScreeningEnabled);
       }
@@ -1337,7 +1302,6 @@ async function handleRequest(req, res) {
         wakeWordEnabled: Boolean(updated.wakeWordEnabled),
         clapWakeEnabled: Boolean(updated.clapWakeEnabled),
         ttsEnabled: Boolean(updated.ttsEnabled),
-        usePipecatVoice: updated.usePipecatVoice !== false,
         whatsappCallScreeningEnabled: Boolean(updated.whatsappCallScreeningEnabled),
         sigmaAutoAttend: Boolean(updated.sigmaAutoAttend ?? updated.whatsappCallScreeningEnabled),
         inactivityTimeoutSec: Number(updated.inactivityTimeoutSec || 60),
@@ -1366,13 +1330,26 @@ async function handleRequest(req, res) {
     if (pathname === '/api/command' && req.method === 'POST') {
       const cmdStart = Date.now();
       const body = await readBody(req);
-      console.log(`[SIGMA MIC] api_request /api/command source=${body.source || 'orb'} input=${JSON.stringify(body.input || '')}`);
+      const src = body.source || 'orb';
+      if (src === 'orb') {
+        const sid = String(body.voiceSessionId || '');
+        const tts = Number(body.transcriptTs || 0);
+        if (!activeVoiceSession || !sid || sid !== activeVoiceSession.id || !Number.isFinite(tts) || tts < activeVoiceSession.startedAt) {
+          console.log(`[SIGMA VOICE] REJECTED stale transcript session="${sid}" active="${activeVoiceSession?.id || 'none'}" input=${JSON.stringify(body.input || '')}`);
+          return sendJson(res, 200, { ok: false, ignored: true, action: 'stale_session_rejected', reply: '' });
+        }
+        console.log(`[SIGMA VOICE] EXEC sessionId=${sid} ts=${new Date(tts).toISOString()} transcript=${JSON.stringify(body.input || '')}`);
+      }
+      console.log(`[SIGMA MIC] api_request /api/command source=${src} input=${JSON.stringify(body.input || '')}`);
       const result = await processAssistantInput(body.input, {
-        source: body.source || 'orb',
+        source: src,
         mode: body.mode || '',
         screenAuthorized: Boolean(body.screenAuthorized),
         conversationId: body.conversationId || ''
       });
+      if (src === 'orb' && (result?.stopSession || result?.action === 'stop_listening' || result?.shutdownSigma)) {
+        activeVoiceSession = null;
+      }
       console.log(
         `[SIGMA MIC] api_response /api/command ${Date.now() - cmdStart}ms action=${result?.action || 'none'} reply=${JSON.stringify(result?.reply || '')}`
       );
@@ -1410,14 +1387,21 @@ async function handleRequest(req, res) {
       }
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
-        if (!notCancelled) return;
-        if (result.continueListening && !result.stopSession) {
+        if (!notCancelled || (src === 'orb' && !activeVoiceSession)) return;
+        if (result.continueListening && !result.stopSession && activeVoiceSession) {
           await new Promise((r) => setTimeout(r, 500));
+          if (!activeVoiceSession) return;
           lastOrbTelemetry.state = 'listening';
-          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
-          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
-          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), autoRelisten: true });
+          lastOrbTelemetry.transcript = 'Listening...';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: 'Listening...' }).catch(() => {});
+          broadcastSseRole('orb', 'listen_command', {
+            timestamp: Date.now(),
+            autoRelisten: true,
+            voiceSessionId: activeVoiceSession.id,
+            startedAt: activeVoiceSession.startedAt
+          });
         } else {
+          if (src === 'orb') activeVoiceSession = null;
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
@@ -1873,14 +1857,21 @@ async function handleRequest(req, res) {
       }
       if (body.bridgeSpeak && cur.ttsEnabled && (result.spokenReply || result.reply)) {
         const notCancelled = await speakOnWindows(result.spokenReply || result.reply, cur.voiceName);
-        if (!notCancelled) return;
-        if (result.continueListening && !result.stopSession) {
+        if (!notCancelled || (src === 'orb' && !activeVoiceSession)) return;
+        if (result.continueListening && !result.stopSession && activeVoiceSession) {
           await new Promise((r) => setTimeout(r, 500));
+          if (!activeVoiceSession) return;
           lastOrbTelemetry.state = 'listening';
-          lastOrbTelemetry.transcript = 'கேக்குறேன் bro';
-          runSiriOrb({ op: 'state', state: 'listening', transcript: 'கேக்குறேன் bro' }).catch(() => {});
-          broadcastSseRole('orb', 'listen_command', { timestamp: Date.now(), autoRelisten: true });
+          lastOrbTelemetry.transcript = 'Listening...';
+          runSiriOrb({ op: 'state', state: 'listening', transcript: 'Listening...' }).catch(() => {});
+          broadcastSseRole('orb', 'listen_command', {
+            timestamp: Date.now(),
+            autoRelisten: true,
+            voiceSessionId: activeVoiceSession.id,
+            startedAt: activeVoiceSession.startedAt
+          });
         } else {
+          if (src === 'orb') activeVoiceSession = null;
           lastOrbTelemetry.state = 'idle';
           lastOrbTelemetry.transcript = '';
           runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
@@ -2060,9 +2051,9 @@ async function handleRequest(req, res) {
           'Cache-Control': 'no-store'
         });
         res.end(
-          '<!doctype html><html><head><meta charset="utf-8"><title>Sigma Pill</title></head>' +
+          '<!doctype html><html><head><meta charset="utf-8"><title>Sigma Orb</title></head>' +
             '<body style="margin:0;background:#000;color:#94a3b8;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh">' +
-            '<div style="text-align:center">Sigma Pill only mode is active on your desktop.<br><small>This browser page has been removed; you can close this tab.</small></div>' +
+            '<div style="text-align:center">Sigma Siri Orb mode is active on your desktop.<br><small>Full HUD and Pill UI have been removed; you can close this tab.</small></div>' +
             '<script>try{window.close();}catch{}</script></body></html>'
         );
         return;
@@ -2166,25 +2157,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     sendDocument: sendTelegramDocument,
     isAuthorizedUser: isAuthorizedTelegramUser
   });
-  setPipecatEventCallback((ev) => {
-    if (ev.type === 'fallback') {
-      const reason = String(ev.reason || 'Gemini Live error');
-      lastOrbTelemetry.state = 'error';
-      lastOrbTelemetry.transcript = reason;
-      lastOrbTelemetry.lastError = reason;
-      runSiriOrb({ op: 'state', state: 'error', transcript: reason }).catch(() => {});
-      broadcastSseRole('orb', 'pipecat_fallback', { reason });
-    } else if (ev.type === 'exit') {
-      if (!lastOrbTelemetry.lastError || lastOrbTelemetry.state !== 'error') {
-        lastOrbTelemetry.state = 'idle';
-        lastOrbTelemetry.transcript = '';
-        lastOrbTelemetry.micLevel = 0;
-        lastOrbTelemetry.micBands = [];
-        runSiriOrb({ op: 'state', state: 'idle', transcript: '' }).catch(() => {});
-      }
-      broadcastSseRole('orb', 'pipecat_stopped', { metrics: ev.metrics || {} });
-    }
-  });
+  clearVoiceSessionState('server_startup');
   resumeInterruptedTasksOnStartup().catch(() => {});
   setNotificationDispatcher(async (item) => {
     const s = getSettings();
@@ -2256,23 +2229,7 @@ export async function startServer({ port: customPort, httpsPort: customHttpsPort
     }
   });
 
-  if (settings.localWakeEnabled) {
-    startLocalWakeEngine({
-      onWakePhrase: async (heard) => {
-        await bringOrbToFront({ activate: true, topmost: true, ensureOpen: true, port: listenPort });
-        const after = heard.replace(/^(?:hey\s+|hi\s+|hello\s+|okay\s+|ok\s+)?sigma\s*/i, '').trim();
-        if (after && !/^come\s+front$/i.test(after)) {
-          const res = await processAssistantInput(after, { source: 'orb' });
-          if (commandListener) commandListener(after, res, 'orb');
-        } else {
-          if (!broadcastSseRole('orb', 'activate', { timestamp: Date.now(), source: 'local_wake' })) {
-            broadcastSse('activate', { timestamp: Date.now(), source: 'local_wake' });
-          }
-        }
-      }
-    });
-  }
-
+  // Voice wake engine is NOT auto-started on Sigma startup (click orb or explicitly enable via command).
   return { server, httpsServer, port: listenPort, httpsPort: activeHttpsPort };
 }
 

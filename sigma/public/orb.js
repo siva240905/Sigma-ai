@@ -71,6 +71,9 @@ let sessionFinalText = '';
 let sessionCommitted = false;
 let lastCommittedKey = '';
 let lastCommittedAt = 0;
+let currentVoiceSessionId = '';
+let currentSessionStartedAt = 0;
+let micStartingLock = false;
 
 window.addEventListener('error', (e) => {
   postOrbTelemetry({ lastEvent: 'js_error', lastError: String(e?.message || 'err') });
@@ -105,7 +108,7 @@ function idleLabel() {
 }
 
 function defaultLivePrompt() {
-  return 'கேக்குறேன் bro';
+  return 'Listening...';
 }
 
 function getInactivityMs() {
@@ -215,16 +218,27 @@ function showTamilError(message, errorCode = 'MIC_ERROR') {
   const fatal = FATAL_CODES.has(errorCode);
   if (fatal) {
     conversationSessionActive = false;
+    currentVoiceSessionId = '';
+    currentSessionStartedAt = 0;
   } else {
     consecutiveMicErrors += 1;
-    if (errorCode === 'ZERO_AUDIO' && consecutiveMicErrors >= 3) {
+    if (errorCode === 'ZERO_AUDIO' && consecutiveMicErrors >= 2) {
       conversationSessionActive = false;
+      currentVoiceSessionId = '';
+      currentSessionStartedAt = 0;
     }
   }
   const willRecover = conversationSessionActive && !fatal;
   const holdMs = willRecover ? 1800 : 4200;
+  if (!conversationSessionActive) {
+    fetch('/api/orb/session/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: `error_${errorCode}`, preserveBanner: true, message })
+    }).catch(() => {});
+  }
   showPillBanner(message, {
-    state: 'idle',
+    state: 'error',
     holdMs,
     lastEvent: `mic_error:${errorCode}`,
     lastError: message,
@@ -390,261 +404,6 @@ function releaseMicResources() {
   }
 }
 
-// =========================================================================
-// Optional Pipecat Real-Time Voice Client (127.0.0.1 WebSocket PCM)
-// =========================================================================
-let pipecatWs = null;
-let pipecatActive = false;
-let pipecatInCtx = null;
-let pipecatOutCtx = null;
-let pipecatProc = null;
-let pipecatMicStream = null;
-let pipecatPlaybackSources = new Set();
-let pipecatNextPlayTime = 0;
-
-function clearPipecatPlayback() {
-  for (const src of pipecatPlaybackSources) {
-    try { src.stop(); } catch {}
-    try { src.disconnect(); } catch {}
-  }
-  pipecatPlaybackSources.clear();
-  if (pipecatOutCtx) {
-    pipecatNextPlayTime = pipecatOutCtx.currentTime;
-  } else {
-    pipecatNextPlayTime = 0;
-  }
-}
-
-function downsampleToInt16Pcm(float32Input, inputRate, targetRate = 16000) {
-  if (!float32Input || !float32Input.length) return null;
-  if (inputRate === targetRate) {
-    const out = new Int16Array(float32Input.length);
-    for (let i = 0; i < float32Input.length; i++) {
-      const s = Math.max(-1, Math.min(1, float32Input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out.buffer;
-  }
-  const ratio = inputRate / targetRate;
-  const newLen = Math.max(1, Math.floor(float32Input.length / ratio));
-  const out = new Int16Array(newLen);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  while (offsetResult < newLen) {
-    const nextOffsetBuffer = Math.min(float32Input.length, Math.round((offsetResult + 1) * ratio));
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
-      accum += float32Input[i];
-      count += 1;
-    }
-    const sample = count > 0 ? accum / count : 0;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    out[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    offsetResult += 1;
-    offsetBuffer = nextOffsetBuffer;
-  }
-  return out.buffer;
-}
-
-function playPipecatPcm24k(arrayBuffer) {
-  if (!pipecatActive || !arrayBuffer || arrayBuffer.byteLength < 2) return;
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return;
-  if (!pipecatOutCtx || pipecatOutCtx.state === 'closed') {
-    pipecatOutCtx = new AudioCtx({ sampleRate: 24000 });
-    pipecatNextPlayTime = pipecatOutCtx.currentTime;
-  }
-  if (pipecatOutCtx.state === 'suspended') {
-    pipecatOutCtx.resume().catch(() => {});
-  }
-  const int16 = new Int16Array(arrayBuffer);
-  const float32 = new Float32Array(int16.length);
-  for (let i = 0; i < int16.length; i++) {
-    float32[i] = int16[i] / 32768.0;
-  }
-  const buf = pipecatOutCtx.createBuffer(1, float32.length, 24000);
-  buf.getChannelData(0).set(float32);
-  const src = pipecatOutCtx.createBufferSource();
-  src.buffer = buf;
-  src.connect(pipecatOutCtx.destination);
-  const now = pipecatOutCtx.currentTime;
-  if (pipecatNextPlayTime < now + 0.02) {
-    pipecatNextPlayTime = now + 0.02;
-  }
-  pipecatPlaybackSources.add(src);
-  src.onended = () => pipecatPlaybackSources.delete(src);
-  src.start(pipecatNextPlayTime);
-  pipecatNextPlayTime += buf.duration;
-}
-
-function stopPipecatVoiceClient(reason = 'user_off') {
-  const wasActive = pipecatActive || Boolean(pipecatWs || pipecatMicStream);
-  pipecatActive = false;
-  clearPipecatPlayback();
-  if (pipecatProc) {
-    try { pipecatProc.onaudioprocess = null; pipecatProc.disconnect(); } catch {}
-    pipecatProc = null;
-  }
-  if (pipecatInCtx && pipecatInCtx.state !== 'closed') {
-    pipecatInCtx.close().catch(() => {});
-  }
-  pipecatInCtx = null;
-  if (pipecatOutCtx && pipecatOutCtx.state !== 'closed') {
-    pipecatOutCtx.close().catch(() => {});
-  }
-  pipecatOutCtx = null;
-  if (pipecatMicStream) {
-    try {
-      pipecatMicStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
-    } catch {}
-    pipecatMicStream = null;
-  }
-  if (pipecatWs) {
-    try {
-      if (pipecatWs.readyState === WebSocket.OPEN) {
-        pipecatWs.send(JSON.stringify({ type: 'stop', reason }));
-      }
-      pipecatWs.onopen = null;
-      pipecatWs.onmessage = null;
-      pipecatWs.onerror = null;
-      pipecatWs.onclose = null;
-      pipecatWs.close();
-    } catch {}
-    pipecatWs = null;
-  }
-  if (wasActive) {
-    console.log(`[SIGMA PIPECAT] browser client stopped (${reason})`);
-  }
-}
-
-async function startPipecatVoiceClient(wsUrl) {
-  stopPipecatVoiceClient('restart');
-  cancelActiveMic('switching_to_pipecat');
-  conversationSessionActive = true;
-  pipecatActive = true;
-
-  if (!navigator.mediaDevices?.getUserMedia) {
-    stopPipecatVoiceClient('unsupported_mic');
-    startGeminiMicSession('pipecat_fallback_mic');
-    return false;
-  }
-
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      }
-    });
-  } catch (err) {
-    stopPipecatVoiceClient('mic_error');
-    const mapped = mapMicErrorToTamil(err);
-    showTamilError(mapped.text, mapped.code);
-    fetch('/api/pipecat/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'mic_error' }) }).catch(() => {});
-    return false;
-  }
-
-  if (!pipecatActive) {
-    try { stream.getTracks().forEach((t) => t.stop()); } catch {}
-    return false;
-  }
-  pipecatMicStream = stream;
-
-  const ws = new WebSocket(wsUrl);
-  ws.binaryType = 'arraybuffer';
-  pipecatWs = ws;
-  let lastLevelPush = 0;
-  let fallbackTriggered = false;
-
-  ws.onopen = async () => {
-    if (!pipecatActive || pipecatWs !== ws) return;
-    console.log(`[SIGMA PIPECAT] browser WS connected -> ${wsUrl}`);
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    pipecatInCtx = new AudioCtx();
-    if (pipecatInCtx.state === 'suspended') await pipecatInCtx.resume();
-    const src = pipecatInCtx.createMediaStreamSource(stream);
-    const proc = pipecatInCtx.createScriptProcessor(1024, 1, 1);
-    const silentGain = pipecatInCtx.createGain();
-    silentGain.gain.value = 0;
-    pipecatProc = proc;
-
-    proc.onaudioprocess = (ev) => {
-      if (!pipecatActive || ws.readyState !== WebSocket.OPEN) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      let sq = 0;
-      for (let i = 0; i < input.length; i++) sq += input[i] * input[i];
-      const rms = Math.sqrt(sq / input.length);
-      const now = Date.now();
-      if (now - lastLevelPush >= 200 && currentOrbState === 'listening') {
-        lastLevelPush = now;
-        postOrbTelemetry({ state: 'listening', micLevel: Math.min(1, Number((rms * 12).toFixed(3))) });
-      }
-      const pcmBuf = downsampleToInt16Pcm(input, pipecatInCtx.sampleRate, 16000);
-      if (pcmBuf) {
-        try { ws.send(pcmBuf); } catch {}
-      }
-    };
-    src.connect(proc);
-    proc.connect(silentGain);
-    silentGain.connect(pipecatInCtx.destination);
-    setOrbState('listening', 'LISTENING');
-  };
-
-  ws.onmessage = (ev) => {
-    if (!pipecatActive) return;
-    if (ev.data instanceof ArrayBuffer) {
-      playPipecatPcm24k(ev.data);
-      return;
-    }
-    if (typeof ev.data === 'string') {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'interrupt') {
-          clearPipecatPlayback();
-          setOrbState('listening', 'கேக்குறேன் bro');
-        } else if (msg.type === 'state') {
-          currentLiveLabel = msg.transcript || currentLiveLabel;
-          setOrbState(msg.state || 'listening', msg.transcript || '');
-        } else if (msg.type === 'transcript') {
-          currentLiveLabel = toThanglish(String(msg.text || ''));
-        } else if (msg.type === 'fallback') {
-          fallbackTriggered = true;
-          const errText = msg.reason || 'Gemini Live error — falling back';
-          stopPipecatVoiceClient('fallback');
-          showPillBanner(errText, {
-            state: 'error',
-            holdMs: 2200,
-            lastError: errText,
-            onDone: () => startGeminiMicSession('pipecat_fallback')
-          });
-        }
-      } catch {}
-    }
-  };
-
-  ws.onerror = () => {
-    if (!pipecatActive || fallbackTriggered) return;
-    fallbackTriggered = true;
-    stopPipecatVoiceClient('ws_error');
-    showPillBanner('Pipecat connection error — Classic Voice fallback', {
-      state: 'error',
-      holdMs: 1800,
-      onDone: () => startGeminiMicSession('pipecat_ws_fallback')
-    });
-  };
-
-  ws.onclose = () => {
-    if (!pipecatActive || fallbackTriggered) return;
-    stopPipecatVoiceClient('ws_closed');
-    conversationSessionActive = false;
-    setOrbState('idle', idleLabel());
-  };
-  return true;
-}
-
 function stopRecorderCapture(cancel = false, reason = 'manual') {
   cancelCurrentCapture = Boolean(cancel);
   recyclingRecorderOnly = false;
@@ -667,34 +426,56 @@ function cancelActiveMic(reason = 'cancelled') {
   stopRecorderCapture(true, reason);
 }
 
-function deactivateConversationSession(reason = 'user_off') {
+function deactivateConversationSession(reason = 'user_off', { fromServer = false } = {}) {
   console.log(`[SIGMA MIC] session OFF (${reason})`);
+  const endedSessionId = currentVoiceSessionId;
   conversationSessionActive = false;
+  currentVoiceSessionId = '';
+  currentSessionStartedAt = 0;
+  sessionInterimText = '';
+  sessionFinalText = '';
+  sessionCommitted = false;
   clearRelistenTimer();
   cancelSpeech();
-  stopPipecatVoiceClient(reason);
   cancelActiveMic(reason);
-  setOrbState('idle', idleLabel(), { lastEvent: `session_off:${reason}` });
+  if (fromServer) {
+    currentOrbState = 'idle';
+    currentLiveLabel = '';
+    lastReportedState = 'idle';
+    lastReportedTranscript = '';
+    lastPostedSiriState = 'idle';
+    return;
+  }
+  setOrbState('idle', '', { lastEvent: `session_off:${reason}` });
+  fetch('/api/orb/session/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason, voiceSessionId: endedSessionId })
+  }).catch(() => {});
 }
 
 async function handleInactivitySleep() {
-  console.log('[SIGMA MIC] 60s inactivity -> entering sleep ("sleep போறேன் bro")');
+  console.log('[SIGMA MIC] 60s inactivity -> returning to idle');
+  const endedSessionId = currentVoiceSessionId;
   conversationSessionActive = false;
+  currentVoiceSessionId = '';
+  currentSessionStartedAt = 0;
+  sessionInterimText = '';
+  sessionFinalText = '';
+  sessionCommitted = false;
   clearRelistenTimer();
   cancelActiveMic('inactivity_sleep');
-  postOrbTelemetry({ lastEvent: 'session_sleep', detail: 'sleep போறேன் bro' });
-  showPillBanner('sleep போறேன் bro', {
-    state: 'speaking',
-    holdMs: 3200,
+  postOrbTelemetry({ state: 'error', transcript: 'Timed out (60s silence)', lastEvent: 'session_sleep', detail: 'Timed out (60s silence)' });
+  showPillBanner('Timed out (no speech for 60s)', {
+    state: 'error',
+    holdMs: 2400,
     lastEvent: 'session_sleep'
   });
-  try {
-    await fetch('/api/speak', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'sleep poren bro', display: 'sleep போறேன் bro', endState: 'idle' })
-    });
-  } catch {}
+  fetch('/api/orb/session/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: 'inactivity_60s', voiceSessionId: endedSessionId, preserveBanner: true, message: 'Timed out (no speech for 60s)' })
+  }).catch(() => {});
 }
 
 function blobToBase64(blob) {
@@ -736,6 +517,10 @@ function computeVocalsBands(freqData, sampleRate, fftSize) {
 async function commitAndExecuteCommand(rawTranscript, stage = 'gemini') {
   const tx = String(rawTranscript || '').replace(/\s+/g, ' ').trim();
   if (!tx) return false;
+  if (!conversationSessionActive || !currentVoiceSessionId) {
+    console.log(`[SIGMA MIC] ignored transcript outside active session: "${tx}"`);
+    return false;
+  }
   if (sessionCommitted) {
     console.log(`[SIGMA MIC] dedupe skip (already committed): "${tx}"`);
     return false;
@@ -751,16 +536,18 @@ async function commitAndExecuteCommand(rawTranscript, stage = 'gemini') {
   lastCommittedKey = normKey;
   lastCommittedAt = now;
 
-  console.log(`[SIGMA MIC] final/commit (${stage}): "${tx}"`);
+  const execSessionId = currentVoiceSessionId;
+  const transcriptTs = now;
+  console.log(`[SIGMA MIC] final/commit (${stage}) session=${execSessionId}: "${tx}"`);
   postOrbTelemetry({ lastEvent: `mic_final_commit:${stage}`, detail: tx });
 
-  showPillBanner(`புரிஞ்சிடுச்சு: ${toThanglish(tx)}`, {
+  showPillBanner(toThanglish(tx), {
     state: 'thinking',
     holdMs: 0,
     lastEvent: 'mic_transcript'
   });
 
-  await runCommand(tx);
+  await runCommand(tx, { voiceSessionId: execSessionId, transcriptTs });
   return true;
 }
 
@@ -896,19 +683,17 @@ function attachRecorderInstance(stream, mimeType) {
 
 async function startGeminiMicSession(triggerSource = 'click') {
   clearRelistenTimer();
+  if (micStartingLock) {
+    console.log('[SIGMA MIC] start guarded (already initializing mic)');
+    return false;
+  }
   if (isSpeaking) {
     console.log('[SIGMA MIC] deferring mic start while Sigma is speaking');
     return false;
   }
   if (activeRecording) {
     if (triggerSource === 'pill_click' || triggerSource === 'click') {
-      const hasCapturedSpeech = Boolean(captureSpeechDetected || sessionInterimText || sessionFinalText || captureMaxPeak >= 0.015);
-      if (hasCapturedSpeech) {
-        conversationSessionActive = false;
-        stopRecorderCapture(false, 'user_pill_submit');
-        return true;
-      }
-      deactivateConversationSession('user_pill_off');
+      deactivateConversationSession('orb_click_off');
       return true;
     }
     const hasSavedText = Boolean(sessionFinalText || sessionInterimText || captureSpeechDetected);
@@ -916,35 +701,41 @@ async function startGeminiMicSession(triggerSource = 'click') {
     return true;
   }
 
-  conversationSessionActive = true;
-  console.log(`[SIGMA MIC] session ON (${triggerSource}) -> initializing single mic stream`);
-  postOrbTelemetry({ lastEvent: 'mic_click', lastError: '', detail: `click:${triggerSource}` });
-
-  if (!navigator.onLine) {
-    showTamilError('Internet இல்ல bro! Network check பண்ணுங்க', 'NO_INTERNET');
-    return false;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-    showTamilError('Mic support இல்ல bro இந்த browser-ல', 'UNSUPPORTED');
-    return false;
-  }
-
-  releaseMicResources();
-
-  let stream;
+  micStartingLock = true;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      }
-    });
-  } catch (err) {
-    const mapped = mapMicErrorToTamil(err);
-    showTamilError(mapped.text, mapped.code);
-    return false;
-  }
+    conversationSessionActive = true;
+    if (!currentVoiceSessionId) {
+      currentSessionStartedAt = Date.now();
+      currentVoiceSessionId = `vs-${currentSessionStartedAt}-local`;
+    }
+    console.log(`[SIGMA MIC] session ON (${triggerSource}) id=${currentVoiceSessionId} -> initializing single mic stream`);
+    postOrbTelemetry({ lastEvent: 'mic_click', lastError: '', detail: `click:${triggerSource}` });
+
+    if (!navigator.onLine) {
+      showTamilError('Internet இல்ல bro! Network check பண்ணுங்க', 'NO_INTERNET');
+      return false;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showTamilError('Mic support இல்ல bro இந்த browser-ல', 'UNSUPPORTED');
+      return false;
+    }
+
+    releaseMicResources();
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch (err) {
+      const mapped = mapMicErrorToTamil(err);
+      showTamilError(mapped.text, mapped.code);
+      return false;
+    }
 
   // If Sigma started speaking or session was closed while getUserMedia was pending, release tracks immediately
   if (!conversationSessionActive || isSpeaking) {
@@ -1091,6 +882,9 @@ async function startGeminiMicSession(triggerSource = 'click') {
   startOneShotPreviewRecognition();
 
   return true;
+  } finally {
+    micStartingLock = false;
+  }
 }
 
 function setWaitingForServer(active) {
@@ -1113,9 +907,11 @@ function setWaitingForServer(active) {
   }
 }
 
-async function runCommand(text) {
+async function runCommand(text, sessionMeta = {}) {
   const cmd = String(text || '').trim();
-  if (!cmd) return;
+  const voiceSessionId = String(sessionMeta.voiceSessionId || currentVoiceSessionId || '');
+  const transcriptTs = Number(sessionMeta.transcriptTs || Date.now());
+  if (!cmd || !voiceSessionId) return;
   cancelActiveMic('running_command');
   const cmdStart = Date.now();
 
@@ -1124,7 +920,7 @@ async function runCommand(text) {
     isSpeaking = Boolean(settings.ttsEnabled);
   }
 
-  console.log(`[SIGMA MIC] api_request /api/command input="${cmd}"`);
+  console.log(`[SIGMA MIC] api_request /api/command session=${voiceSessionId} input="${cmd}"`);
   postOrbTelemetry({ lastEvent: 'api_request:command', detail: cmd });
 
   try {
@@ -1132,7 +928,13 @@ async function runCommand(text) {
       '/api/command',
       {
         method: 'POST',
-        body: JSON.stringify({ input: cmd, source: 'orb', bridgeSpeak: isBridgeMode })
+        body: JSON.stringify({
+          input: cmd,
+          source: 'orb',
+          voiceSessionId,
+          transcriptTs,
+          bridgeSpeak: isBridgeMode
+        })
       },
       API_TIMEOUT_MS
     );
@@ -1256,12 +1058,14 @@ function closeOrbWindow() {
 
   initVoices();
   settings = await api('/api/settings').catch(() => settings);
-  setOrbState('idle', idleLabel());
+  if (!isBridgeMode) {
+    setOrbState('idle', idleLabel());
+  }
 
   try {
     const events = new EventSource(`/api/events?role=${sseRole}`);
     events.addEventListener('ready', () => {
-      if (!activeRecording && !isSpeaking && !conversationSessionActive) setOrbState('idle', idleLabel());
+      if (!isBridgeMode && !activeRecording && !isSpeaking && !conversationSessionActive) setOrbState('idle', idleLabel());
     });
     events.addEventListener('activate', (ev) => {
       let payload = {};
@@ -1283,56 +1087,32 @@ function closeOrbWindow() {
       try { payload = JSON.parse(ev?.data || '{}'); } catch {}
       setWaitingForServer(false);
       isSpeaking = false;
-      if (payload.pipecat && payload.wsUrl) {
-        startPipecatVoiceClient(payload.wsUrl);
-        return;
+      if (payload.autoRelisten) {
+        if (!conversationSessionActive || !currentVoiceSessionId || (payload.voiceSessionId && payload.voiceSessionId !== currentVoiceSessionId)) {
+          setOrbState('idle', '');
+          return;
+        }
+      } else {
+        currentVoiceSessionId = String(payload.voiceSessionId || `vs-${Date.now()}`);
+        currentSessionStartedAt = Number(payload.startedAt || Date.now());
+        sessionInterimText = '';
+        sessionFinalText = '';
+        sessionCommitted = false;
       }
-      if (payload.autoRelisten && !conversationSessionActive) {
-        setOrbState('idle', idleLabel());
-        return;
-      }
-      startGeminiMicSession(payload.autoRelisten ? 'auto_loop' : 'pill_click');
+      startGeminiMicSession(payload.autoRelisten ? 'auto_loop' : 'orb_click');
     });
-    events.addEventListener('pipecat_fallback', (ev) => {
+    events.addEventListener('stop_command', (ev) => {
       let payload = {};
       try { payload = JSON.parse(ev?.data || '{}'); } catch {}
-      if (!pipecatActive && !conversationSessionActive) return;
-      stopPipecatVoiceClient('server_fallback');
-      showPillBanner(payload.reason || 'Gemini Live unavailable — fallback', {
-        state: 'error',
-        holdMs: 1800,
-        lastError: payload.reason || '',
-        onDone: () => startGeminiMicSession('pipecat_server_fallback')
-      });
-    });
-    events.addEventListener('pipecat_stopped', () => {
-      if (pipecatActive) {
-        stopPipecatVoiceClient('server_stopped');
-        conversationSessionActive = false;
-        setOrbState('idle', idleLabel());
-      }
-    });
-    events.addEventListener('stop_command', () => {
+      if (payload.voiceSessionId && currentVoiceSessionId && payload.voiceSessionId !== currentVoiceSessionId) return;
       setWaitingForServer(false);
       isSpeaking = false;
-      if (pipecatActive) {
-        deactivateConversationSession('user_pill_off');
-        return;
-      }
-      const hasCapturedSpeech = Boolean(
-        activeRecording && (captureSpeechDetected || sessionInterimText || sessionFinalText || captureMaxPeak >= 0.015)
-      );
-      if (hasCapturedSpeech) {
-        conversationSessionActive = false;
-        stopRecorderCapture(false, 'user_pill_submit');
-      } else {
-        deactivateConversationSession('user_pill_off');
-      }
+      deactivateConversationSession('orb_click_off', { fromServer: true });
     });
     events.addEventListener('session_off', () => {
       setWaitingForServer(false);
       isSpeaking = false;
-      deactivateConversationSession('voice_stop_phrase');
+      deactivateConversationSession('voice_stop_phrase', { fromServer: true });
     });
     events.addEventListener('resume_wake', () => {
       setWaitingForServer(false);

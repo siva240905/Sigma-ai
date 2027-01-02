@@ -84,7 +84,7 @@
       <img src="/sigma-logo.png" alt="Sigma Logo" width="48" height="48" style="border-radius:50%" />
       <div>
         <h1>SIGMA Notification &amp; Gmail Monitor</h1>
-        <p class="sub">Lightweight phone &rarr; laptop Pill bridge + read-only Gmail IMAP monitor (OTP numbers hidden from voice).</p>
+        <p class="sub">Lightweight phone &rarr; laptop Orb bridge + read-only Gmail IMAP monitor (OTP numbers hidden from voice).</p>
       </div>
     </div>
 
@@ -110,14 +110,14 @@
         </div>
       </div>
       <div class="row">
-        <button class="primary" onclick="sendTestNotification()">Test Notification (Pill + Tamil Voice)</button>
+        <button class="primary" onclick="sendTestNotification()">Test Notification (Orb + Tamil Voice)</button>
         <span id="testStatus" class="status"></span>
       </div>
     </div>
 
     <div class="card">
       <h2>2. Gmail IMAP Monitor (Every 2 mins &bull; Read-Only)</h2>
-      <div class="sub">Use a 16-letter Google <b>App Password</b> only (never your normal Gmail password). Promo mails stay silent; important mails show on Pill &amp; speak (OTP digits hidden). Never replies/sends/deletes.</div>
+      <div class="sub">Use a 16-letter Google <b>App Password</b> only (never your normal Gmail password). Promo mails stay silent; important mails show on Orb &amp; speak (OTP digits hidden). Never replies/sends/deletes.</div>
       <div class="row">
         <label style="margin:0;color:var(--text)"><input id="gmailEnabled" type="checkbox" /> Enable Gmail Monitor (2 min)</label>
       </div>
@@ -138,7 +138,7 @@
 
     <div class="card">
       <h2>3. Telegram Bot Mode (Free &bull; Long-Polling)</h2>
-      <div class="sub">No webhook, no tunnel, no VPN. Only your allowed Telegram User ID is processed; messages older than 2 minutes while laptop was off are skipped. Replies with Text + Tamil Voice Note. Send <b>"Hi Sigma Activate"</b> anytime to wake your laptop Pill remotely.</div>
+      <div class="sub">No webhook, no tunnel, no VPN. Only your allowed Telegram User ID is processed; messages older than 2 minutes while laptop was off are skipped. Replies with Text + Tamil Voice Note. Send <b>"Hi Sigma Activate"</b> anytime to wake your laptop Orb remotely.</div>
       <div class="row">
         <label style="margin:0;color:var(--text)"><input id="tgEnabled" type="checkbox" /> Enable Telegram Bot</label>
       </div>
@@ -166,17 +166,6 @@
         <span id="autoAttendStatus" class="status"></span>
       </div>
       <pre id="lastCallReport" style="max-height:160px;overflow-y:auto">No WhatsApp call report yet.</pre>
-    </div>
-
-    <div class="card">
-      <h2>4b. Pipecat Gemini Live Voice (Optional Sidecar)</h2>
-      <div class="sub">Real-time speech-to-speech sidecar (starts only when Pill voice turns ON, stops completely when OFF). Turn OFF anytime to use Classic Sigma Voice as fallback.</div>
-      <div class="row">
-        <label style="margin:0;color:var(--text)"><input id="pipecatVoice" type="checkbox" /> Enable Pipecat Real-Time Voice (Gemini Live)</label>
-        <button class="primary" onclick="savePipecatVoice()">Save Voice Mode</button>
-        <span id="pipecatStatus" class="status"></span>
-      </div>
-      <pre id="pipecatMetrics" style="max-height:130px;overflow-y:auto">Sidecar: idle (0 MB)</pre>
     </div>
 
     <div class="card">
@@ -212,22 +201,6 @@
       const tg = s.telegramBot || {};
       window.__tgWasEnabled = Boolean(s.telegramBotEnabled);
       document.getElementById('autoAttend').checked = Boolean(s.sigmaAutoAttend);
-      document.getElementById('pipecatVoice').checked = s.usePipecatVoice !== false;
-      const pc = s.pipecat || {};
-      document.getElementById('pipecatStatus').textContent = pc.running
-        ? ('RUNNING (PID ' + pc.pid + ')')
-        : (s.usePipecatVoice !== false ? 'Ready (on-demand)' : 'OFF (Classic Voice Fallback Active)');
-      document.getElementById('pipecatMetrics').textContent = JSON.stringify({
-        running: Boolean(pc.running),
-        pid: pc.pid || 0,
-        startMs: pc.sidecarStartMs || 0,
-        ramBeforeMb: pc.ramBeforeMb || 0,
-        ramDuringMb: pc.ramDuringMb || 0,
-        ramAfterMb: pc.ramAfterMb || 0,
-        lastFirstAudioMs: pc.lastFirstAudioMs || 0,
-        lastCommandToToolStartMs: pc.lastCommandToToolStartMs || 0,
-        lastError: pc.lastError || ''
-      }, null, 2);
       document.getElementById('lastCallReport').textContent = s.lastWhatsAppCallReport
         ? JSON.stringify(s.lastWhatsAppCallReport, null, 2)
         : 'No WhatsApp call report yet.';
@@ -266,7 +239,7 @@
       const out = await res.json();
       document.getElementById('testStatus').textContent = out.duplicate
         ? 'Duplicate blocked (wait 60s between identical tests)'
-        : 'Sent to Pill + Voice!';
+        : 'Sent to Orb + Voice!';
       await loadAll();
     }
 
@@ -333,19 +306,6 @@
       });
       document.getElementById('autoAttendStatus').textContent = res.ok
         ? (enabled ? 'Sigma Auto Attend ON!' : 'Sigma Auto Attend OFF')
-        : 'Failed to save';
-      await loadAll();
-    }
-
-    async function savePipecatVoice() {
-      const enabled = document.getElementById('pipecatVoice').checked;
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ usePipecatVoice: enabled })
-      });
-      document.getElementById('pipecatStatus').textContent = res.ok
-        ? (enabled ? 'Pipecat Voice ON!' : 'Pipecat Voice OFF (Classic fallback)')
         : 'Failed to save';
       await loadAll();
     }

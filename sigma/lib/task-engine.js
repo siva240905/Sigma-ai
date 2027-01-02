@@ -1395,19 +1395,13 @@ export async function resumeInterruptedTasksOnStartup() {
   const interrupted = listInterruptedMultiStepTasks();
   if (!interrupted.length) return [];
 
-  const first = interrupted[interrupted.length - 1];
-  for (let i = 0; i < interrupted.length - 1; i++) {
-    updateMultiStepTaskRecord(interrupted[i].id, { status: 'cancelled', errorReason: 'Only latest task resumed on restart' });
-  }
-  const nextStepIdx = first.plan.findIndex((s) => !s.done);
-  const resumeIdx = nextStepIdx >= 0 ? nextStepIdx : first.currentStepIndex;
-  updateMultiStepTaskRecord(first.id, { currentStepIndex: resumeIdx });
-  console.log(`[SIGMA TASK] Startup auto-resume id=${first.id} at step ${resumeIdx + 1}/${first.plan.length}: ${first.goal}`);
-
-  setTimeout(() => {
-    runMultiStepWorker(first.id, { dryRun: false }).catch((err) => {
-      console.log(`[SIGMA TASK] Startup resume error: ${err.message}`);
+  // Never auto-execute leftover tasks on startup; cancel them cleanly to prevent ghost actions.
+  for (const t of interrupted) {
+    updateMultiStepTaskRecord(t.id, {
+      status: 'cancelled',
+      errorReason: 'Cleared stale interrupted task on startup'
     });
-  }, 1500);
-  return [first];
+  }
+  console.log(`[SIGMA TASK] Cleared ${interrupted.length} stale interrupted task(s) on startup`);
+  return [];
 }
