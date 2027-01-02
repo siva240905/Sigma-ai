@@ -494,11 +494,11 @@ class SiriOrbApp:
         # Glossy Siri glass rim highlight + tiny center Σ mark
         glint = Image.new('RGBA', (SPRITE_SZ, SPRITE_SZ), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glint)
-        gd.ellipse((mc - 24, mc - 31, mc + 8, mc - 5), fill=(255, 255, 255, 62))
-        gd.ellipse((mc - ORB_R + 1, mc - ORB_R + 1, mc + ORB_R - 1, mc + ORB_R - 1), outline=(210, 245, 255, 130), width=1)
-        glint = glint.filter(ImageFilter.GaussianBlur(radius=1.0))
+        gd.ellipse((mc - 22, mc - 34, mc + 22, mc - 12), fill=(255, 255, 255, 28))
+        gd.ellipse((mc - ORB_R + 1, mc - ORB_R + 1, mc + ORB_R - 1, mc + ORB_R - 1), outline=(180, 240, 255, 115), width=2)
+        glint = glint.filter(ImageFilter.GaussianBlur(radius=3.0))
         gd2 = ImageDraw.Draw(glint)
-        gd2.text((mc, mc + 1), '\u03A3', font=self.sigma_font, fill=(255, 255, 255, 210), anchor='mm')
+        gd2.text((mc, mc + 1), '\u03A3', font=self.sigma_font, fill=(255, 255, 255, 225), anchor='mm')
         self._glint_and_mark = glint
 
         # Precompute outer neon aura + 3 rotating Siri plasma wave petals per state
@@ -506,10 +506,10 @@ class SiriOrbApp:
         self._waves_by_state = {}
         state_specs = {
             'idle': {
-                'aura1': (0, 195, 255, 82), 'aura2': (236, 72, 153, 62),
-                'w1': ((0, 218, 255, 200), (190, 252, 255, 165)),
-                'w2': ((244, 63, 148, 190), (255, 185, 230, 150)),
-                'w3': ((99, 102, 241, 185), (45, 212, 191, 155)),
+                'aura1': (0, 210, 255, 110), 'aura2': (236, 72, 153, 85),
+                'w1': ((0, 232, 255, 235), (215, 254, 255, 195)),
+                'w2': ((255, 45, 149, 225), (255, 200, 235, 180)),
+                'w3': ((99, 102, 241, 215), (45, 225, 205, 185)),
             },
             'listening': {
                 'aura1': (0, 224, 255, 145), 'aura2': (244, 63, 148, 115),
