@@ -1,9 +1,10 @@
-"""Transparent Siri-style glowing floating Sigma Orb overlay (32-bit per-pixel alpha, lightweight 8GB RAM)."""
+"""Transparent Design 8 Orbit Rings floating Sigma overlay (32-bit per-pixel alpha, lightweight 8GB RAM)."""
 
 import ctypes
 import ctypes.wintypes as wt
 import json
 import math
+import os
 import queue
 import re
 import sys
@@ -54,8 +55,9 @@ TPM_NONOTIFY = 0x0080
 TPM_RIGHTBUTTON = 0x0002
 
 CMD_ACTIVATE = 101
-CMD_HIDE_ORB = 102
-CMD_CLOSE_SIGMA = 103
+CMD_RESET_POS = 102
+CMD_HIDE_ORB = 103
+CMD_CLOSE_SIGMA = 104
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
@@ -64,12 +66,19 @@ DIB_RGB_COLORS = 0
 IDC_HAND = 32649
 ERROR_ALREADY_EXISTS = 183
 
-# Compact window: optional live caption above orb + floating Siri-style glowing orb bottom-centre
-WIN_W = 280
-WIN_H = 166
-ORB_R = 42
+# Compact floating Orbit Rings window: optional live caption above + tilted Orbit Rings below
+WIN_W = 200
+WIN_H = 148
+ORB_R = 40
 ORB_CX = WIN_W // 2
-ORB_CY = WIN_H - 54
+ORB_CY = WIN_H - 48
+MARGIN_RIGHT = 14
+MARGIN_BOTTOM = 12
+IDLE_TIMER_MS = 260
+ACTIVE_TIMER_MS = 75
+
+DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data'))
+POS_FILE = os.path.join(DATA_DIR, 'orb-position.json')
 
 
 def parse_hex_rgb(hex_color, default=(34, 211, 238)):
@@ -88,82 +97,86 @@ _TA_LOANWORDS = {
     'க்ளோஸ்': 'close', 'ப்ளே': 'play', 'ஸ்டாப்': 'stop', 'சர்ச்': 'search',
     'டைம்': 'time', 'டேட்': 'date', 'ஹலோ': 'hello', 'ஹாய்': 'hi', 'ப்ரோ': 'bro',
     'தமிழ்': 'tamil', 'இங்கிலீஷ்': 'english', 'தங்கிலீஷ்': 'thanglish',
+    'வணக்கம்': 'vanakkam', 'நன்றி': 'nandri', 'சரி': 'sari', 'ஆமா': 'aama',
+    'இல்ல': 'illa', 'இல்லை': 'illai', 'போதும்': 'podhum', 'சொல்லு': 'sollu',
+    'கேளு': 'kelu', 'பேசு': 'pesu', 'நிறுத்து': 'niruthu', 'பாரு': 'paaru',
+    'என்ன': 'enna', 'எப்படி': 'eppadi', 'எங்க': 'enga', 'இப்போ': 'ippo',
+    'இருக்கேன்': 'irukken', 'நல்லா': 'nalla', 'இருக்கா': 'irukka', 'பண்ணு': 'pannu',
+    'பண்ணுங்க': 'pannunga', 'கேக்குறேன்': 'kekkuren', 'கேள்வி': 'kelvi',
+    'பாட்டு': 'paattu', 'வீடியோ': 'video', 'மெசேஜ்': 'message', 'கால்': 'call',
+    'அனுப்பு': 'anuppu', 'போடு': 'podu', 'மச்சான்': 'machan', 'முடிஞ்சிடுச்சு': 'mudinjiduchu',
 }
-_TA_VOWELS = {'அ': 'a', 'ஆ': 'aa', 'இ': 'i', 'ஈ': 'ee', 'உ': 'u', 'ஊ': 'oo', 'எ': 'e', 'ஏ': 'e', 'ஐ': 'ai', 'ஒ': 'o', 'ஓ': 'o', 'ஔ': 'au'}
-_TA_CONS = {'க': 'k', 'ங': 'ng', 'ச': 's', 'ஞ': 'nj', 'ட': 'd', 'ண': 'n', 'த': 'th', 'ந': 'n', 'ன': 'n', 'ப': 'p', 'ம': 'm', 'ய': 'y', 'ர': 'r', 'ல': 'l', 'வ': 'v', 'ழ': 'zh', 'ள': 'l', 'ற': 'r', 'ஜ': 'j', 'ஷ': 'sh', 'ஸ': 's', 'ஹ': 'h'}
-_TA_MATRAS = {'\u0BBE': 'a', '\u0BBF': 'i', '\u0BC0': 'ee', '\u0BC1': 'u', '\u0BC2': 'oo', '\u0BC6': 'e', '\u0BC7': 'e', '\u0BC8': 'ai', '\u0BCA': 'o', '\u0BCB': 'o', '\u0BCC': 'au'}
+_TA_INDEP_VOWELS = {
+    'அ': 'a', 'ஆ': 'aa', 'இ': 'i', 'ஈ': 'ee', 'உ': 'u', 'ஊ': 'oo',
+    'எ': 'e', 'ஏ': 'ae', 'ஐ': 'ai', 'ஒ': 'o', 'ஓ': 'oo', 'ஔ': 'au', 'ஃ': 'h',
+}
+_TA_CONSONANTS = {
+    'க': 'k', 'ங': 'ng', 'ச': 's', 'ஞ': 'nj', 'ட': 't', 'ண': 'n',
+    'த': 'th', 'ந': 'n', 'ன': 'n', 'ப': 'p', 'ம': 'm', 'ய': 'y',
+    'ர': 'r', 'ற': 'r', 'ல': 'l', 'ள': 'l', 'ழ': 'zh', 'வ': 'v',
+    'ஷ': 'sh', 'ஸ': 's', 'ஹ': 'h', 'ஜ': 'j',
+}
+_TA_VOWEL_SIGNS = {
+    'ா': 'aa', 'ி': 'i', 'ீ': 'ee', 'ு': 'u', 'ூ': 'oo',
+    'ெ': 'e', 'ே': 'ae', 'ை': 'ai', 'ொ': 'o', 'ோ': 'oo', 'ௌ': 'au',
+}
+_TA_PULLI = '்'
+
+
+def _transliterate_tamil_word(word):
+    if not any('\u0B80' <= ch <= '\u0BFF' for ch in word):
+        return word
+    if word in _TA_LOANWORDS:
+        return _TA_LOANWORDS[word]
+    out = []
+    i = 0
+    n = len(word)
+    while i < n:
+        ch = word[i]
+        if ch in _TA_INDEP_VOWELS:
+            out.append(_TA_INDEP_VOWELS[ch])
+            i += 1
+            continue
+        if ch in _TA_CONSONANTS:
+            base = _TA_CONSONANTS[ch]
+            if base == 'k' and i > 0 and i + 1 < n and word[i - 1] != ' ':
+                prev_c = word[i - 1]
+                if prev_c == 'ங':
+                    base = 'g'
+            elif base == 't' and i > 0 and word[i - 1] not in ('ட', _TA_PULLI, ' '):
+                base = 'd'
+            nxt = word[i + 1] if i + 1 < n else ''
+            if nxt == _TA_PULLI:
+                out.append(base)
+                i += 2
+            elif nxt in _TA_VOWEL_SIGNS:
+                out.append(base + _TA_VOWEL_SIGNS[nxt])
+                i += 2
+            else:
+                out.append(base + 'a')
+                i += 1
+            continue
+        if ch in _TA_VOWEL_SIGNS:
+            out.append(_TA_VOWEL_SIGNS[ch])
+            i += 1
+            continue
+        if ch == _TA_PULLI:
+            i += 1
+            continue
+        if '\u0B80' <= ch <= '\u0BFF':
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
 
 
 def tamil_to_thanglish(text):
-    s = str(text or '')
-    if not any('\u0B80' <= ch <= '\u0BFF' for ch in s):
-        return s
-
-    def conv_word(m):
-        w = m.group(0)
-        if w in _TA_LOANWORDS:
-            return _TA_LOANWORDS[w]
-        units = []
-        i = 0
-        while i < len(w):
-            ch = w[i]
-            nxt = w[i + 1] if i + 1 < len(w) else ''
-            if ch in _TA_VOWELS:
-                units.append(('V', _TA_VOWELS[ch], False))
-            elif ch in _TA_CONS:
-                if nxt == '\u0BCD':
-                    units.append((ch, '', True))
-                    i += 1
-                elif nxt in _TA_MATRAS:
-                    units.append((ch, _TA_MATRAS[nxt], False))
-                    i += 1
-                else:
-                    units.append((ch, 'a', False))
-            i += 1
-        out = []
-        for idx, (b, v, pulli) in enumerate(units):
-            if b == 'V':
-                out.append(v)
-                continue
-            nxt_u = units[idx + 1] if idx + 1 < len(units) else None
-            prv_u = units[idx - 1] if idx > 0 else None
-            if pulli:
-                if b == 'ங' and nxt_u and nxt_u[0] == 'க': out.append('ng')
-                elif b == 'ஞ' and nxt_u and nxt_u[0] == 'ச': out.append('nj')
-                elif b == 'ண' and nxt_u and nxt_u[0] == 'ட': out.append('nd')
-                elif b == 'ந' and nxt_u and nxt_u[0] == 'த': out.append('ndh')
-                elif b == 'ன' and nxt_u and nxt_u[0] == 'ற': out.append('ndr')
-                elif b == 'ம' and nxt_u and nxt_u[0] == 'ப': out.append('mb')
-                elif b == 'த' and nxt_u and nxt_u[0] == 'த': pass
-                elif b == 'ச' and nxt_u and nxt_u[0] == 'ச': out.append('c')
-                elif b in ('ற', 'ட') and nxt_u and nxt_u[0] == b: out.append('t')
-                else: out.append(_TA_CONS.get(b, b))
-                continue
-            if prv_u and prv_u[2]:
-                pb = prv_u[0]
-                if (pb, b) in (('ங', 'க'), ('ஞ', 'ச'), ('ண', 'ட'), ('ந', 'த'), ('ன', 'ற'), ('ம', 'ப')):
-                    out.append(v); continue
-                if pb == 'ச' and b == 'ச': out.append('h' + v); continue
-                if pb == 'த' and b == 'த': out.append('th' + v); continue
-                if pb == 'ற' and b == 'ற': out.append('r' + v); continue
-                if pb == 'ட' and b == 'ட': out.append('t' + v); continue
-                if pb in ('ண', 'ன') and b == 'ப': out.append('b' + v); continue
-            c = _TA_CONS.get(b, b)
-            if b == 'க' and idx > 0 and not (prv_u and prv_u[2]): c = 'g'
-            elif b == 'ட' and idx == 0: c = 't'
-            elif b == 'த': c = 'th' if (idx == 0 or (prv_u and prv_u[2])) else 'dh'
-            out.append(c + v)
-        return ''.join(out)
-
-    return re.sub(r'[\u0B80-\u0BFF]+', conv_word, s)
-
-
-class POINT(ctypes.Structure):
-    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
-
-
-class SIZE(ctypes.Structure):
-    _fields_ = [('cx', ctypes.c_long), ('cy', ctypes.c_long)]
+    raw = str(text or '')
+    if not raw or not any('\u0B80' <= ch <= '\u0BFF' for ch in raw):
+        return raw
+    parts = re.split(r'([^\u0B80-\u0BFF]+)', raw)
+    return ''.join(_transliterate_tamil_word(p) for p in parts)
 
 
 class BLENDFUNCTION(ctypes.Structure):
@@ -175,17 +188,37 @@ class BLENDFUNCTION(ctypes.Structure):
     ]
 
 
+class POINT(ctypes.Structure):
+    _fields_ = [('x', wt.LONG), ('y', wt.LONG)]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [('cx', wt.LONG), ('cy', wt.LONG)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ('hwnd', wt.HWND),
+        ('message', wt.UINT),
+        ('wParam', wt.WPARAM),
+        ('lParam', wt.LPARAM),
+        ('time', wt.DWORD),
+        ('pt', POINT),
+        ('lPrivate', wt.DWORD),
+    ]
+
+
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ('biSize', wt.DWORD),
-        ('biWidth', ctypes.c_long),
-        ('biHeight', ctypes.c_long),
+        ('biWidth', wt.LONG),
+        ('biHeight', wt.LONG),
         ('biPlanes', wt.WORD),
         ('biBitCount', wt.WORD),
         ('biCompression', wt.DWORD),
         ('biSizeImage', wt.DWORD),
-        ('biXPelsPerMeter', ctypes.c_long),
-        ('biYPelsPerMeter', ctypes.c_long),
+        ('biXPelsPerMeter', wt.LONG),
+        ('biYPelsPerMeter', wt.LONG),
         ('biClrUsed', wt.DWORD),
         ('biClrImportant', wt.DWORD),
     ]
@@ -202,39 +235,17 @@ class WNDCLASSEXW(ctypes.Structure):
         ('cbClsExtra', ctypes.c_int),
         ('cbWndExtra', ctypes.c_int),
         ('hInstance', wt.HINSTANCE),
-        ('hIcon', wt.HANDLE),
-        ('hCursor', wt.HANDLE),
-        ('hbrBackground', wt.HANDLE),
+        ('hIcon', wt.HICON),
+        ('hCursor', wt.HCURSOR),
+        ('hbrBackground', wt.HBRUSH),
         ('lpszMenuName', wt.LPCWSTR),
         ('lpszClassName', wt.LPCWSTR),
-        ('hIconSm', wt.HANDLE),
-    ]
-
-
-class MSG(ctypes.Structure):
-    _fields_ = [
-        ('hwnd', wt.HWND),
-        ('message', wt.UINT),
-        ('wParam', wt.WPARAM),
-        ('lParam', wt.LPARAM),
-        ('time', wt.DWORD),
-        ('pt', POINT),
+        ('hIconSm', wt.HICON),
     ]
 
 
 user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DefWindowProcW.restype = ctypes.c_ssize_t
-user32.UpdateLayeredWindow.argtypes = [
-    wt.HWND, wt.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
-    wt.HDC, ctypes.POINTER(POINT), wt.COLORREF, ctypes.POINTER(BLENDFUNCTION), wt.DWORD
-]
-user32.UpdateLayeredWindow.restype = wt.BOOL
-user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, wt.LPVOID, wt.UINT]
-user32.SystemParametersInfoW.restype = wt.BOOL
-user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-user32.GetSystemMetrics.restype = ctypes.c_int
-user32.LoadCursorW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
-user32.LoadCursorW.restype = wt.HCURSOR
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wt.ATOM
 user32.CreateWindowExW.argtypes = [
@@ -245,8 +256,17 @@ user32.CreateWindowExW.argtypes = [
 user32.CreateWindowExW.restype = wt.HWND
 user32.GetDC.argtypes = [wt.HWND]
 user32.GetDC.restype = wt.HDC
+user32.UpdateLayeredWindow.argtypes = [
+    wt.HWND, wt.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+    wt.HDC, ctypes.POINTER(POINT), wt.COLORREF, ctypes.POINTER(BLENDFUNCTION), wt.DWORD
+]
+user32.UpdateLayeredWindow.restype = wt.BOOL
+user32.LoadCursorW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
+user32.LoadCursorW.restype = wt.HCURSOR
 user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID]
 user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+user32.KillTimer.restype = wt.BOOL
 user32.CreatePopupMenu.argtypes = []
 user32.CreatePopupMenu.restype = wt.HMENU
 user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
@@ -318,6 +338,28 @@ def load_ui_font(size_px, bold=False):
     return ImageFont.load_default()
 
 
+def ellipse_points(cx, cy, a, b, rot_rad, steps=64):
+    cos_r = math.cos(rot_rad)
+    sin_r = math.sin(rot_rad)
+    pts = []
+    for k in range(steps + 1):
+        th = (2.0 * math.pi * k) / steps
+        lx = a * math.cos(th)
+        ly = b * math.sin(th)
+        px = cx + lx * cos_r - ly * sin_r
+        py = cy + lx * sin_r + ly * cos_r
+        pts.append((px, py))
+    return pts
+
+
+def point_on_ellipse(cx, cy, a, b, rot_rad, theta):
+    lx = a * math.cos(theta)
+    ly = b * math.sin(theta)
+    cos_r = math.cos(rot_rad)
+    sin_r = math.sin(rot_rad)
+    return (cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r)
+
+
 class SiriOrbApp:
     def __init__(self):
         self.port = 4242
@@ -325,6 +367,7 @@ class SiriOrbApp:
         self.visible = False
         self.topmost = True
         self.phase = 0.0
+        self.dot_angle = 0.65
         self.accent_rgb = (34, 211, 238)
         self.transcript = ''
         self.mic_level = 0.0
@@ -334,17 +377,13 @@ class SiriOrbApp:
         self.drag_start_cursor = (0, 0)
         self.drag_start_win = (0, 0)
         self.last_static_sig = None
+        self.active_timer_ms = IDLE_TIMER_MS
         self.cmd_queue = queue.Queue()
 
-        # Bottom-centre default placement
-        wl, _wt, wr, wb = get_work_area()
-        self.wx = wl + (wr - wl - WIN_W) // 2
-        self.wy = wb - WIN_H - 10
-
+        self.wx, self.wy = self._load_position()
         self.caption_font = load_ui_font(12, bold=False)
-        self.sigma_font = load_ui_font(22, bold=True)
 
-        # Precompute soft outer aura + sphere alpha mask ONCE (zero GaussianBlur per animation tick!)
+        # Precompute soft colorful Siri core+ring halo ONCE (zero blur during animation ticks!)
         self._build_cached_orb_layers()
 
         self.hinst = kernel32.GetModuleHandleW(None)
@@ -394,46 +433,88 @@ class SiriOrbApp:
 
         user32.ShowWindow(self.hwnd, SW_HIDE)
         self._render_frame(force=True)
-        user32.SetTimer(self.hwnd, 1, 80, None)  # ~12.5fps only while active; paused completely when idle
+        user32.SetTimer(self.hwnd, 1, IDLE_TIMER_MS, None)
+
+    def _default_position(self):
+        wl, wt_y, wr, wb = get_work_area()
+        dx = max(wl, wr - WIN_W - MARGIN_RIGHT)
+        dy = max(wt_y, wb - WIN_H - MARGIN_BOTTOM)
+        return dx, dy
+
+    def _clamp_position(self, x, y):
+        wl, wt_y, wr, wb = get_work_area()
+        cx = max(wl - 20, min(wr - 48, int(x)))
+        cy = max(wt_y - 20, min(wb - 48, int(y)))
+        return cx, cy
+
+    def _load_position(self):
+        try:
+            if os.path.exists(POS_FILE):
+                with open(POS_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and 'x' in data and 'y' in data:
+                    return self._clamp_position(data['x'], data['y'])
+        except Exception:
+            pass
+        return self._default_position()
+
+    def _save_position(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(POS_FILE, 'w', encoding='utf-8') as f:
+                json.dump({'x': int(self.wx), 'y': int(self.wy), 'updatedAt': time.time()}, f)
+        except Exception:
+            pass
+
+    def _clear_saved_position(self):
+        try:
+            if os.path.exists(POS_FILE):
+                os.remove(POS_FILE)
+        except Exception:
+            pass
+
+    def _sync_timer_rate(self):
+        want_ms = IDLE_TIMER_MS if self.state == 'idle' else ACTIVE_TIMER_MS
+        if want_ms != self.active_timer_ms:
+            self.active_timer_ms = want_ms
+            try:
+                user32.SetTimer(self.hwnd, 1, want_ms, None)
+            except Exception:
+                pass
 
     def _build_cached_orb_layers(self):
-        # Soft blurred halo cache by state
+        # Invisible alpha=1 hit target inside ring radius ONLY (0 card/box/border!)
+        hit_layer = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+        hd = ImageDraw.Draw(hit_layer)
+        hr = ORB_R + 6
+        hd.ellipse((ORB_CX - hr, ORB_CY - hr, ORB_CX + hr, ORB_CY + hr), fill=(0, 0, 0, 1))
+        self._hit_layer = hit_layer
+
+        # Pre-blurred colorful Siri core aura cache by state (computed ONCE at startup)
         self._aura_cache = {}
         palettes = {
-            'idle': ((34, 211, 238, 72), (99, 102, 241, 64)),
-            'listening': ((34, 211, 238, 125), (236, 72, 153, 95)),
-            'thinking': ((139, 92, 246, 125), (56, 189, 248, 95)),
-            'speaking': ((45, 212, 191, 130), (168, 85, 247, 95)),
-            'error': ((239, 68, 68, 130), (249, 115, 22, 85)),
+            'idle': ((34, 211, 238, 95), (217, 70, 239, 70), (224, 247, 255, 195)),
+            'listening': ((34, 211, 238, 165), (236, 72, 153, 130), (240, 253, 255, 245)),
+            'thinking': ((139, 92, 246, 170), (56, 189, 248, 135), (245, 243, 255, 240)),
+            'speaking': ((45, 212, 191, 170), (168, 85, 247, 130), (236, 253, 245, 245)),
+            'error': ((239, 68, 68, 175), (249, 115, 22, 135), (254, 226, 226, 245)),
         }
-        for st, (c1, c2) in palettes.items():
-            aura = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+        for st, (c1, c2, c_core) in palettes.items():
+            aura = self._hit_layer.copy()
             ad = ImageDraw.Draw(aura)
-            ar1 = ORB_R * 1.44
-            ar2 = ORB_R * 1.20
-            ad.ellipse((ORB_CX - ar1, ORB_CY - ar1, ORB_CX + ar1, ORB_CY + ar1), fill=c1)
-            ad.ellipse((ORB_CX - ar2, ORB_CY - ar2, ORB_CX + ar2, ORB_CY + ar2), fill=c2)
-            self._aura_cache[st] = aura.filter(ImageFilter.GaussianBlur(radius=12))
-
-        # Circular feathered sphere mask + specular glint overlay (computed once!)
-        mask = Image.new('L', (WIN_W, WIN_H), 0)
-        md = ImageDraw.Draw(mask)
-        md.ellipse((ORB_CX - ORB_R, ORB_CY - ORB_R, ORB_CX + ORB_R, ORB_CY + ORB_R), fill=250)
-        self._orb_mask = mask.filter(ImageFilter.GaussianBlur(radius=1.5))
-
-        self._zero_rgba = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
-
-        base_sphere = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(base_sphere)
-        sd.ellipse((ORB_CX - ORB_R, ORB_CY - ORB_R, ORB_CX + ORB_R, ORB_CY + ORB_R), fill=(10, 18, 40, 215))
-        self._base_sphere = base_sphere
-
-        glint = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(glint)
-        gx, gy, gr = ORB_CX - ORB_R * 0.28, ORB_CY - ORB_R * 0.30, ORB_R * 0.32
-        gd.ellipse((gx - gr, gy - gr, gx + gr, gy + gr), fill=(255, 255, 255, 92))
-        gd.ellipse((ORB_CX - ORB_R + 1, ORB_CY - ORB_R + 1, ORB_CX + ORB_R - 1, ORB_CY + ORB_R - 1), outline=(186, 244, 255, 130), width=2)
-        self._glint = glint.filter(ImageFilter.GaussianBlur(radius=1.8))
+            # Soft multi-color Siri glow around small center core (no outer box!)
+            r_outer = 24 if st == 'idle' else 28
+            r_mid = 15 if st == 'idle' else 18
+            ad.ellipse((ORB_CX - r_outer, ORB_CY - r_outer, ORB_CX + r_outer, ORB_CY + r_outer), fill=c1)
+            ad.ellipse((ORB_CX - r_mid + 3, ORB_CY - r_mid - 2, ORB_CX + r_mid + 3, ORB_CY + r_mid - 2), fill=c2)
+            aura = aura.filter(ImageFilter.GaussianBlur(radius=9))
+            # Sharp bright core center
+            core = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
+            cd = ImageDraw.Draw(core)
+            rc = 7 if st == 'idle' else 8
+            cd.ellipse((ORB_CX - rc, ORB_CY - rc, ORB_CX + rc, ORB_CY + rc), fill=c1[:3] + (235,))
+            cd.ellipse((ORB_CX - rc + 2, ORB_CY - rc + 2, ORB_CX + rc - 2, ORB_CY + rc - 2), fill=c_core)
+            self._aura_cache[st] = Image.alpha_composite(aura, core)
 
     def _post_local(self, route):
         def worker():
@@ -460,7 +541,8 @@ class SiriOrbApp:
         try:
             label = 'Stop Listening' if self.state in ('listening', 'thinking', 'speaking') else 'Start Listening'
             user32.AppendMenuW(menu, MF_STRING, CMD_ACTIVATE, label)
-            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide Orb')
+            user32.AppendMenuW(menu, MF_STRING, CMD_RESET_POS, 'Reset to Bottom-Right')
+            user32.AppendMenuW(menu, MF_STRING, CMD_HIDE_ORB, 'Hide')
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE_SIGMA, 'Close SIGMA')
             pt = POINT()
@@ -477,6 +559,10 @@ class SiriOrbApp:
             )
             if cmd_id == CMD_ACTIVATE:
                 self._post_activate()
+            elif cmd_id == CMD_RESET_POS:
+                self._clear_saved_position()
+                self.wx, self.wy = self._default_position()
+                user32.SetWindowPos(self.hwnd, wt.HWND(HWND_TOPMOST if self.topmost else HWND_NOTOPMOST), self.wx, self.wy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
             elif cmd_id == CMD_HIDE_ORB:
                 self.visible = False
                 user32.ShowWindow(self.hwnd, SW_HIDE)
@@ -509,104 +595,126 @@ class SiriOrbApp:
     def _render_frame(self, force=False):
         st = self.state if self.state in ('idle', 'listening', 'thinking', 'speaking', 'error') else 'idle'
         static_sig = (st, self.transcript, self.accent_rgb)
-        if not force and st == 'idle' and not self.transcript and self.last_static_sig == static_sig:
+        # Idle: render ONCE and stay completely still/paused (zero redraw churn on 8GB laptop!)
+        if not force and st == 'idle' and self.last_static_sig == static_sig:
             return
         self.last_static_sig = static_sig
 
         t = self.phase
         lv = max(0.0, min(1.0, float(self.mic_level)))
 
-        # Composite pre-blurred aura + glass base sphere
-        canvas = self._aura_cache[st].copy()
-        sphere = self._base_sphere.copy()
+        # Start from pre-blurred core glow + zero box/card background
+        final_img = self._aura_cache[st].copy()
 
-        # Siri-style plasma ribbons (fast direct alpha drawing without heavy blur)
+        # Pure thin tilted Orbit Rings rendered at 2x supersample for crisp SVG-like curves
+        ss = 2
+        rings_hi = Image.new('RGBA', (WIN_W * ss, WIN_H * ss), (0, 0, 0, 0))
+        rd = ImageDraw.Draw(rings_hi)
+
+        cx2, cy2 = ORB_CX * ss, ORB_CY * ss
         if st == 'listening':
-            speed = 1.15 + lv * 1.6
-            ribbons = [
-                (0.0, (34, 211, 238, 175)),   # Cyan
-                (1.8, (236, 72, 153, 155)),   # Magenta
-                (3.6, (59, 130, 246, 165)),   # Electric Blue
-            ]
+            # Scale & tilt respond strictly to REAL mic level (no fake constant spinning when silent!)
+            voice_boost = lv
+            ring_scale = 1.0 + voice_boost * 0.18
+            base_a = (ORB_R - 4) * ss * ring_scale
+            base_b = 14.5 * ss * (1.0 + voice_boost * 0.25)
+            ang1 = math.radians(-28.0 + (lv * 14.0 * math.sin(self.dot_angle)))
+            ang2 = math.radians(28.0 - (lv * 14.0 * math.cos(self.dot_angle)))
+            ang3 = math.radians(82.0)
+            col1 = (34, 211, 238, min(255, int(195 + voice_boost * 60)))   # Cyan
+            col2 = (236, 72, 153, min(255, int(175 + voice_boost * 75)))   # Pink
+            col3 = (96, 165, 250, min(240, int(130 + voice_boost * 95)))   # Blue
+            dot_col = (240, 253, 255, 255)
+            dot_halo = (34, 211, 238, min(255, int(165 + voice_boost * 90)))
+            dot_r = (3.4 + voice_boost * 1.4) * ss
+            ring_w = 3 if voice_boost < 0.25 else 4
+            dot_theta = self.dot_angle
         elif st == 'thinking':
-            speed = 1.7
-            ribbons = [
-                (0.0, (139, 92, 246, 185)),   # Violet
-                (2.0, (56, 189, 248, 170)),   # Cyan
-                (4.0, (236, 72, 153, 155)),   # Pink
-            ]
+            ring_scale = 1.04 + 0.04 * math.sin(t * 2.0)
+            base_a = (ORB_R - 4) * ss * ring_scale
+            base_b = 14.0 * ss
+            ang1 = math.radians(-28.0) + t * 0.45
+            ang2 = math.radians(28.0) - t * 0.35
+            ang3 = math.radians(82.0) + t * 0.20
+            col1 = (167, 139, 250, 225)  # Violet
+            col2 = (56, 189, 248, 210)   # Cyan
+            col3 = (244, 114, 182, 180)  # Pink
+            dot_col = (245, 243, 255, 255)
+            dot_halo = (167, 139, 250, 210)
+            dot_r = 3.8 * ss
+            ring_w = 3
+            dot_theta = t * 1.85
         elif st == 'speaking':
-            speed = 1.6
-            ribbons = [
-                (0.0, (45, 212, 191, 185)),   # Teal
-                (1.9, (56, 189, 248, 175)),   # Cyan
-                (3.9, (168, 85, 247, 165)),   # Purple
-            ]
+            pulse = 0.5 + 0.5 * math.sin(t * 2.4)
+            ring_scale = 1.02 + pulse * 0.10
+            base_a = (ORB_R - 3) * ss * ring_scale
+            base_b = 15.0 * ss * (1.0 + pulse * 0.14)
+            ang1 = math.radians(-26.0) + 0.12 * math.sin(t * 1.4)
+            ang2 = math.radians(26.0) - 0.12 * math.cos(t * 1.4)
+            ang3 = math.radians(84.0)
+            col1 = (45, 212, 191, 235)   # Teal
+            col2 = (56, 189, 248, 215)   # Cyan
+            col3 = (192, 132, 252, 185)  # Purple
+            dot_col = (236, 253, 245, 255)
+            dot_halo = (45, 212, 191, 220)
+            dot_r = (3.6 + pulse * 0.8) * ss
+            ring_w = 3
+            dot_theta = t * 1.55
         elif st == 'error':
-            speed = 1.2
-            ribbons = [
-                (0.0, (239, 68, 68, 195)),    # Red
-                (2.5, (249, 115, 22, 165)),   # Amber
-            ]
-        else:  # idle (soft static glow)
-            speed = 0.0
-            ribbons = [
-                (0.0, (34, 211, 238, 145)),
-                (2.1, (99, 102, 241, 135)),
-                (4.2, (217, 70, 239, 115)),
-            ]
+            base_a = (ORB_R - 5) * ss
+            base_b = 14.0 * ss
+            ang1 = math.radians(-28.0)
+            ang2 = math.radians(28.0)
+            ang3 = math.radians(82.0)
+            col1 = (239, 68, 68, 235)
+            col2 = (249, 115, 22, 205)
+            col3 = (252, 165, 165, 145)
+            dot_col = (254, 242, 242, 255)
+            dot_halo = (239, 68, 68, 215)
+            dot_r = 3.6 * ss
+            ring_w = 3
+            dot_theta = self.dot_angle
+        else:  # idle: soft slow glow, thin tilted orbit rings still
+            base_a = (ORB_R - 6) * ss
+            base_b = 13.5 * ss
+            ang1 = math.radians(-28.0)
+            ang2 = math.radians(28.0)
+            ang3 = math.radians(82.0)
+            col1 = (56, 189, 248, 170)   # Soft Cyan
+            col2 = (168, 85, 247, 140)   # Soft Violet
+            col3 = (236, 72, 153, 105)   # Soft Pink
+            dot_col = (224, 247, 255, 235)
+            dot_halo = (56, 189, 248, 155)
+            dot_r = 3.0 * ss
+            ring_w = 2
+            dot_theta = self.dot_angle
 
-        lobe_layer = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
-        for idx, (offset, col) in enumerate(ribbons):
-            ang = t * speed + offset
-            amp_mul = 0.25 if st != 'listening' else (0.18 + lv * 0.16)
-            ox = math.cos(ang) * ORB_R * amp_mul
-            oy = math.sin(ang * 1.25) * ORB_R * amp_mul
-            rx = ORB_R * (0.70 + (0.10 * lv if st == 'listening' else 0.08 * math.sin(t + idx)))
-            ry = ORB_R * (0.48 + (0.10 * lv if st == 'listening' else 0.08 * math.cos(t + idx)))
-            lobe = Image.new('RGBA', (WIN_W, WIN_H), (0, 0, 0, 0))
-            ld = ImageDraw.Draw(lobe)
-            ld.ellipse((ORB_CX + ox - rx, ORB_CY + oy - ry, ORB_CX + ox + rx, ORB_CY + oy + ry), fill=col)
-            lobe_layer = ImageChops.lighter(lobe_layer, lobe)
+        # Draw 3 thin tilted orbit rings around central core
+        for (ra, rb, ang, col) in (
+            (base_a, base_b, ang1, col1),
+            (base_a * 0.98, base_b * 1.04, ang2, col2),
+            (base_a * 0.92, base_b * 0.96, ang3, col3),
+        ):
+            pts = ellipse_points(cx2, cy2, ra, rb, ang, steps=72)
+            rd.line(pts, fill=col, width=ring_w, joint='curve')
 
-        sphere = Image.alpha_composite(sphere, Image.composite(lobe_layer, self._zero_rgba, self._orb_mask))
-        sphere = Image.alpha_composite(sphere, self._glint)
-        final_img = Image.alpha_composite(canvas, sphere)
+        # Draw small glowing dot on Ring 1
+        dx, dy = point_on_ellipse(cx2, cy2, base_a, base_b, ang1, dot_theta)
+        hr2 = dot_r * 2.1
+        rd.ellipse((dx - hr2, dy - hr2, dx + hr2, dy + hr2), fill=dot_halo)
+        rd.ellipse((dx - dot_r, dy - dot_r, dx + dot_r, dy + dot_r), fill=dot_col)
 
-        d = ImageDraw.Draw(final_img)
+        # In speaking/thinking states draw a tiny subtle second dot on Ring 2 so states look clearly distinct
+        if st in ('thinking', 'speaking'):
+            d2x, d2y = point_on_ellipse(cx2, cy2, base_a * 0.98, base_b * 1.04, ang2, -dot_theta + 2.1)
+            r2 = dot_r * 0.78
+            rd.ellipse((d2x - r2 * 1.8, d2y - r2 * 1.8, d2x + r2 * 1.8, d2y + r2 * 1.8), fill=col2[:3] + (165,))
+            rd.ellipse((d2x - r2, d2y - r2, d2x + r2, d2y + r2), fill=(255, 255, 255, 240))
 
-        # Centered Sigma emblem inside the orb (higher when listening/speaking wave is active)
-        sigma_y = ORB_CY - 8 if st in ('listening', 'speaking') else ORB_CY
-        d.text((ORB_CX, sigma_y), '\u03A3', font=self.sigma_font, fill=(245, 252, 255, 240), anchor='mm')
+        rings_lo = rings_hi.resize((WIN_W, WIN_H), Image.BILINEAR)
+        final_img = Image.alpha_composite(final_img, rings_lo)
 
-        # Reactive wave inside lower orb ONLY while active (strictly driven by real mic_level in listening!)
-        if st in ('listening', 'speaking', 'thinking'):
-            weights = [0.35, 0.55, 0.78, 0.95, 1.0, 0.95, 0.78, 0.55, 0.35]
-            n_bars = len(weights)
-            bw, gap = 3, 3
-            total_w = n_bars * bw + (n_bars - 1) * gap
-            bx_start = ORB_CX - total_w // 2
-            wy_center = ORB_CY + 16
-            max_h = 18
-            for i, w_base in enumerate(weights):
-                if st == 'listening':
-                    band_val = float(self.mic_bands[i]) if i < len(self.mic_bands) else lv
-                    real_lv = max(band_val, lv * w_base)
-                    amp = 0.14 + min(1.0, real_lv) * 0.86
-                    col = (186, 244, 255, 250 if real_lv > 0.04 else 145)
-                elif st == 'speaking':
-                    mod = 0.40 + 0.60 * abs(math.sin(t * 2.2 + i * 0.7))
-                    amp = min(1.0, 0.22 + w_base * mod * 0.78)
-                    col = (167, 243, 208, 245)
-                else:
-                    ripple = 0.30 + 0.70 * max(0.0, math.sin(t * 2.0 - i * 0.55))
-                    amp = 0.20 + ripple * 0.65
-                    col = (221, 214, 254, 235)
-                bh = max(3, int(round(max_h * amp)))
-                bx = bx_start + i * (bw + gap)
-                d.rounded_rectangle((bx, wy_center - bh // 2, bx + bw, wy_center + bh // 2), radius=1, fill=col)
-
-        # Small floating live text bubble ABOVE orb only while listening/thinking/speaking/error
+        # Small floating live text ABOVE rings only while listening/thinking/speaking/error (ZERO card/box/pill behind it!)
         caption = str(self.transcript or '').strip()
         if not caption and st == 'listening':
             caption = 'Listening...'
@@ -614,9 +722,10 @@ class SiriOrbApp:
             caption = 'Thinking...'
         elif not caption and st == 'speaking':
             caption = 'Speaking...'
-        if (st != 'idle' or caption) and caption:
+        if st != 'idle' and caption:
+            d = ImageDraw.Draw(final_img)
             display_txt = tamil_to_thanglish(caption)
-            max_w = WIN_W - 36
+            max_w = WIN_W - 12
             txt = display_txt
             while len(txt) > 1:
                 tb = d.textbbox((0, 0), txt, font=self.caption_font)
@@ -625,19 +734,17 @@ class SiriOrbApp:
                 txt = txt[1:]
             if txt != display_txt:
                 txt = '...' + txt.lstrip()
-            tb = d.textbbox((0, 0), txt, font=self.caption_font)
-            tw = max(44, (tb[2] - tb[0]) + 22)
-            x0 = max(6, (WIN_W - tw) // 2)
-            x1 = min(WIN_W - 6, x0 + tw)
-            y0, y1 = 10, 38
-            border_c = (
-                (239, 68, 68, 210) if st == 'error'
-                else (52, 211, 153, 200) if st == 'speaking'
-                else (167, 139, 250, 200) if st == 'thinking'
-                else (56, 189, 248, 200)
+            tx_c = WIN_W // 2
+            ty_c = 18
+            txt_fill = (
+                (252, 165, 165, 255) if st == 'error'
+                else (167, 243, 208, 255) if st == 'speaking'
+                else (221, 214, 254, 255) if st == 'thinking'
+                else (224, 242, 254, 255)
             )
-            d.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(10, 14, 24, 228), outline=border_c, width=1)
-            d.text((WIN_W // 2, (y0 + y1) // 2), txt, font=self.caption_font, fill=(241, 245, 249, 255), anchor='mm')
+            # Soft shadow directly behind floating text — no box, no border, no pill!
+            d.text((tx_c + 1, ty_c + 1), txt, font=self.caption_font, fill=(0, 0, 0, 210), anchor='mm')
+            d.text((tx_c, ty_c), txt, font=self.caption_font, fill=txt_fill, anchor='mm')
 
         raw_bgra = final_img.convert('RGBa').tobytes('raw', 'BGRa')
         ctypes.memmove(self.bits_ptr, raw_bgra, len(raw_bgra))
@@ -666,8 +773,7 @@ class SiriOrbApp:
             if not self.drag_moved and math.hypot(dx, dy) > 6:
                 self.drag_moved = True
             if self.drag_moved:
-                self.wx = self.drag_start_win[0] + dx
-                self.wy = self.drag_start_win[1] + dy
+                self.wx, self.wy = self._clamp_position(self.drag_start_win[0] + dx, self.drag_start_win[1] + dy)
                 user32.SetWindowPos(hwnd, wt.HWND(HWND_TOPMOST if self.topmost else HWND_NOTOPMOST), self.wx, self.wy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
             return 0
 
@@ -676,7 +782,9 @@ class SiriOrbApp:
             was_drag = self.drag_moved
             self.dragging = False
             self.drag_moved = False
-            if not was_drag:
+            if was_drag:
+                self._save_position()
+            else:
                 self._post_activate()
             return 0
 
@@ -686,10 +794,15 @@ class SiriOrbApp:
 
         if msg == WM_TIMER:
             self._drain_commands()
-            # Pause animation & skip redraw when idle so 8GB laptop stays lag-free!
             if self.visible and self.state != 'idle':
-                self.phase += 0.16 if self.state == 'thinking' else 0.13
-                self._render_frame(force=True)
+                if self.state == 'listening':
+                    # Move ONLY with real mic voice level, never spin fast on silence
+                    if self.mic_level > 0.015:
+                        self.dot_angle += 0.05 + float(self.mic_level) * 0.44
+                        self._render_frame(force=True)
+                else:
+                    self.phase += 0.16 if self.state == 'thinking' else 0.13
+                    self._render_frame(force=True)
             return 0
 
         if msg == WM_DESTROY:
@@ -725,7 +838,7 @@ class SiriOrbApp:
                         })
             except Exception:
                 pass
-            time.sleep(0.20 if self.state != 'idle' else 0.45)
+            time.sleep(0.18 if self.state != 'idle' else 0.45)
 
     def _read_stdin(self):
         for raw_line in sys.stdin:
@@ -756,7 +869,30 @@ class SiriOrbApp:
             return {'ok': True, 'op': 'quit'}
 
         if op == 'get':
-            return {'ok': True, 'visible': self.visible, 'state': self.state, 'x': self.wx, 'y': self.wy}
+            return {
+                'ok': True,
+                'visible': self.visible,
+                'state': self.state,
+                'x': self.wx,
+                'y': self.wy,
+                'hasSavedPos': os.path.exists(POS_FILE),
+                'posFile': POS_FILE,
+            }
+
+        if op == 'reset_pos':
+            self._clear_saved_position()
+            self.wx, self.wy = self._default_position()
+            if self.visible:
+                user32.SetWindowPos(
+                    self.hwnd,
+                    wt.HWND(HWND_TOPMOST if self.topmost else HWND_NOTOPMOST),
+                    self.wx,
+                    self.wy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            return {'ok': True, 'x': self.wx, 'y': self.wy, 'hasSavedPos': False}
 
         if op == 'show':
             if cmd.get('port'):
@@ -764,6 +900,7 @@ class SiriOrbApp:
             if cmd.get('accent'):
                 self.accent_rgb = parse_hex_rgb(cmd.get('accent'), self.accent_rgb)
             self.topmost = bool(cmd.get('topmost', True))
+            self.wx, self.wy = self._load_position()
             self.visible = True
             user32.ShowWindow(self.hwnd, SW_SHOWNA)
             user32.SetWindowPos(
@@ -775,6 +912,7 @@ class SiriOrbApp:
                 0,
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
+            self._sync_timer_rate()
             self._render_frame(force=True)
             return {'ok': True, 'visible': True, 'x': self.wx, 'y': self.wy}
 
@@ -810,7 +948,10 @@ class SiriOrbApp:
             if self.state == 'listening':
                 if 'micLevel' in cmd:
                     try:
-                        self.mic_level = max(0.0, min(1.0, float(cmd.get('micLevel') or 0.0)))
+                        ml = max(0.0, min(1.0, float(cmd.get('micLevel') or 0.0)))
+                        self.mic_level = ml
+                        if ml > 0.015:
+                            self.dot_angle += 0.05 + ml * 0.44
                     except Exception:
                         self.mic_level = 0.0
                 if isinstance(cmd.get('micBands'), list) and len(cmd.get('micBands')) > 0:
@@ -826,6 +967,7 @@ class SiriOrbApp:
             else:
                 self.mic_level = 0.0
                 self.mic_bands = [0.0] * 9
+            self._sync_timer_rate()
             if self.visible:
                 self._render_frame(force=True)
             return {'ok': True, 'state': self.state, 'transcript': self.transcript}

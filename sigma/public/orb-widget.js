@@ -1,95 +1,93 @@
-export function mountHoloOrb(canvas) {
-  if (!canvas) return { setState() {} };
-  const ctx = canvas.getContext('2d');
-  let state = 'idle'; // idle | listening | thinking | speaking | error
-  let phase = 0;
-  let lastFrame = 0;
-  let rafId = 0;
+/**
+ * Pure CSS/SVG Design 8 "Orbit Rings" widget (zero canvas loop, zero heavy blur).
+ */
+export function mountHoloOrb(targetEl) {
+  if (!targetEl) return { setState() {}, setMicLevel() {} };
 
-  function draw(now) {
-    if (document.hidden) {
-      rafId = 0;
-      return;
-    }
-    if (state === 'idle' && lastFrame > 0) {
-      rafId = 0;
-      return;
-    }
-    const interval = 80;
-    if (now - lastFrame < interval) {
-      rafId = requestAnimationFrame(draw);
-      return;
-    }
-    lastFrame = now;
-    phase += state === 'thinking' ? 0.16 : 0.12;
-
-    const w = canvas.width;
-    const h = canvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
-    const r = Math.min(w, h) * 0.34;
-    ctx.clearRect(0, 0, w, h);
-
-    // Outer soft Siri glow
-    const grad = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r * 1.4);
-    if (state === 'listening') {
-      grad.addColorStop(0, 'rgba(56, 189, 248, 0.72)');
-      grad.addColorStop(0.55, 'rgba(236, 72, 153, 0.35)');
-    } else if (state === 'thinking') {
-      grad.addColorStop(0, 'rgba(139, 92, 246, 0.72)');
-      grad.addColorStop(0.55, 'rgba(56, 189, 248, 0.35)');
-    } else if (state === 'speaking') {
-      grad.addColorStop(0, 'rgba(45, 212, 191, 0.75)');
-      grad.addColorStop(0.55, 'rgba(168, 85, 247, 0.35)');
-    } else if (state === 'error') {
-      grad.addColorStop(0, 'rgba(239, 68, 68, 0.75)');
-      grad.addColorStop(0.55, 'rgba(249, 115, 22, 0.30)');
-    } else {
-      grad.addColorStop(0, 'rgba(34, 211, 238, 0.48)');
-      grad.addColorStop(0.55, 'rgba(99, 102, 241, 0.22)');
-    }
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 1.4, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Inner glass orb
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(10, 18, 40, 0.88)';
-    ctx.fill();
-    ctx.lineWidth = 1.6;
-    ctx.strokeStyle = state === 'error' ? '#ef4444' : state === 'speaking' ? '#2dd4bf' : state === 'thinking' ? '#8b5cf6' : '#38bdf8';
-    ctx.stroke();
-
-    // Small Sigma emblem
-    ctx.font = `700 ${Math.round(r * 0.72)}px system-ui, sans-serif`;
-    ctx.fillStyle = '#f0f9ff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('\u03A3', cx, cy + 1);
-
-    if (state !== 'idle') {
-      rafId = requestAnimationFrame(draw);
-    } else {
-      rafId = 0;
-    }
+  if (!document.getElementById('sigma-orbit-rings-style')) {
+    const style = document.createElement('style');
+    style.id = 'sigma-orbit-rings-style';
+    style.textContent = `
+      .sigma-orbit-wrap{display:inline-flex;align-items:center;justify-content:center;width:116px;height:76px;background:transparent;border:none;pointer-events:none;user-select:none}
+      .sigma-orbit-svg{width:116px;height:76px;overflow:visible;background:transparent}
+      .sigma-orbit-dot-spin{transform-origin:58px 38px;animation:sigmaOrbitSpin 3.6s linear infinite;animation-play-state:paused}
+      .sigma-orbit-ring-spin{transform-origin:58px 38px;animation:sigmaOrbitTilt 6s linear infinite;animation-play-state:paused}
+      .sigma-orbit-wrap.thinking .sigma-orbit-dot-spin{animation-duration:1.6s;animation-play-state:running}
+      .sigma-orbit-wrap.thinking .sigma-orbit-ring-spin{animation-duration:3.2s;animation-play-state:running}
+      .sigma-orbit-wrap.speaking .sigma-orbit-dot-spin{animation-duration:2.0s;animation-play-state:running}
+      .sigma-orbit-wrap.speaking .sigma-orbit-ring-spin{animation-duration:4.5s;animation-play-state:running}
+      .sigma-orbit-wrap.idle .sigma-orbit-core{opacity:0.86}
+      .sigma-orbit-wrap.listening .sigma-orbit-ring-1{stroke:#22d3ee}
+      .sigma-orbit-wrap.listening .sigma-orbit-ring-2{stroke:#ec4899}
+      .sigma-orbit-wrap.thinking .sigma-orbit-ring-1{stroke:#a78bfa}
+      .sigma-orbit-wrap.thinking .sigma-orbit-ring-2{stroke:#38bdf8}
+      .sigma-orbit-wrap.speaking .sigma-orbit-ring-1{stroke:#2dd4bf}
+      .sigma-orbit-wrap.speaking .sigma-orbit-ring-2{stroke:#a855f7}
+      .sigma-orbit-wrap.error .sigma-orbit-ring-1{stroke:#ef4444}
+      .sigma-orbit-wrap.error .sigma-orbit-ring-2{stroke:#f97316}
+      @keyframes sigmaOrbitSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+      @keyframes sigmaOrbitTilt{from{transform:rotate(0deg)}to{transform:rotate(-360deg)}}
+    `;
+    document.head.appendChild(style);
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state !== 'idle' && !rafId) {
-      rafId = requestAnimationFrame(draw);
-    }
-  });
-  rafId = requestAnimationFrame(draw);
+  const wrap = document.createElement('div');
+  wrap.className = 'sigma-orbit-wrap idle';
+  wrap.innerHTML = `
+    <svg class="sigma-orbit-svg" viewBox="0 0 116 76" aria-hidden="true">
+      <defs>
+        <radialGradient id="sigmaCoreHalo" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#e0f7ff" stop-opacity="0.95"/>
+          <stop offset="35%" stop-color="#22d3ee" stop-opacity="0.55"/>
+          <stop offset="70%" stop-color="#a855f7" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <circle cx="58" cy="38" r="22" fill="url(#sigmaCoreHalo)"/>
+      <g class="sigma-orbit-ring-spin">
+        <ellipse class="sigma-orbit-ring-1" cx="58" cy="38" rx="34" ry="12.5" transform="rotate(-28 58 38)" fill="none" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.88"/>
+        <ellipse class="sigma-orbit-ring-2" cx="58" cy="38" rx="33" ry="13" transform="rotate(28 58 38)" fill="none" stroke="#a855f7" stroke-width="1.2" stroke-opacity="0.78"/>
+        <ellipse cx="58" cy="38" rx="31" ry="11.5" transform="rotate(82 58 38)" fill="none" stroke="#ec4899" stroke-width="1.0" stroke-opacity="0.55"/>
+      </g>
+      <g class="sigma-orbit-dot-spin">
+        <circle cx="88" cy="24" r="4.2" fill="#22d3ee" fill-opacity="0.32"/>
+        <circle cx="88" cy="24" r="2.2" fill="#f0f9ff"/>
+      </g>
+      <circle class="sigma-orbit-core" cx="58" cy="38" r="5.5" fill="#e0f7ff"/>
+    </svg>
+  `;
+
+  if (targetEl.tagName === 'CANVAS') {
+    targetEl.style.display = 'none';
+    targetEl.parentNode?.insertBefore(wrap, targetEl);
+  } else {
+    targetEl.innerHTML = '';
+    targetEl.appendChild(wrap);
+  }
+
+  let state = 'idle';
+  let dotDeg = 0;
 
   return {
     setState(next) {
-      if (state === next) return;
-      state = next || 'idle';
-      lastFrame = 0;
-      if (!rafId && !document.hidden) rafId = requestAnimationFrame(draw);
+      const s = next || 'idle';
+      if (state === s) return;
+      wrap.classList.remove(state);
+      state = s;
+      wrap.classList.add(state);
+      if (state !== 'listening') {
+        wrap.style.transform = '';
+      }
+    },
+    setMicLevel(level = 0) {
+      if (state !== 'listening') return;
+      const lv = Math.max(0, Math.min(1, Number(level) || 0));
+      if (lv > 0.015) {
+        dotDeg = (dotDeg + 4 + lv * 28) % 360;
+        const dotEl = wrap.querySelector('.sigma-orbit-dot-spin');
+        if (dotEl) dotEl.style.transform = `rotate(${dotDeg.toFixed(1)}deg)`;
+      }
+      wrap.style.transform = `scale(${(1 + lv * 0.16).toFixed(3)})`;
     }
   };
 }
