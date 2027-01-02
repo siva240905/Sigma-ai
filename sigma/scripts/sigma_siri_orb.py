@@ -376,7 +376,6 @@ class SiriOrbApp:
 
         self.wx, self.wy = self._load_position()
         self.caption_font = load_ui_font(12, bold=False)
-        self.sigma_font = load_ui_font(20, bold=True)
 
         self._build_cached_orb_layers()
 
@@ -491,15 +490,12 @@ class SiriOrbApp:
         sd.ellipse((mc - ORB_R, mc - ORB_R, mc + ORB_R, mc + ORB_R), fill=(10, 16, 38, 224))
         self._base_sphere = base_sphere
 
-        # Glossy Siri glass rim highlight + tiny center Σ mark
+        # Glossy Siri glass rim highlight (pure Siri orb, no symbol inside)
         glint = Image.new('RGBA', (SPRITE_SZ, SPRITE_SZ), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glint)
         gd.ellipse((mc - 22, mc - 34, mc + 22, mc - 12), fill=(255, 255, 255, 28))
         gd.ellipse((mc - ORB_R + 1, mc - ORB_R + 1, mc + ORB_R - 1, mc + ORB_R - 1), outline=(180, 240, 255, 115), width=2)
-        glint = glint.filter(ImageFilter.GaussianBlur(radius=3.0))
-        gd2 = ImageDraw.Draw(glint)
-        gd2.text((mc, mc + 1), '\u03A3', font=self.sigma_font, fill=(255, 255, 255, 225), anchor='mm')
-        self._glint_and_mark = glint
+        self._glint_and_mark = glint.filter(ImageFilter.GaussianBlur(radius=3.0))
 
         # Precompute outer neon aura + 3 rotating Siri plasma wave petals per state
         self._aura_sprites = {}

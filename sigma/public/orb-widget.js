@@ -27,10 +27,6 @@ export function mountHoloOrb(targetEl) {
         background:radial-gradient(circle at 65% 65%, rgba(244,63,148,.75), transparent 55%),radial-gradient(circle at 30% 40%, rgba(0,240,255,.78), transparent 52%);
         animation:sigmaSiriSwirl 5s linear infinite reverse;
       }
-      .sigma-siri-mark{
-        position:relative;z-index:2;font-size:22px;font-weight:800;
-        color:rgba(255,255,255,.92);text-shadow:0 0 8px rgba(0,224,255,.85);
-      }
       .sigma-siri-orb.is-paused::before,.sigma-siri-orb.is-paused::after{animation-play-state:paused}
       .sigma-siri-orb.listening::before{animation-duration:2.2s}
       .sigma-siri-orb.listening::after{animation-duration:1.6s}
@@ -43,7 +39,6 @@ export function mountHoloOrb(targetEl) {
 
   const orbEl = document.createElement('div');
   orbEl.className = 'sigma-siri-orb idle';
-  orbEl.innerHTML = '<span class="sigma-siri-mark">\u03A3</span>';
 
   if (targetEl.tagName === 'CANVAS') {
     targetEl.style.display = 'none';
